@@ -635,6 +635,8 @@ class Library:
     def _watched_movie(self, page_url: str, title: str, duration: float) -> str:
         """A long video without an episode number (40+ min, not YouTube) - probably a movie: Trakt."""
         host = (page_url or "").lower()
+        if (title or "").strip().lower() in ("netflix", ""):
+            return ""  # Netflix title not readable (player controls never shown)
         if not title or duration < 40 * 60 or "youtube." in host or "youtu.be" in host:
             return ""
         key = "movie|" + title.lower().strip()
