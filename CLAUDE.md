@@ -71,7 +71,11 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
         `t' = a·t + b`, normal speed preferred unless clearly better after the split fit.
      3. Split fit (DP over all lines, ±90 s, jump penalty, lines keep their order, parts must stand out with
         z ≥ 4 or follow their neighbour) for ads / extra or missing scenes.
-     4. `align_best` keeps the clearest hearing (highest z); both agreeing → confidence up. Lines that are
+     4. Third hearing **neural voice**: Silero VAD (`app/models/silero_vad.onnx`, MIT, from
+        github.com/snakers4/silero-vad; run by `onnxruntime` 1.32, installed with the user's OK 2026-11-23;
+        8 kHz, 256-sample chunks + 32 context, 32 parallel streams as one batch, ~2 s/episode; optional - if
+        onnxruntime or the model is missing the other two are used). `build.py` copies `app/models`.
+        `align_best` votes: the fit most other hearings land on wins (z breaks ties); agreeing → confidence up. Lines that are
         not dialogue (♪ songs, [sounds], ASS signs `\pos`/`\move`, karaoke `\k`, OP/ED/sign/song styles) have
         weight 0 (`dialogue_weights`) and just follow their neighbours.
      5. Cross-check: if the video has another embedded text track it is fitted too (`align_to_reference`);
@@ -102,8 +106,8 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
      buffer). Only active above 100 % or with normalise; volume remembered (`player_volume`).
    - Tested only off-screen with generated media (`tests/test_player.py`) + the sync on one real episode's
      audio with artificial shifts/cuts; **not yet tried by the user with real out-of-sync subtitles**.
-   - numpy is imported by `subsync.py` → PyInstaller bundles it (exe folder grows ~20-30 MB); sync shows a
-     message if numpy is missing.
+   - numpy + onnxruntime are imported by `subsync.py` → PyInstaller bundles them (exe folder grows ~50-80 MB);
+     sync shows a message if numpy is missing, and skips the neural hearing without onnxruntime.
 
 ## Accounts, keys, data (never commit these)
 - Data dir `%LOCALAPPDATA%\VideoCapture\`: `settings.json` (AniList client id, Trakt client id, OpenSubtitles
@@ -136,8 +140,9 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
   copy and exits (several copies used to run at once and overwrite each other's `library.json`).
 
 ## Known limits / to-do ideas
-- Sync ideas: a neural speech detector (Silero VAD via `onnxruntime`, ~15 MB) as a 3rd hearing - needs the
-  user's OK to install; train the voice model on the user's files (`sync_train.py`). Boost path lip-sync
+- Sync: train on the user's files (`sync_train.py`, prints how often each hearing alone was right); Silero is
+  tested on Windows-synthesised speech over music (tests), not yet on real out-of-sync anime subtitles.
+  The exe build with onnxruntime is untested (PyInstaller should pick it up; check `models\` is next to the exe). Boost path lip-sync
   (~0.1 s) not measured on real hardware.
 - Netflix + real VLC tracking need a real-world test; Netflix DOM/state selectors may change.
 - Player watcher counts paused time; could add Windows media-session (SMTC, needs `winrt` package —

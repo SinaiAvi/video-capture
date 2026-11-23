@@ -61,7 +61,7 @@ def load_example(video: Path, sub: Path | None, track: int | None, log=print) ->
     samples = S.extract_audio(video)
     raw = S._spectrum_features(samples)
     F = S.features(samples, raw=raw)
-    curves = {"loudness": S.speech_curves(samples)["loudness"], "voice model": S.speech_prob(F, S.DEFAULT_MODEL)}
+    curves = S.speech_curves(samples, S.DEFAULT_MODEL)
     r = S.align_best(cues, curves, w)
     moved = S._agree(r["cues"], cues)
     truth = cues
@@ -74,7 +74,8 @@ def load_example(video: Path, sub: Path | None, track: int | None, log=print) ->
             return None
     log(f"  {video.name}: {len(cues)} lines, {sum(1 for x in w if x > 0)} dialogue, {note} "
         f"({time.time() - t0:.1f} s)")
-    return {"name": video.name, "cues": truth, "weights": w, "F": F, "loud": curves["loudness"]}
+    return {"name": video.name, "cues": truth, "weights": w, "F": F, "loud": curves["loudness"],
+            "neural": curves.get("neural voice")}
 
 
 def labels(ex: dict):
@@ -152,8 +153,11 @@ def evaluate(examples: list[dict], model: dict, label: str, log=print) -> dict:
     import numpy as np
     ok = total = 0
     errs = []
+    alone: dict = {}   # how often each hearing on its own would have been right
     for ex in examples:
         curves = {"loudness": ex["loud"], "voice model": S.speech_prob(ex["F"], model)}
+        if ex.get("neural") is not None:
+            curves["neural voice"] = ex["neural"]
         for kind in DISTORTIONS:
             broken, right = distort(ex["cues"], kind)
             w = S.dialogue_weights(broken)
@@ -161,12 +165,16 @@ def evaluate(examples: list[dict], model: dict, label: str, log=print) -> dict:
             d = np.array([abs(a[0] - b[0]) for a, b, x in zip(r["cues"], right, w)
                           if x > 0 and FAKE not in b[2]] or [99.0])
             good = float(np.percentile(d, 90)) < 0.3
+            for h, fit in r["fits"].items():
+                dh = [abs(a[0] - b[0]) for a, b, x in zip(fit, right, w) if x > 0 and FAKE not in b[2]] or [99.0]
+                alone[h] = alone.get(h, 0) + (float(np.percentile(dh, 90)) < 0.3)
             ok += good
             total += 1
             errs.append(float(np.median(d)))
             if not good:
                 log(f"    {label}: {ex['name']} / {kind[0]}: missed (median error {np.median(d):.2f} s, {r['text']})")
-    return {"right": ok, "total": total, "median_error": round(float(np.median(errs)), 3) if errs else None}
+    return {"right": ok, "total": total, "median_error": round(float(np.median(errs)), 3) if errs else None,
+            "each_hearing": alone}
 
 
 def main(argv=None):
@@ -195,11 +203,13 @@ def main(argv=None):
             r = evaluate([ex], m, "new")
             right, total = right + r["right"], total + r["total"]
             med.append(r["median_error"])
-        after = {"right": right, "total": total, "median_error": sorted(med)[len(med) // 2]}
+        after = {"right": right, "total": total, "median_error": sorted(med)[len(med) // 2], "each_hearing": {}}
     else:
         after = evaluate(examples, model, "new")
     print(f"\ncurrent model: {before['right']}/{before['total']} fixed right, median error {before['median_error']} s")
     print(f"new model:     {after['right']}/{after['total']} fixed right, median error {after['median_error']} s")
+    print("each hearing alone (current model):", ", ".join(f"{k} {v}/{before['total']}"
+                                                         for k, v in before["each_hearing"].items()))
     model["test"] = {"before": before, "after": after}
     if a.report:
         Path(a.report).write_text(json.dumps(model, indent=1), encoding="utf-8")

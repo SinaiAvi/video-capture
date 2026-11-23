@@ -292,8 +292,9 @@ real = [(a0, b0) for a0, b0 in zip(r["cues"], mixed) if "♪" not in b0[2]]
 check("fit ignores song lines", max(abs(a0[0] - (b0[0] + 3.0)) for a0, b0 in real) < 0.12, r["text"])
 samples = make_audio(truth, 600)
 curves = S.speech_curves(samples)
-check("two independent hearings of the audio", set(curves) == {"loudness", "voice model"}
-      and len(curves["voice model"]) == len(curves["loudness"]))
+check("independent hearings of the audio (neural one when onnxruntime is there)",
+      {"loudness", "voice model"} <= set(curves) and ("neural voice" in curves) == S.silero_available()
+      and all(len(c) == len(curves["loudness"]) for c in curves.values()), str(list(curves)))
 r = S.align_best([(s0 + 6, e0 + 6, x) for s0, e0, x in truth], curves)
 check("best hearing chosen, both agree -> sure", r["agree"] and r["confidence"] >= 0.9 and
       max_err(r["cues"], truth) < 0.12, f"{r['hearing']} {r['all']}")
@@ -302,6 +303,54 @@ check("odd speed (not a frame-rate pair) found", max_err(r["cues"], truth) < 0.1
 other = [(s0 + 0.1, e0 - 0.1, "eng") for s0, e0, _ in truth]
 r = S.align_to_reference([((s0 - 2) * 23.976 / 25, (e0 - 2) * 23.976 / 25, x) for s0, e0, x in truth], other, 600)
 check("timing copied from another subtitle track", max_err(r["cues"], truth) < 0.15, r["text"])
+
+print("\n--- real (synthesised) speech: neural speech detector")
+SENT = ["Where are you going? I told you to wait for me at the gate.", "We don't have much time left.",
+        "Is that really the demon king's castle?", "Thank you. I will never forget this.",
+        "Stay behind me and don't make a sound.", "Fifty years passed in the blink of an eye.",
+        "You should eat something before we leave.", "That spell is older than this whole kingdom."]
+TTS = D / "tts"
+TTS.mkdir()
+ps = "Add-Type -AssemblyName System.Speech; $s=New-Object System.Speech.Synthesis.SpeechSynthesizer; " + \
+     "".join(f"$s.SetOutputToWaveFile('{TTS / f'{i}.wav'}'); $s.Speak(\"{t}\"); " for i, t in enumerate(SENT)) + \
+     "$s.Dispose()"
+tts_ok = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True).returncode == 0
+if not (tts_ok and S.silero_available()):
+    print("  (skipped: Windows speech synthesis or onnxruntime not available)")
+else:
+    voices = [np.frombuffer(subprocess.run([ffmpeg, "-v", "error", "-i", str(TTS / f"{i}.wav"), "-ac", "1", "-ar",
+                                            str(S.RATE), "-f", "s16le", "pipe:1"], capture_output=True).stdout,
+                            np.int16) for i in range(len(SENT))]
+    def trim(v):  # the synthesiser adds silence before/after: the line is the speech itself
+        loud = np.flatnonzero(np.abs(v.astype(np.int32)) > 600)
+        return v[loud[0]:loud[-1] + 1]
+    voices = [trim(v) for v in voices]
+    DUR2 = 300
+    n = DUR2 * S.RATE
+    tt = np.arange(n) / S.RATE
+    # quiet room noise + music under everything (chords that come and go), voices on top
+    mix = rng.normal(0, 200, n) + 1200 * (np.sin(2 * np.pi * 220 * tt) + 0.6 * np.sin(2 * np.pi * 277 * tt)) * \
+        (np.sin(2 * np.pi * tt / 40) > -0.2)
+    spoken, t = [], 3.0
+    k = 0
+    while t < DUR2 - 8:
+        v = voices[k % len(voices)].astype(np.float64)
+        i = int(t * S.RATE)
+        mix[i:i + len(v)] += v * 1.2
+        spoken.append((round(t, 3), round(t + len(v) / S.RATE, 3), SENT[k % len(SENT)]))
+        t += len(v) / S.RATE + float(rng.uniform(0.5, 6.0))
+        k += 1
+    mix = np.clip(mix, -32000, 32000).astype(np.int16)
+    neural = S.silero_curve(mix)
+    inside = S.cue_curve(spoken, len(neural)) > 0
+    check("neural detector hears the voices over music", neural[inside].mean() > 0.6 and
+          neural[~inside].mean() < 0.25, f"in {neural[inside].mean():.2f} / out {neural[~inside].mean():.2f}")
+    curves2 = S.speech_curves(mix)
+    for name, f in [("shift +5 s", lambda x: x - 5), ("25 fps", lambda x: (x + 2) * 23.976 / 25)]:
+        r = S.align_best([(f(s0), f(e0), x) for s0, e0, x in spoken], curves2)
+        err = max_err(r["cues"], spoken)
+        check(f"real speech, {name}: fixed, all three hearings agree", err < 0.2 and r["votes"] == 3,
+              f"{r['text']}, max error {err:.2f} s, {r['all']}")
 
 print("\n--- learning from correctly timed subtitles (sync_train)")
 import json  # noqa: E402

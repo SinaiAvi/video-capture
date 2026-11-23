@@ -59,6 +59,7 @@ def main():
             break
     print("bundled ffmpeg:", ff / "ffmpeg.exe")
     shutil.copytree(ROOT / "extension", TARGET / "extension")
+    shutil.copytree(APP / "models", TARGET / "models")  # Silero speech detector for the subtitle sync
     (TARGET / "HOW TO INSTALL.txt").write_text(
         "Video Capture\r\n=============\r\n\r\n"
         "1. Put this folder anywhere (for example C:\\Programs\\Video Capture) and start VideoCapture.exe.\r\n"

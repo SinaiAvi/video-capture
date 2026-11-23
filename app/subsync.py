@@ -322,7 +322,76 @@ def speech_curves(samples, model: dict | None = None) -> dict:
     raw = _spectrum_features(samples)  # computed once, shared
     lo, hi = np.percentile(raw["voice"], 15), np.percentile(raw["voice"], 97)
     loud = _smooth(np.clip((raw["voice"] - lo) / max(hi - lo, 1e-6), 0.0, 1.0), 5).astype(np.float32)
-    return {"loudness": loud, "voice model": speech_prob(features(samples, raw=raw), model)}
+    out = {"loudness": loud, "voice model": speech_prob(features(samples, raw=raw), model)}
+    neural = silero_curve(samples, len(loud))
+    if neural is not None:
+        out["neural voice"] = neural
+    return out
+
+
+# ----------------------------------------------------------------------------- neural speech detector
+# Silero VAD (MIT licence, github.com/snakers4/silero-vad), run with onnxruntime. Trained on thousands of
+# hours of speech in many languages; hears talking under music and effects far better than loudness.
+# Optional: without onnxruntime or the model file the other two hearings are used.
+SILERO_CHUNK, SILERO_CONTEXT = 256, 32    # at 8 kHz: 32 ms per decision, plus 4 ms of the previous chunk
+_silero = None
+
+
+def silero_path() -> Path | None:
+    try:
+        from paths import PROGRAM_DIR, SOURCE_DIR
+        dirs = (PROGRAM_DIR / "models", SOURCE_DIR / "models")
+    except ImportError:
+        dirs = (Path(__file__).parent / "models",)
+    return next((d / "silero_vad.onnx" for d in dirs if (d / "silero_vad.onnx").exists()), None)
+
+
+def _silero_session():
+    global _silero
+    if _silero is None:
+        _silero = False
+        path = silero_path()
+        if path:
+            try:
+                import onnxruntime as ort
+                opt = ort.SessionOptions()
+                opt.intra_op_num_threads = 2          # leave the CPU to video playback
+                opt.inter_op_num_threads = 1
+                opt.log_severity_level = 3
+                _silero = ort.InferenceSession(str(path), opt, providers=["CPUExecutionProvider"])
+            except Exception:  # onnxruntime missing / broken: fall back quietly
+                _silero = False
+    return _silero or None
+
+
+def silero_available() -> bool:
+    return _silero_session() is not None
+
+
+def silero_curve(samples, frames: int | None = None, streams: int = 32):
+    """Speech probability per 10 ms from Silero VAD, or None when it is not available. The audio is cut
+    into `streams` parts that run side by side as one batch (each keeps its own memory), ~1-2 s per episode."""
+    import numpy as np
+    sess = _silero_session()
+    if sess is None or len(samples) < SILERO_CHUNK * streams:
+        return None
+    x = samples.astype(np.float32) / 32768.0
+    per = -(-len(x) // (SILERO_CHUNK * streams)) * SILERO_CHUNK          # samples per stream, whole chunks
+    x = np.concatenate([x, np.zeros(per * streams - len(x), np.float32)]).reshape(streams, per)
+    steps = per // SILERO_CHUNK
+    state = np.zeros((2, streams, 128), np.float32)
+    ctx = np.zeros((streams, SILERO_CONTEXT), np.float32)
+    sr = np.array(RATE, dtype=np.int64)
+    probs = np.zeros((streams, steps), np.float32)
+    for k in range(steps):
+        chunk = x[:, k * SILERO_CHUNK:(k + 1) * SILERO_CHUNK]
+        out, state = sess.run(None, {"input": np.concatenate([ctx, chunk], axis=1), "state": state, "sr": sr})
+        probs[:, k] = out[:, 0]
+        ctx = chunk[:, -SILERO_CONTEXT:]
+    p = probs.reshape(-1)                                                    # one value per 32 ms, in order
+    n = frames or int(len(samples) / RATE * FPS)
+    idx = np.minimum((np.arange(n) / FPS * RATE / SILERO_CHUNK).astype(np.int64), len(p) - 1)
+    return _smooth(p[idx], 3).astype(np.float32)
 
 
 def cue_curve(cues: list[Cue], length: int, a: float = 1.0, b: float = 0.0, weights=None):
@@ -438,21 +507,24 @@ def _agree(c1: list[Cue], c2: list[Cue]) -> float:
 
 
 def align_best(cues: list[Cue], curves: dict, weights=None, progress=None) -> dict:
-    """Fit with every 'hearing' of the audio and keep the clearest one (highest z). When independent
-    hearings land on the same timing that is strong evidence: confidence goes up ('agree')."""
+    """Fit with every 'hearing' of the audio (loudness, voice model, neural voice) and vote: the fit that
+    most other hearings land on wins, the clearest one (highest z) among equals. Independent hearings
+    agreeing is strong evidence: confidence goes up ('agree', 'votes')."""
     results = {}
     names = list(curves)
     for k, name in enumerate(names):
         p = (lambda f, t, k=k: progress((k + f) / len(names), t)) if progress else None
         results[name] = align(cues, curves[name], progress=p, weights=weights)
-    name = max(results, key=lambda x: results[x]["z"])
+    votes = {x: sum(_agree(results[x]["cues"], results[y]["cues"]) < 0.25 for y in results if y != x)
+             for x in results}
+    name = max(results, key=lambda x: (votes[x], results[x]["z"]))
     r = dict(results[name])
-    r["hearing"] = name
-    others = [results[x] for x in results if x != name]
-    r["agree"] = bool(others) and all(_agree(r["cues"], o["cues"]) < 0.25 for o in others)
+    r["hearing"], r["votes"] = name, votes[name] + 1
+    r["agree"] = votes[name] >= 1
     if r["agree"]:
-        r["confidence"] = min(1.0, r["confidence"] + 0.35)
+        r["confidence"] = min(1.0, r["confidence"] + 0.35 * votes[name])
     r["all"] = {x: {"z": round(results[x]["z"], 1), "text": results[x]["text"]} for x in results}
+    r["fits"] = {x: results[x]["cues"] for x in results}
     return r
 
 
