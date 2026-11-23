@@ -1,0 +1,817 @@
+"""Main window (PySide6): sidebar with Captured / Downloads / Finished, grouped lists,
+progress bars, tray icon and notifications. All logic lives in manager.Manager."""
+
+import os
+import subprocess
+import time
+from pathlib import Path
+from urllib.parse import urlparse
+
+from PySide6.QtCore import QEvent, QRectF, QSize, Qt, QTimer
+from PySide6.QtGui import QAction, QColor, QFont, QKeySequence, QPainter, QPainterPath, QShortcut
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QHBoxLayout, QHeaderView, QLabel,
+                               QMainWindow, QMenu, QMessageBox, QPushButton, QStackedLayout, QStackedWidget,
+                               QStyle, QStyledItemDelegate, QStyleOptionViewItem, QToolButton, QTreeWidget,
+                               QTreeWidgetItem, QVBoxLayout, QWidget)
+
+from shiboken6 import isValid
+
+import naming
+import theme
+from logs import log
+from config import get as setting, in_schedule
+from fmt import fmt_duration, fmt_size, fmt_speed
+from gui_dialogs import DetailsDialog, DownloadDialog, SettingsDialog, confirm_remove
+from manager import Manager
+from tray import TrayIcon
+from library import Library
+from library_page import LibraryPage
+
+ID_ROLE = Qt.UserRole
+PROGRESS_ROLE = Qt.UserRole + 1
+
+PAGES = {
+    "captured": ("Captured", "link", ["Title", "Quality", "Length", "Site", "Captured", "Status"],
+                 [300, 110, 70, 130, 75, 230]),
+    "downloads": ("Downloads", "download", ["Name", "Quality", "Progress", "Speed", "Time left", "Status"],
+                  [260, 120, 250, 85, 75, 170]),
+    "finished": ("Finished", "check", ["Name", "Quality", "Size", "Length", "Finished", "Folder"],
+                 [280, 120, 85, 65, 100, 240]),
+}
+EMPTY = {
+    "captured": ("No videos captured yet", "Open a video page in Chrome or Edge and press play.\n"
+                                           "New videos appear here and a download window pops up."),
+    "downloads": ("Nothing downloading", "Downloads you start appear here with their progress."),
+    "finished": ("No finished downloads yet", "Verified videos are listed here, with their check results."),
+}
+ACTIONS = {  # page -> toolbar actions
+    "captured": ["download", "copy", "recheck", "details", "remove", "clear"],
+    "downloads": ["pause", "resume", "folder", "details", "remove", "clear"],
+    "finished": ["play", "folder", "details", "remove", "clear"],
+    "library": [],  # the Library page has its own buttons
+}
+ACTION_INFO = {  # key -> (label, icon, tooltip)
+    "download": ("Download", "download", "Open the download window for the selected video"),
+    "copy": ("Copy URL", "copy", "Copy the stream address"),
+    "recheck": ("Re-check", "refresh", "Read the stream again (qualities, length)"),
+    "details": ("Details", "info", "Everything known about this item"),
+    "remove": ("Remove", "delete", "Remove from the list"),
+    "clear": ("Clear", "clear", "Remove everything on this page"),
+    "pause": ("Pause", "pause", "Stop downloading; downloaded pieces are kept"),
+    "resume": ("Resume", "play", "Continue from the pieces already downloaded"),
+    "folder": ("Open folder", "folder", "Show the file in Explorer"),
+    "play": ("Play", "play", "Play in the built-in player - the episode is marked watched near the end"),
+}
+
+
+# ====================================================================== progress bar cell
+class ProgressDelegate(QStyledItemDelegate):
+    def __init__(self, window):
+        super().__init__(window)
+        self.w = window
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index):
+        data = index.data(PROGRESS_ROLE)
+        if not data:
+            return super().paint(painter, option, index)
+        c = self.w.colors
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        opt.text = ""
+        QApplication.style().drawControl(QStyle.CE_ItemViewItem, opt, painter, opt.widget)
+        frac, text, kind = data
+        r = option.rect.adjusted(6, 0, -10, 0)
+        bar = QRectF(r.x(), r.center().y() - 10, r.width(), 20)
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        path = QPainterPath()
+        path.addRoundedRect(bar, 10, 10)
+        painter.fillPath(path, QColor(c["track"]))
+        f = QFont(option.font)
+        f.setPointSizeF(8.8)
+        painter.setFont(f)
+        text_rect = bar.adjusted(10, 0, -10, 0)
+        painter.setPen(QColor(c["text"]))
+        painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignHCenter, text)
+        if frac > 0:
+            fill = QRectF(bar.x(), bar.y(), max(20.0, bar.width() * min(1.0, frac)), bar.height())
+            fp = QPainterPath()
+            fp.addRoundedRect(fill, 10, 10)
+            color = {"active": c["accent"], "done": c["success"], "failed": c["danger"],
+                     "paused": c["warn"]}.get(kind, c["muted"])
+            col = QColor(color)
+            if kind in ("queued",):
+                col.setAlpha(150)
+            painter.fillPath(fp, col)
+            # the part of the text over the filled bar is drawn in the contrast color - always readable
+            painter.setClipPath(fp)
+            painter.setPen(QColor(c["accent_text"]))
+            painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignHCenter, text)
+        painter.restore()
+
+    def sizeHint(self, option, index):
+        s = super().sizeHint(option, index)
+        return QSize(s.width(), max(s.height(), 34))
+
+
+# ====================================================================== sidebar button
+class NavButton(QPushButton):
+    def __init__(self, text: str, icon_name: str, colors: dict):
+        super().__init__()
+        self.setObjectName("nav")
+        self.setCheckable(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.icon_name = icon_name
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 0, 10, 0)
+        lay.setSpacing(10)
+        self.ic = QLabel()
+        self.tx = QLabel(text)
+        self.badge = QLabel("0")
+        self.badge.setObjectName("badge")
+        self.badge.setFixedHeight(20)
+        self.badge.setAlignment(Qt.AlignCenter)
+        for w in (self.ic, self.tx, self.badge):
+            w.setAttribute(Qt.WA_TransparentForMouseEvents)
+        lay.addWidget(self.ic)
+        lay.addWidget(self.tx)
+        lay.addStretch()
+        lay.addWidget(self.badge)
+        self.setMinimumHeight(40)
+        self.recolor(colors)
+
+    def recolor(self, colors: dict):
+        self.ic.setPixmap(theme.icon(self.icon_name, colors["text"], 18).pixmap(18, 18))
+
+    def set_count(self, n: int):
+        self.badge.setText(str(n))
+        self.badge.setVisible(n > 0)
+
+
+# ====================================================================== main window
+class MainWindow(QMainWindow):
+    def __init__(self, port: int | None = None, **manager_kwargs):
+        super().__init__()
+        self.setWindowTitle("Video Capture")
+        self.resize(1280, 720)
+        self.setMinimumSize(980, 560)
+        self.rows: dict[str, tuple[str, QTreeWidgetItem]] = {}  # item id -> (page, row)
+        self.groups: dict[tuple[str, str], QTreeWidgetItem] = {}
+        self.dialogs: list[DownloadDialog] = []
+        kwargs = dict(manager_kwargs)
+        if port is not None:
+            kwargs["port"] = port
+        self.m = Manager(listener=self, **kwargs)
+        self.lib = Library(Path(self.m.settings_file).parent, listener=self,
+                           client_id=str(self.m.settings.get("anilist_client_id") or os.environ.get(
+                               "ANILIST_CLIENT_ID", "")))
+        self.players = []
+        self.colors = theme.DARK if setting(self.m.settings, "theme") == "dark" else theme.LIGHT
+        self.tray = TrayIcon("Video Capture")
+        self._closing = False
+        self._build()
+        self.apply_theme()
+        self.m.start()
+        self._update_counts()
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._tick)
+        self.timer.start(250)
+        if self.lib.signed_in:
+            self.lib.sync()
+        for eps in list(self.lib.urls.values()):  # aniplus pages seen before: learn their exact links
+            for u in eps.values():
+                self.lib.learn_url(u)
+        self._lib_sync_timer = QTimer(self)  # pick up changes made on the phone / website
+        self._lib_sync_timer.timeout.connect(lambda: self.lib.signed_in and self.lib.sync())
+        self._lib_sync_timer.start(10 * 60 * 1000)
+
+    # ------------------------------------------------------------------ layout
+    def _build(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        h = QHBoxLayout(central)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(0)
+
+        side = QWidget()
+        side.setObjectName("sidebar")
+        side.setFixedWidth(230)
+        sv = QVBoxLayout(side)
+        sv.setContentsMargins(14, 18, 14, 14)
+        sv.setSpacing(4)
+        logo_row = QHBoxLayout()
+        self.logo = QLabel()
+        name = QLabel("Video Capture")
+        name.setObjectName("appName")
+        logo_row.addWidget(self.logo)
+        logo_row.addWidget(name)
+        logo_row.addStretch()
+        sv.addLayout(logo_row)
+        sv.addSpacing(18)
+        self.nav: dict[str, NavButton] = {}
+        group = QButtonGroup(self)
+        lb = NavButton("Library", "library", self.colors)
+        lb.clicked.connect(lambda _=False: self.show_page("library"))
+        group.addButton(lb)
+        sv.addWidget(lb)
+        sv.addSpacing(6)
+        self.nav["library"] = lb
+        for key, (label, ic, _, _) in PAGES.items():
+            b = NavButton(label, ic, self.colors)
+            b.clicked.connect(lambda _=False, k=key: self.show_page(k))
+            group.addButton(b)
+            sv.addWidget(b)
+            self.nav[key] = b
+        sv.addStretch()
+        self.conn = QLabel()
+        self.conn.setObjectName("statusPill")
+        self.conn.setWordWrap(True)
+        sv.addWidget(self.conn)
+        sv.addSpacing(8)
+        self.settings_btn = QPushButton("  Settings")
+        self.settings_btn.setObjectName("nav")
+        self.settings_btn.setCursor(Qt.PointingHandCursor)
+        self.settings_btn.clicked.connect(self.open_settings)
+        sv.addWidget(self.settings_btn)
+        h.addWidget(side)
+
+        content = QWidget()
+        content.setObjectName("content")
+        cv = QVBoxLayout(content)
+        cv.setContentsMargins(26, 20, 26, 18)
+        cv.setSpacing(12)
+        head = QHBoxLayout()
+        titles = QVBoxLayout()
+        titles.setSpacing(0)
+        self.page_title = QLabel()
+        self.page_title.setObjectName("pageTitle")
+        self.subtitle = QLabel()
+        self.subtitle.setObjectName("subtitle")
+        titles.addWidget(self.page_title)
+        titles.addWidget(self.subtitle)
+        head.addLayout(titles)
+        head.addStretch()
+        self.action_bar = QHBoxLayout()
+        self.action_bar.setSpacing(2)
+        head.addLayout(self.action_bar)
+        cv.addLayout(head)
+
+        self.stack = QStackedWidget()
+        self.trees: dict[str, QTreeWidget] = {}
+        self.page_stacks: dict[str, QStackedLayout] = {}
+        for key, (_, _, cols, widths) in PAGES.items():
+            page = QWidget()
+            st = QStackedLayout(page)
+            tree = QTreeWidget()
+            tree.setColumnCount(len(cols))
+            tree.setHeaderLabels(cols)
+            tree.setRootIsDecorated(key != "captured")
+            tree.setIndentation(18 if key != "captured" else 0)
+            tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
+            tree.setUniformRowHeights(True)
+            tree.setAllColumnsShowFocus(True)
+            tree.setContextMenuPolicy(Qt.CustomContextMenu)
+            tree.customContextMenuRequested.connect(lambda pos, k=key: self._context_menu(k, pos))
+            tree.itemDoubleClicked.connect(lambda *_, k=key: self._double_click(k))
+            tree.itemSelectionChanged.connect(self._update_actions)
+            hdr = tree.header()
+            hdr.setStretchLastSection(False)
+            hdr.setSectionResizeMode(QHeaderView.Interactive)
+            for i, w in enumerate(widths):
+                tree.setColumnWidth(i, w)
+            hdr.setSectionResizeMode(0, QHeaderView.Stretch)  # the name takes the free space - no side scrolling
+            hdr.setMinimumSectionSize(60)
+            if key == "downloads":
+                tree.setItemDelegateForColumn(2, ProgressDelegate(self))
+            st.addWidget(tree)
+            empty = QWidget()
+            ev = QVBoxLayout(empty)
+            ev.addStretch()
+            t1, t2 = QLabel(EMPTY[key][0]), QLabel(EMPTY[key][1])
+            t1.setObjectName("emptyTitle")
+            t2.setObjectName("emptyText")
+            for t in (t1, t2):
+                t.setAlignment(Qt.AlignCenter)
+                ev.addWidget(t)
+            ev.addStretch()
+            st.addWidget(empty)
+            self.stack.addWidget(page)
+            self.trees[key], self.page_stacks[key] = tree, st
+        self.library_page = LibraryPage(self)
+        self.stack.addWidget(self.library_page)  # index len(PAGES)
+        cv.addWidget(self.stack)
+        self.footer = QLabel()
+        self.footer.setObjectName("muted")
+        cv.addWidget(self.footer)
+        h.addWidget(content, 1)
+
+        QShortcut(QKeySequence.Delete, self, activated=lambda: self.do_action("remove"))
+        self.page = "captured"
+        self.nav["captured"].setChecked(True)
+        self.show_page("captured")
+
+    def apply_theme(self):
+        self.colors = theme.DARK if setting(self.m.settings, "theme") == "dark" else theme.LIGHT
+        QApplication.instance().setStyleSheet(theme.stylesheet(self.colors))
+        self.logo.setPixmap(theme.icon("video", self.colors["accent"], 24).pixmap(24, 24))
+        self.settings_btn.setIcon(theme.icon("settings", self.colors["text"], 18))
+        for b in self.nav.values():
+            b.recolor(self.colors)
+        self._build_actions()
+        for tree in self.trees.values():
+            tree.viewport().update()
+        if hasattr(self, "library_page"):
+            self.library_page.recolor()
+
+    def _build_actions(self):
+        while self.action_bar.count():
+            w = self.action_bar.takeAt(0).widget()
+            if w:
+                w.hide()  # hide now; deleteLater only frees it on the next event loop pass
+                w.deleteLater()
+        self.action_buttons = {}
+        for key in ACTIONS[self.page]:
+            label, ic, tip = ACTION_INFO[key]
+            b = QToolButton()
+            b.setObjectName("action")
+            b.setText(label)
+            b.setIcon(theme.icon(ic, self.colors["danger"] if key == "remove" else self.colors["text"], 18))
+            b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+            b.setToolTip(tip)
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda _=False, k=key: self.do_action(k))
+            self.action_bar.addWidget(b)
+            self.action_buttons[key] = b
+        self._update_actions()
+
+    def show_page(self, key: str):
+        self.page = key
+        self.nav[key].setChecked(True)
+        if key == "library":
+            self.stack.setCurrentIndex(len(PAGES))
+            self.page_title.setText("Library")
+            self._build_actions()
+            self.library_page.refresh()
+            self._update_header()
+            return
+        self.stack.setCurrentIndex(list(PAGES).index(key))
+        self.page_title.setText(PAGES[key][0])
+        self._build_actions()
+        self._update_empty(key)
+        self._update_header()
+
+    # ------------------------------------------------------------------ manager events
+    def item_changed(self, item: dict):
+        page = self.m.tab_for(item)
+        old = self.rows.get(item["id"])
+        if old and (page is None or old[0] != page or (page != "captured" and
+                                                         old[1].parent() is not self._group_row(page, item, False))):
+            self._remove_row(item["id"])
+            old = None
+        if item.get("pageUrl") and item.get("pageTitle"):
+            self.lib.note_page(item["pageUrl"], item["pageTitle"])  # learn aniplus episode links
+        if page == "finished" and self.page == "library":
+            QTimer.singleShot(0, self.library_page.refresh)
+        if page is None:
+            return
+        if old:
+            self._fill(old[1], item, page)
+            return
+        tree = self.trees[page]
+        row = QTreeWidgetItem()
+        row.setData(0, ID_ROLE, item["id"])
+        self._fill(row, item, page)
+        if page == "captured":
+            tree.insertTopLevelItem(0, row)
+        else:
+            self._group_row(page, item, True).addChild(row)
+        self.rows[item["id"]] = (page, row)
+        self._update_group_label(page, row.parent())
+        self._update_counts()
+
+    def item_removed(self, item: dict):
+        self._remove_row(item["id"])
+
+    def ask_download(self, item: dict, already: list[dict]):
+        d = DownloadDialog(self, item, self.m.settings, self._queue, already)
+        # Closed popups are deleted by Qt (WA_DeleteOnClose): forget them as soon as that happens,
+        # and never touch a deleted one (that crashed every later popup).
+        d.destroyed.connect(lambda *_, ref=d: self._forget_dialog(ref))
+        self.dialogs = [x for x in self.dialogs if isValid(x)] + [d]
+        d.show()
+        d.raise_()
+        d.activateWindow()
+
+    def _forget_dialog(self, d):
+        self.dialogs = [x for x in self.dialogs if x is not d and isValid(x)]
+
+    def open_dialogs(self) -> list:
+        """Download popups that are currently open."""
+        return [x for x in self.dialogs if isValid(x) and x.isVisible()]
+
+    def status(self, text: str):
+        self.footer.setText(text)
+
+    def notify(self, title: str, text: str, error: bool):
+        if setting(self.m.settings, "notify"):
+            self.tray.notify(title, text, error)
+
+    # ------------------------------------------------------------------ rows
+    def _group_row(self, page: str, item: dict, create: bool):
+        label = self.m.group(item)
+        key = (page, label)
+        g = self.groups.get(key)
+        if g is None and create:
+            g = QTreeWidgetItem([label])
+            g.setFirstColumnSpanned(True)
+            f = g.font(0)
+            f.setBold(True)
+            g.setFont(0, f)
+            g.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            self.trees[page].insertTopLevelItem(0, g)
+            g.setExpanded(True)
+            self.groups[key] = g
+        return g
+
+    def _update_group_label(self, page: str, g):
+        if g is None:
+            return
+        label = next(k[1] for k, v in self.groups.items() if v is g)
+        g.setText(0, f"{label}   ·   {g.childCount()}")
+        g.setForeground(0, QColor(self.colors["muted"]))
+
+    def _remove_row(self, item_id: str):
+        entry = self.rows.pop(item_id, None)
+        if not entry:
+            return
+        page, row = entry
+        parent = row.parent()
+        if parent:
+            parent.removeChild(row)
+            if parent.childCount() == 0:
+                tree = self.trees[page]
+                tree.takeTopLevelItem(tree.indexOfTopLevelItem(parent))
+                self.groups = {k: v for k, v in self.groups.items() if v is not parent}
+            else:
+                self._update_group_label(page, parent)
+        else:
+            tree = self.trees[page]
+            tree.takeTopLevelItem(tree.indexOfTopLevelItem(row))
+        self._update_counts()
+
+    def _fill(self, row: QTreeWidgetItem, item: dict, page: str):
+        info = item.get("info") or {}
+        c = self.colors
+        if page == "captured":
+            t = time.strftime("%H:%M", time.localtime(item["time"] / 1000)) if item.get("time") else ""
+            site = urlparse(item.get("pageUrl", "")).netloc or urlparse(item["url"]).netloc
+            quality = length = ""
+            if info.get("qualities"):
+                qs = info["qualities"]
+                quality = qs[0]["label"].split(" · ")[0] + (f"  +{len(qs) - 1}" if len(qs) > 1 else "")
+            if info.get("live"):
+                length = "Live"
+            elif info.get("duration"):
+                length = fmt_duration(info["duration"])
+            elif item.get("size"):
+                length = fmt_size(item["size"])
+            title = naming.strip_site(item.get("pageTitle") or "", item.get("pageUrl", "")) or item["url"]
+            vals = [title, quality, length, site, t, item.get("status", "")]
+            status_col = 5
+        else:
+            job = item["job"]
+            q = " · ".join(job["quality"]["label"].split(" · ")[:2])
+            name = Path(job["output"]).name
+            if page == "downloads":
+                prog = item.get("progress") or {}
+                done = prog.get("done", 0)
+                total = prog.get("total") or job.get("estimate") or 0
+                state = item.get("job_state")
+                kind = {"downloading": "active", "paused": "paused", "failed": "failed", "queued": "queued"}.get(
+                    state, "queued")
+                frac = min(1.0, done / total) if total else 0.0
+                phase = prog.get("phase")
+                if state == "downloading" and phase in ("Merging", "Verifying"):
+                    text, frac = ("Merging…" if phase == "Merging" else "Verifying…"), 1.0
+                else:
+                    text = f"{fmt_size(done)} / {'~' if total else ''}{fmt_size(total)}" if total else fmt_size(done)
+                    if frac:
+                        text = f"{frac * 100:.0f}%   ·   " + text
+                    if state in ("failed", "paused", "queued") and not done:
+                        text = {"failed": "Failed", "paused": "Paused", "queued": "Queued"}[state]
+                    elif state in ("failed", "paused"):
+                        text = f"{state.capitalize()} at {frac * 100:.0f}%   ·   {fmt_size(done)}"
+                row.setData(2, PROGRESS_ROLE, (frac, text, kind))
+                speed = fmt_speed(prog.get("speed", 0)) if state == "downloading" else ""
+                eta = fmt_duration(prog["eta"]) if state == "downloading" and prog.get("eta") else ""
+                status = item.get("status", "")
+                if state == "downloading" and status == "Downloading":
+                    done_p, total_p = prog.get("parts", (0, 0))
+                    conn = prog.get("connections") or 0
+                    status = f"{conn} conn · {done_p}/{total_p} pieces" if conn else f"{done_p}/{total_p} pieces"
+                vals = [name, q, "", speed, eta, status]
+                status_col = 5
+            else:
+                r = item.get("result") or {}
+                fin = time.strftime("%d/%m %H:%M", time.localtime(item["finished_at"])) if item.get(
+                    "finished_at") else ""
+                vals = [name, q, fmt_size(r.get("size", 0)), fmt_duration(r["duration"]) if r.get("duration") else "",
+                        fin, str(Path(job["output"]).parent)]
+                status_col = None
+        for i, v in enumerate(vals):
+            if row.text(i) != v:
+                row.setText(i, v)
+        row.setToolTip(0, vals[0])
+        if status_col is not None:
+            st = item.get("status", "")
+            color = c["danger"] if st.startswith(("Failed", "Error")) else (
+                c["success"] if st.startswith("Done") else (c["warn"] if st.startswith(("Paused", "Waiting"))
+                                                            else c["text"]))
+            row.setForeground(status_col, QColor(color))
+            row.setToolTip(status_col, st)
+        if page == "finished":
+            row.setToolTip(5, vals[5])
+
+    # ------------------------------------------------------------------ periodic
+    def _tick(self):
+        try:
+            self.m.poll()
+        except Exception:  # a bug must never stop the app from receiving captures / running downloads
+            log.exception("error in the app loop")
+            self.status("An internal error happened - it was written to the log (app\\logs). The app keeps running.")
+        while True:
+            try:
+                ev = self.tray.events.get_nowait()
+            except Exception:
+                break
+            if ev == "show":
+                self.show_window()
+            elif ev == "exit":
+                self.show_window()
+                self.close()
+                return
+        try:
+            self.lib.poll()
+            self._library_events()
+        except Exception:
+            log.exception("error in the library loop")
+        self._update_header()
+
+    # ------------------------------------------------------------------ library (AniList)
+    def _library_events(self):
+        if not self.m.server:
+            return
+        import queue as _q
+        import anilist
+        while True:
+            try:
+                ev = self.m.server.events.get_nowait()
+            except _q.Empty:
+                return
+            log.info("event from local server: %s", ev["type"])
+            if ev["type"] == "anilist-auth":
+                token = anilist.token_from_redirect(ev["url"])
+                log.info("AniList sign-in link received (token %s)", "found" if token else "MISSING")
+                if token:
+                    self.show_window()
+                    self.show_page("library")
+                    self.lib.sign_in_with_token(token)
+            elif ev["type"] == "visited":  # an aniplus show/episode page was opened: learn its links
+                self.lib.note_page(ev["pageUrl"], "")
+            elif ev["type"] == "watched":
+                msg = self.lib.watched(ev["pageUrl"], ev["pageTitle"], "browser")
+                if msg:
+                    self.status(msg)
+                    self.notify("Anime Tracker", msg, False)
+
+    def library_changed(self):
+        if hasattr(self, "library_page"):
+            self.library_page.refresh()
+        if hasattr(self, "trees"):
+            self._update_counts()
+
+    def library_message(self, text: str):
+        self.status(text)
+        if text.startswith(("Marked", "Watched")):
+            self.notify("Anime Tracker", text, False)
+
+    def play_file(self, path: str, media_id: int | None = None, episode: int | None = None,
+                  page_url: str = "", page_title: str = ""):
+        """Open the built-in player. Near the end the episode is marked watched on AniList."""
+        try:
+            from player import PlayerWindow
+        except ImportError:
+            os.startfile(path)
+            self.status("Built-in player not available - opened in your default player.")
+            return
+        lib = self.lib
+
+        def watched():
+            if media_id and episode:
+                msg = lib._mark(media_id, episode, Path(path).stem)
+            else:
+                msg = lib.watched(page_url, page_title, "player")
+            if msg:
+                self.status(msg)
+            lib.resume.pop(path, None)
+            lib.save()
+
+        def position(pos, dur):
+            if dur and 30 < pos < dur * 0.95:
+                lib.resume[path] = round(pos, 1)
+            else:
+                lib.resume.pop(path, None)
+
+        def next_ep():
+            dl = lib.downloaded(self.m.items).get(media_id, {})
+            later = sorted(x for x in dl if x > (episode or 0))
+            if later:
+                self.play_file(dl[later[0]], media_id, later[0])
+            else:
+                self.status("No later episode downloaded - use Watch next in Library to open it on aniplus.")
+
+        title = Path(path).stem
+        if media_id:
+            from anilist import title_of
+            m = (lib.entries.get(media_id) or {}).get("media") or {}
+            title = f"{title_of(m)} - episode {episode}" if m else title
+        p = PlayerWindow(path, title, self.colors, lib.resume.get(path, 0.0), on_watched=watched,
+                         on_position=position, on_next=next_ep if media_id else None)
+        self.players = [x for x in self.players if isValid(x)] + [p]
+        p.destroyed.connect(lambda *_: lib.save())
+        p.show()
+
+    def _update_header(self):
+        o = self.m.overall()
+        s = self.m.settings
+        bits = []
+        if o["running"]:
+            bits.append(f"{o['running']} downloading · {o['percent']:.0f}%"
+                        + (f" · {fmt_speed(o['speed'])}" if o["speed"] else ""))
+        else:
+            c = self.m.counts()
+            bits.append(f"{c['captured']} captured · {c['downloads']} in downloads · {c['finished']} finished")
+        if setting(s, "speed_limit_mbps"):
+            bits.append(f"limit {setting(s, 'speed_limit_mbps'):g} MB/s")
+        if setting(s, "schedule_enabled"):
+            bits.append(f"schedule {setting(s, 'schedule_from')}–{setting(s, 'schedule_to')}"
+                        + ("" if in_schedule(s) else " (waiting)"))
+        self.subtitle.setText("   ·   ".join(bits))
+        listening = self.m.server is not None
+        self.conn.setText(("●  Ready - listening for the browser extension" if listening else
+                           "●  Port busy - is Video Capture already running?"))
+        self.conn.setStyleSheet(f"color: {self.colors['success'] if listening else self.colors['danger']};")
+        if o["running"]:
+            self.tray.set_tooltip(f"Video Capture - {o['running']} downloading, {o['percent']:.0f}%")
+
+    def _update_counts(self):
+        c = self.m.counts()
+        c["library"] = len(self.lib.unmatched)  # shows waiting to be matched
+        for k, b in self.nav.items():
+            b.set_count(c.get(k, 0))
+        for k in PAGES:
+            self._update_empty(k)
+
+    def _update_empty(self, key: str):
+        st = self.page_stacks[key]
+        st.setCurrentIndex(0 if self.trees[key].topLevelItemCount() else 1)
+
+    # ------------------------------------------------------------------ selection & actions
+    def selected(self) -> list[dict]:
+        if self.page not in self.trees:
+            return []
+        tree = self.trees[self.page]
+        ids = []
+        for row in tree.selectedItems():
+            if row.data(0, ID_ROLE):
+                ids.append(row.data(0, ID_ROLE))
+            else:  # a group header selects the whole group
+                ids += [row.child(i).data(0, ID_ROLE) for i in range(row.childCount())]
+        seen, out = set(), []
+        for i in ids:
+            it = self.m.find(i)
+            if it and i not in seen:
+                seen.add(i)
+                out.append(it)
+        return out
+
+    def _update_actions(self):
+        sel = self.selected()
+        for key, b in getattr(self, "action_buttons", {}).items():
+            b.setEnabled(key == "clear" or bool(sel))
+
+    def _double_click(self, page: str):
+        {"captured": lambda: self.do_action("download"), "downloads": lambda: self.do_action("details"),
+         "finished": lambda: self.do_action("folder")}[page]()  # never auto-play: no surprise sound
+
+    def _context_menu(self, page: str, pos):
+        if not self.selected():
+            return
+        menu = QMenu(self)
+        for key in ACTIONS[page]:
+            if key == "clear":
+                continue
+            label, ic, _ = ACTION_INFO[key]
+            a = QAction(theme.icon(ic, self.colors["danger"] if key == "remove" else self.colors["text"], 16),
+                        label, menu)
+            a.triggered.connect(lambda _=False, k=key: self.do_action(k))
+            menu.addAction(a)
+        menu.exec(self.trees[page].viewport().mapToGlobal(pos))
+
+    def do_action(self, key: str):
+        sel = self.selected()
+        if key == "download":
+            if not sel:
+                return
+            item = sel[0]
+            if (item.get("info") or {}).get("role") in (None, "error"):
+                QMessageBox.information(self, "Not ready", "This stream could not be read. Try Re-check, or play the "
+                                                           "video again in the browser to capture a fresh link.")
+                return
+            if item["id"] not in self.m.active:
+                self.ask_download(item, self.m.already_downloaded(item))
+        elif key == "copy" and sel:
+            QApplication.clipboard().setText("\n".join(x["url"] for x in sel))
+            self.status(f"Copied {len(sel)} address(es)")
+        elif key == "recheck":
+            self.m.recheck(sel)
+        elif key == "details" and sel:
+            DetailsDialog(self, sel[0], self.m.group(sel[0])).show()
+        elif key == "pause":
+            self.m.stop(sel)
+        elif key == "resume":
+            self.m.resume(sel)
+        elif key == "play" and sel and sel[0].get("job"):
+            it = sel[0]
+            out = it["job"]["output"]
+            if not Path(out).exists():
+                QMessageBox.information(self, "Missing", "The file is no longer there.")
+                return
+            p = naming.parse_title(it.get("pageTitle") or "", it.get("pageUrl") or "")
+            from library import show_key
+            mid = self.lib.map.get(show_key(p["series"], p["season"])) if p["series"] else None
+            self.play_file(out, mid, p["episode"] if mid else None, it.get("pageUrl", ""), it.get("pageTitle", ""))
+        elif key == "folder" and sel and sel[0].get("job"):
+            out = Path(sel[0]["job"]["output"])
+            if out.exists():
+                subprocess.Popen(["explorer", "/select,", str(out)])
+            elif out.parent.exists():
+                os.startfile(out.parent)
+        elif key in ("remove", "clear"):
+            items = sel if key == "remove" else [x for x in self.m.items if self.m.tab_for(x) == self.page]
+            items = [x for x in items if x["id"] not in self.m.active]
+            if not items:
+                if key == "remove" and sel:
+                    QMessageBox.information(self, "Downloading", "Pause the running download first.")
+                return
+            choice = confirm_remove(self, len(items), self.m.leftover_bytes(items), self.page == "finished")
+            if choice:
+                n = self.m.remove(items, delete_pieces=(choice == "delete"))
+                self.status(f"Removed {n} item(s)" + (" and their downloaded pieces" if choice == "delete" else ""))
+
+    def _queue(self, item: dict, job: dict):
+        if not self.m.queue_download(item, job):
+            QMessageBox.information(self, "Already downloading", "This video is downloading right now.")
+        elif self.page == "captured":
+            self.status(f"Downloading {Path(job['output']).name} - see the Downloads page")
+
+    def open_settings(self):
+        def saved():
+            self.m.save_settings()
+            self.apply_theme()
+            for item in self.m.items:
+                if not item.get("hidden"):
+                    self.item_changed(item)
+        SettingsDialog(self, self.m.settings, saved).exec()
+
+    # ------------------------------------------------------------------ window / tray
+    def changeEvent(self, event):
+        if event.type() == QEvent.WindowStateChange and self.isMinimized() and \
+                setting(self.m.settings, "minimize_to_tray") and self.tray.available:
+            QTimer.singleShot(0, self.hide)
+            if not self.m.settings.get("tray_hint_shown"):
+                self.m.settings["tray_hint_shown"] = True
+                self.m.save_settings()
+                self.tray.notify("Video Capture is still running", "It keeps downloading. Click the tray icon to "
+                                                                   "open it.")
+        super().changeEvent(event)
+
+    def show_window(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def closeEvent(self, event):
+        if self.m.active and QMessageBox.question(
+                self, "Downloads running", "Downloads are in progress. Stop them and exit?\n"
+                                           "Downloaded pieces are kept - press Resume next time.") != QMessageBox.Yes:
+            event.ignore()
+            return
+        self.timer.stop()
+        for p in self.players:
+            if isValid(p):
+                p.close()
+        self.lib.save()
+        self.m.close()
+        self.tray.close()
+        event.accept()

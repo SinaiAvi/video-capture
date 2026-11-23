@@ -1,0 +1,373 @@
+// Video Capture - background service worker.
+// Watches every network response the browser receives, picks out real media
+// (whole files and stream manifests, not the thousands of small segments),
+// remembers the request headers the site used (Referer, Cookie, User-Agent...)
+// so the desktop app can repeat the request exactly, and sends it to the app.
+
+const APP_URL = "http://127.0.0.1:9614";
+const MIN_FILE_BYTES = 300 * 1024; // ignore tiny clips: ads, previews, UI sounds
+
+// Extensions that mark a whole media file or a manifest.
+const MANIFEST_HLS = /\.m3u8?(?:[?#]|$)/i;
+const MANIFEST_DASH = /\.mpd(?:[?#]|$)/i;
+const FILE_EXT = /\.(mp4|m4v|webm|mkv|mov|flv|f4v|avi|wmv|3gp|mp3|m4a|aac|ogg|oga|opus|wav|flac)(?:[?#]|$)/i;
+
+// Things that are pieces of a stream, never the whole video.
+const SEGMENT_EXT = /\.(ts|m4s|m4f|cmfv|cmfa|cmft|vtt|webvtt|key)(?:[?#]|$)/i;
+const SEGMENT_NAME = /(?:^|[\/_\-.])(seg|segment|frag|fragment|chunk|part)[_\-]?\d+/i;
+const SEGMENT_TYPES = ["video/mp2t", "video/iso.segment", "audio/iso.segment"];
+
+const HLS_TYPES = ["application/vnd.apple.mpegurl", "application/x-mpegurl", "audio/mpegurl", "audio/x-mpegurl"];
+const DASH_TYPES = ["application/dash+xml"];
+
+// Request headers we must not replay (the app sets these itself).
+const DROP_HEADERS = new Set(["range", "host", "content-length", "connection", "accept-encoding", "if-range", "if-none-match", "if-modified-since"]);
+
+const pendingHeaders = new Map(); // requestId -> request headers
+
+function header(list, name) {
+  if (!list) return "";
+  const h = list.find((x) => x.name.toLowerCase() === name);
+  return h ? h.value || "" : "";
+}
+
+function totalSize(responseHeaders, status) {
+  // 206 responses: "Content-Range: bytes 0-1023/987654" -> total is after the slash.
+  const range = header(responseHeaders, "content-range");
+  const m = range.match(/\/(\d+)\s*$/);
+  if (m) return Number(m[1]);
+  const len = Number(header(responseHeaders, "content-length"));
+  return status === 200 && len > 0 ? len : 0;
+}
+
+function classify(url, contentType) {
+  const path = url.split(/[?#]/)[0];
+  const ct = contentType.toLowerCase().split(";")[0].trim();
+
+  if (HLS_TYPES.includes(ct) || MANIFEST_HLS.test(path)) return "hls";
+  if (DASH_TYPES.includes(ct) || MANIFEST_DASH.test(path)) return "dash";
+
+  if (SEGMENT_TYPES.includes(ct) || SEGMENT_EXT.test(path) || SEGMENT_NAME.test(path)) return null;
+
+  if (ct.startsWith("video/") || ct.startsWith("audio/")) return "file";
+  if (FILE_EXT.test(path) && (ct === "" || ct === "application/octet-stream" || ct === "binary/octet-stream")) return "file";
+  return null;
+}
+
+async function getSettings() {
+  const s = await chrome.storage.local.get({ autoSend: true });
+  return s;
+}
+
+async function getTabItems(tabId) {
+  const key = "tab_" + tabId;
+  const data = await chrome.storage.session.get({ [key]: [] });
+  return data[key];
+}
+
+async function setTabItems(tabId, items) {
+  await chrome.storage.session.set({ ["tab_" + tabId]: items });
+  if (tabId >= 0) {
+    chrome.action.setBadgeText({ tabId, text: items.length ? String(items.length) : "" }).catch(() => {});
+    chrome.action.setBadgeBackgroundColor({ tabId, color: "#1a73e8" }).catch(() => {});
+  }
+}
+
+async function sendToApp(item) {
+  try {
+    const r = await fetch(APP_URL + "/capture", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(item),
+    });
+    return r.ok;
+  } catch (e) {
+    return false; // app not running
+  }
+}
+
+// URLs the app decided to hide (quality-only parts of a master playlist, ads).
+async function getHidden() {
+  try {
+    const r = await fetch(APP_URL + "/hidden");
+    return r.ok ? (await r.json()).urls : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+// Badge = number of real videos (the app needs a few seconds to classify each stream).
+async function refreshBadge(tabId) {
+  if (tabId < 0) return;
+  const hidden = new Set(await getHidden());
+  const n = (await getTabItems(tabId)).filter((x) => !hidden.has(x.url)).length;
+  chrome.action.setBadgeText({ tabId, text: n ? String(n) : "" }).catch(() => {});
+}
+
+// Serialize storage updates so parallel responses don't overwrite each other.
+let queue = Promise.resolve();
+function enqueue(fn) {
+  queue = queue.then(fn).catch((e) => console.warn("Video Capture:", e));
+  return queue;
+}
+
+async function recordMedia(details, kind, contentType, size, requestHeaders) {
+  let pageUrl = details.initiator || "";
+  let pageTitle = "";
+  if (details.tabId >= 0) {
+    try {
+      const tab = await chrome.tabs.get(details.tabId);
+      pageUrl = tab.url || pageUrl;
+      pageTitle = tab.title || "";
+    } catch (e) { /* tab closed */ }
+  }
+
+  const headers = {};
+  for (const h of requestHeaders || []) {
+    if (!DROP_HEADERS.has(h.name.toLowerCase()) && !h.name.startsWith(":")) headers[h.name] = h.value || "";
+  }
+
+  const item = {
+    url: details.url,
+    kind,               // "file" | "hls" | "dash"
+    contentType,
+    size,               // bytes, 0 if unknown (always 0 for manifests)
+    method: details.method,
+    headers,            // exact headers the browser sent (incl. Cookie, Referer)
+    pageUrl,
+    pageTitle,
+    tabId: details.tabId,
+    time: Date.now(),
+    sent: false,
+  };
+
+  await enqueue(async () => {
+    const items = await getTabItems(details.tabId);
+    const existing = items.find((x) => x.url === item.url);
+    if (existing) {
+      if (!existing.size && item.size) existing.size = item.size;
+      await setTabItems(details.tabId, items);
+      return;
+    }
+    items.push(item);
+    await setTabItems(details.tabId, items);
+    await flushUnsent();
+  });
+}
+
+// Send everything the app hasn't received yet, oldest first (keys, then media).
+// Covers the app being started after the page loaded: the master playlist and key
+// are requested on page load, before the user presses play. Runs inside enqueue().
+async function flushUnsent() {
+  const { autoSend } = await getSettings();
+  if (!autoSend) return;
+
+  const { pendingKeys = [] } = await chrome.storage.session.get("pendingKeys");
+  while (pendingKeys.length) {
+    if (!(await sendToApp(pendingKeys[0]))) {
+      await chrome.storage.session.set({ pendingKeys });
+      return; // app not running - try again later
+    }
+    pendingKeys.shift();
+  }
+  await chrome.storage.session.set({ pendingKeys });
+
+  const all = await chrome.storage.session.get(null);
+  const unsent = [];
+  for (const [key, items] of Object.entries(all)) {
+    if (key.startsWith("tab_")) for (const it of items) if (!it.sent) unsent.push([key, it]);
+  }
+  unsent.sort((a, b) => a[1].time - b[1].time);
+  const touched = new Set();
+  for (const [key, it] of unsent) {
+    if (!(await sendToApp(it))) break;
+    it.sent = true;
+    touched.add(key);
+  }
+  for (const key of touched) {
+    await chrome.storage.session.set({ [key]: all[key] });
+    const tabId = Number(key.slice(4));
+    setTimeout(() => refreshBadge(tabId), 2000);
+    setTimeout(() => refreshBadge(tabId), 6000);
+  }
+}
+
+// "Watched" reports wait here while the app is closed (sent when it runs again). Runs inside enqueue().
+async function flushWatched() {
+  const { pendingWatched = [] } = await chrome.storage.session.get("pendingWatched");
+  while (pendingWatched.length) {
+    try {
+      const r = await fetch(APP_URL + "/watched", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(pendingWatched[0]),
+      });
+      if (!r.ok && r.status !== 400) break;
+    } catch (e) {
+      break; // app not running
+    }
+    pendingWatched.shift();
+  }
+  await chrome.storage.session.set({ pendingWatched });
+}
+
+// Retry regularly, so captures made while the app was closed arrive once it starts.
+chrome.alarms.create("flush", { periodInMinutes: 0.5 });
+chrome.alarms.onAlarm.addListener((a) => {
+  if (a.name === "flush") { enqueue(flushUnsent); enqueue(flushWatched); }
+});
+chrome.runtime.onStartup.addListener(() => enqueue(flushUnsent));
+
+// Encrypted HLS: the player fetches a 16-byte AES key, often from an address that
+// requires the player's authorization (header or cookie). Send those exact request
+// headers to the app so it can fetch the same key for the download.
+const KEY_PATH = /(?:^|[\/_.\-])keys?(?:[\/_.\-?]|$)/i;
+
+function isKeyRequest(details, contentType) {
+  const path = details.url.split(/[?#]/)[0];
+  const len = Number(header(details.responseHeaders, "content-length") || -1);
+  const ct = contentType.toLowerCase();
+  if (ct.includes("html") || ct.includes("json") || ct.startsWith("image/") || ct.includes("javascript")) return false;
+  return (KEY_PATH.test(path) && len <= 64) || (len === 16 && /\.key(?:$)|\/key/i.test(path));
+}
+
+function sendKey(details, requestHeaders) {
+  const headers = {};
+  for (const h of requestHeaders || []) {
+    if (!DROP_HEADERS.has(h.name.toLowerCase()) && !h.name.startsWith(":")) headers[h.name] = h.value || "";
+  }
+  const key = { url: details.url, kind: "key", headers, method: details.method,
+                pageUrl: details.initiator || "", time: Date.now() };
+  enqueue(async () => {
+    const { pendingKeys = [] } = await chrome.storage.session.get("pendingKeys");
+    pendingKeys.push(key);
+    await chrome.storage.session.set({ pendingKeys: pendingKeys.slice(-20) });
+    await flushUnsent();
+  });
+}
+
+// 1) Remember the exact headers each request was sent with.
+chrome.webRequest.onSendHeaders.addListener(
+  (details) => {
+    pendingHeaders.set(details.requestId, details.requestHeaders);
+  },
+  { urls: ["<all_urls>"] },
+  ["requestHeaders", "extraHeaders"]
+);
+
+// 2) When the response headers arrive, decide whether it is media.
+chrome.webRequest.onHeadersReceived.addListener(
+  (details) => handleResponse(details),
+  { urls: ["<all_urls>"], types: ["media", "xmlhttprequest", "other", "object", "main_frame", "sub_frame"] },
+  ["responseHeaders", "extraHeaders"]
+);
+
+// Responses served from the browser cache skip onHeadersReceived; catch them here.
+chrome.webRequest.onResponseStarted.addListener(
+  (details) => { if (details.fromCache) handleResponse(details); },
+  { urls: ["<all_urls>"], types: ["media", "xmlhttprequest", "other", "object", "main_frame", "sub_frame"] },
+  ["responseHeaders", "extraHeaders"]
+);
+
+function handleResponse(details) {
+    const requestHeaders = pendingHeaders.get(details.requestId);
+    pendingHeaders.delete(details.requestId);
+
+    if (details.method !== "GET" && details.method !== "POST") return;
+    if (details.statusCode < 200 || details.statusCode >= 300) return;
+    if (details.url.startsWith(APP_URL)) return;
+
+    const contentType = header(details.responseHeaders, "content-type");
+    const kind = classify(details.url, contentType);
+    if (!kind) {
+      if (isKeyRequest(details, contentType)) sendKey(details, requestHeaders);
+      return;
+    }
+
+    const size = totalSize(details.responseHeaders, details.statusCode);
+    if (kind === "file" && size > 0 && size < MIN_FILE_BYTES) return;
+
+    recordMedia(details, kind, contentType, size, requestHeaders);
+}
+
+const forget = (details) => pendingHeaders.delete(details.requestId);
+chrome.webRequest.onErrorOccurred.addListener(forget, { urls: ["<all_urls>"] });
+chrome.webRequest.onCompleted.addListener(forget, { urls: ["<all_urls>"] });
+
+// An aniplus show or episode page was opened: the app reads it to learn the exact episode links
+// (only these aniplus addresses are sent, nothing else about your browsing).
+const ANIPLUS_PAGE = /^https:\/\/(?:www\.)?aniplus\.co\/(?:anime|episode)\/\d+/;
+
+// New page in the tab -> start a fresh list.
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.url && ANIPLUS_PAGE.test(changeInfo.url)) {
+    fetch(APP_URL + "/visited", { method: "POST", headers: { "Content-Type": "application/json" },
+                                  body: JSON.stringify({ pageUrl: changeInfo.url }) }).catch(() => {});
+  }
+  if (changeInfo.url) {
+    enqueue(async () => {
+      const items = await getTabItems(tabId);
+      // Keep items captured in the last 2s: the new page's first media can
+      // arrive before the "url changed" event does.
+      const fresh = items.filter((x) => Date.now() - x.time < 2000 && x.pageUrl === changeInfo.url);
+      await setTabItems(tabId, fresh);
+    });
+  }
+});
+chrome.tabs.onRemoved.addListener((tabId) => chrome.storage.session.remove("tab_" + tabId));
+
+// Messages from the popup.
+chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+  (async () => {
+    if (msg.type === "list") {
+      reply({ items: await getTabItems(msg.tabId), settings: await getSettings() });
+    } else if (msg.type === "send") {
+      const items = await getTabItems(msg.tabId);
+      const item = items.find((x) => x.url === msg.url);
+      const ok = item ? await sendToApp(item) : false;
+      if (item && ok) { item.sent = true; await setTabItems(msg.tabId, items); }
+      reply({ ok });
+    } else if (msg.type === "keydata") {
+      // exact key bytes the page's player received (from hook.js)
+      if (typeof msg.url === "string" && /^[0-9a-f]{32}$/.test(msg.hex || "")) {
+        const key = { url: msg.url, kind: "key", headers: {}, keyHex: msg.hex,
+                      pageUrl: (sender.tab && sender.tab.url) || sender.url || "", time: Date.now() };
+        enqueue(async () => {
+          const { pendingKeys = [] } = await chrome.storage.session.get("pendingKeys");
+          pendingKeys.push(key);
+          await chrome.storage.session.set({ pendingKeys: pendingKeys.slice(-20) });
+          await flushUnsent();
+        });
+      }
+      reply({ ok: true });
+    } else if (msg.type === "watched") {
+      // an episode on this tab was played to the end: the app marks it watched (AniList)
+      const tab = sender.tab || {};
+      const ev = { pageUrl: tab.url || "", pageTitle: tab.title || "", position: msg.position,
+                   duration: msg.duration, time: Date.now() };
+      if (/^https?:/.test(ev.pageUrl)) {
+        enqueue(async () => {
+          const { pendingWatched = [] } = await chrome.storage.session.get("pendingWatched");
+          pendingWatched.push(ev);
+          await chrome.storage.session.set({ pendingWatched: pendingWatched.slice(-30) });
+          await flushWatched();
+        });
+      }
+      reply({ ok: true });
+    } else if (msg.type === "hidden") {
+      reply({ urls: await getHidden() });
+    } else if (msg.type === "ping") {
+      try {
+        const r = await fetch(APP_URL + "/ping");
+        reply({ ok: r.ok });
+      } catch (e) {
+        reply({ ok: false });
+      }
+    } else if (msg.type === "clear") {
+      await setTabItems(msg.tabId, []);
+      reply({ ok: true });
+    } else if (msg.type === "settings") {
+      await chrome.storage.local.set(msg.settings);
+      reply({ ok: true });
+    }
+  })();
+  return true; // async reply
+});

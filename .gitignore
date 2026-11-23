@@ -1,0 +1,26 @@
+# Personal data - never commit (contains site cookies, stream keys, your list and AniList sign-in)
+app/captures.json
+app/keys.json
+app/settings.json
+app/library.json
+app/anilist_account.json
+*.tmp
+
+# Logs and caches
+app/logs/
+app/cache/
+__pycache__/
+*.pyc
+
+# Bundled ffmpeg binaries (download separately: winget install Gyan.FFmpeg)
+app/ffmpeg/
+
+# Build output (python build.py)
+build/work/
+build/icon.ico
+build/icon.png
+dist/
+
+# Test run output and generated test videos (recreated by the tests)
+tests/_work/
+tests/media/

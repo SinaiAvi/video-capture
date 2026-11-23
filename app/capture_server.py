@@ -1,0 +1,159 @@
+"""Local HTTP server that receives captured media URLs from the browser extension.
+
+Listens on 127.0.0.1 only (never reachable from the network). Requests are
+accepted only from browser extensions: a normal web page cannot fake the
+Origin header, so a malicious site cannot push URLs into the app.
+"""
+
+import json
+import os
+import queue
+import re
+import socket
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HOST = "127.0.0.1"
+PORT = int(os.environ.get("VC_PORT", "9614"))  # the extension talks to 9614; VC_PORT is for testing
+MAX_BODY = 1024 * 1024  # 1 MB is far more than any capture needs
+
+ALLOWED_ORIGIN_PREFIXES = ("chrome-extension://", "moz-extension://", "extension://")
+KINDS = {"file", "hls", "dash", "key"}  # "key" = AES key request (headers only, not shown)
+
+
+def _origin_ok(origin: str | None) -> bool:
+    # Extension service workers with host permissions may send no Origin at all;
+    # web pages always send their own http(s) origin, which we reject.
+    if not origin:
+        return True
+    return origin.startswith(ALLOWED_ORIGIN_PREFIXES)
+
+
+def _clean(item: dict) -> dict | None:
+    url = item.get("url")
+    if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+        return None
+    kind = item.get("kind") if item.get("kind") in KINDS else "file"
+    headers = item.get("headers") if isinstance(item.get("headers"), dict) else {}
+    headers = {str(k): str(v) for k, v in headers.items()}
+    size = item.get("size")
+    key_hex = item.get("keyHex")
+    return {
+        "keyHex": key_hex if kind == "key" and isinstance(key_hex, str) and re.fullmatch(r"[0-9a-f]{32}", key_hex) else None,
+        "url": url,
+        "kind": kind,
+        "contentType": str(item.get("contentType") or ""),
+        "size": int(size) if isinstance(size, (int, float)) and size > 0 else 0,
+        "method": "POST" if item.get("method") == "POST" else "GET",
+        "headers": headers,
+        "pageUrl": str(item.get("pageUrl") or ""),
+        "pageTitle": str(item.get("pageTitle") or ""),
+        "time": item.get("time") if isinstance(item.get("time"), (int, float)) else 0,
+    }
+
+
+def _clean_event(path: str, item) -> dict | None:
+    """/watched: {pageUrl, pageTitle, position, duration} from the extension (an episode played to the end).
+    /anilist-auth: {url} - the AniList sign-in link, handed over by a second copy of the app."""
+    if not isinstance(item, dict):
+        return None
+    if path == "/anilist-auth":
+        url = item.get("url")
+        return {"type": "anilist-auth", "url": url} if isinstance(url, str) and url.startswith("animetracker://")             and len(url) < 4096 else None
+    page = item.get("pageUrl")
+    if not isinstance(page, str) or not page.startswith(("http://", "https://")):
+        return None
+    if path == "/visited":  # only aniplus show/episode pages are of interest
+        ok = re.match(r"^https://(?:www\.)?aniplus\.co/(?:anime|episode)/\d+", page)
+        return {"type": "visited", "pageUrl": page[:300]} if ok else None
+    num = lambda v: float(v) if isinstance(v, (int, float)) and v >= 0 else 0.0  # noqa: E731
+    return {"type": "watched", "pageUrl": page[:2048], "pageTitle": str(item.get("pageTitle") or "")[:500],
+            "position": num(item.get("position")), "duration": num(item.get("duration"))}
+
+
+class _Handler(BaseHTTPRequestHandler):
+    server_version = "VideoCapture/1.0"
+
+    def log_message(self, fmt, *args):  # keep the console quiet
+        pass
+
+    def _reply(self, code: int, body: dict):
+        data = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if not _origin_ok(self.headers.get("Origin")):
+            return self._reply(403, {"error": "forbidden"})
+        if self.path == "/ping":
+            return self._reply(200, {"app": "video-capture", "version": 1})
+        if self.path == "/hidden":
+            # URLs the app decided are not worth showing (single-quality parts of a
+            # master playlist, ads) so the extension popup can hide them too.
+            return self._reply(200, {"urls": list(self.server.hidden)})
+        self._reply(404, {"error": "not found"})
+
+    def do_POST(self):
+        if not _origin_ok(self.headers.get("Origin")):
+            return self._reply(403, {"error": "forbidden"})
+        if self.path not in ("/capture", "/watched", "/anilist-auth", "/visited"):
+            return self._reply(404, {"error": "not found"})
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0 or length > MAX_BODY:
+            return self._reply(400, {"error": "bad length"})
+        try:
+            item = json.loads(self.rfile.read(length))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return self._reply(400, {"error": "bad json"})
+        if self.path in ("/watched", "/anilist-auth", "/visited"):
+            event = _clean_event(self.path, item)
+            if not event:
+                return self._reply(400, {"error": "bad item"})
+            self.server.events.put(event)
+            return self._reply(200, {"ok": True})
+        cleaned = _clean(item) if isinstance(item, dict) else None
+        if not cleaned:
+            return self._reply(400, {"error": "bad item"})
+        self.server.captures.put(cleaned)
+        self._reply(200, {"ok": True})
+
+
+class _ExclusiveServer(ThreadingHTTPServer):
+    # Python's default (SO_REUSEADDR) lets a second copy of the app bind the same
+    # port on Windows without any error; then captures go to a random copy.
+    allow_reuse_address = False
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+class CaptureServer:
+    """Runs the HTTP server on a background thread. New captures land in `.captures`."""
+
+    def __init__(self, host: str = HOST, port: int = PORT):
+        self.captures: "queue.Queue[dict]" = queue.Queue()
+        self._httpd = _ExclusiveServer((host, port), _Handler)
+        self._httpd.daemon_threads = True
+        self._httpd.captures = self.captures
+        self.events: "queue.Queue[dict]" = queue.Queue()  # watched episodes, AniList sign-in
+        self._httpd.events = self.events
+        self._httpd.hidden = frozenset()
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+
+    def set_hidden(self, urls):
+        self._httpd.hidden = frozenset(urls)  # swapped atomically; read by handler threads
+
+    def start(self):
+        self._thread.start()
+
+    def stop(self):
+        self._httpd.shutdown()
+        self._httpd.server_close()

@@ -1,0 +1,465 @@
+"""Qt dialogs: download popup, settings, details."""
+
+import os
+import shutil
+from datetime import datetime
+from pathlib import Path
+
+from PySide6.QtCore import QTime, Qt, QTimer
+from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout,
+                               QHBoxLayout, QLabel, QLayout, QLineEdit, QSizePolicy, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
+                               QTimeEdit, QVBoxLayout, QWidget)
+
+import jobs
+import naming
+from config import TIME_RE, get as setting, in_schedule
+from fmt import fmt_duration, fmt_size
+from paths import extension_dir
+
+
+def _label(text: str = "", name: str | None = None, wrap: bool = False) -> QLabel:
+    lb = QLabel(text)
+    if name:
+        lb.setObjectName(name)
+    lb.setWordWrap(wrap)
+    lb.setTextInteractionFlags(Qt.TextSelectableByMouse)
+    return lb
+
+
+def _banner(text: str, kind: str) -> QFrame:
+    """Colored note box (info / warn / danger). A frame around a plain label, so long text wraps fully."""
+    f = QFrame()
+    f.setObjectName(f"banner_{kind}")
+    f.setProperty("class", "banner")
+    lay = QVBoxLayout(f)
+    lay.setContentsMargins(12, 9, 12, 9)
+    f.label = _label(text, wrap=True)
+    f.label.setAlignment(Qt.AlignLeft | Qt.AlignAbsolute | Qt.AlignVCenter)
+    f.label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+    lay.addWidget(f.label)
+    return f
+
+
+def _fit(dialog: QDialog, root: QVBoxLayout):
+    """Make the window grow to fit wrapped text (Qt otherwise sizes wrapped labels too short)."""
+    root.setSizeConstraint(QLayout.SetMinimumSize)
+
+
+def _no_arrows(w):
+    # (keeps its small chevron buttons: Qt 6.12 collapses the text field of a styled spin box without them)
+    w.setMinimumWidth(120)
+    return w
+
+
+def _card() -> tuple[QFrame, QVBoxLayout]:
+    f = QFrame()
+    f.setObjectName("card")
+    lay = QVBoxLayout(f)
+    lay.setContentsMargins(16, 14, 16, 14)
+    lay.setSpacing(10)
+    return f, lay
+
+
+def unique_path(path: Path) -> Path:
+    if not path.exists():
+        return path
+    i = 1
+    while True:
+        p = path.with_name(f"{path.stem} ({i}){path.suffix}")
+        if not p.exists():
+            return p
+        i += 1
+
+
+# ====================================================================== download popup
+class DownloadDialog(QDialog):
+    def __init__(self, parent, item: dict, settings: dict, on_download, already: list[dict]):
+        super().__init__(parent)
+        self.item, self.info, self.settings, self.on_download = item, item["info"], settings, on_download
+        self.setWindowTitle("Download video")
+        self.setMinimumWidth(640)
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        title, page = item.get("pageTitle") or "video", item.get("pageUrl", "")
+        self.sub = naming.sub_folder(title, page)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(22, 20, 22, 18)
+        root.setSpacing(12)
+        _fit(self, root)
+
+        head = _label(naming.strip_site(title, page) or item["url"], "dialogTitle", wrap=True)
+        root.addWidget(head)
+        chips = QHBoxLayout()
+        chips.setSpacing(6)
+        site = (page.split("/")[2] if page.count("/") >= 2 else "") or item["url"].split("/")[2]
+        self.chip_len = _label("", "chip")
+        for w in (_label(site, "chip"), self.chip_len):
+            chips.addWidget(w)
+        chips.addStretch()
+        root.addLayout(chips)
+
+        if already:
+            a = already[0]
+            more = f" and {len(already) - 1} more" if len(already) > 1 else ""
+            root.addWidget(_banner(f"ℹ  Already downloaded: {Path(a['job']['output']).name} "
+                                   f"({a['job']['quality']['label'].split(' · ')[0]}, "
+                                   f"{fmt_size((a.get('result') or {}).get('size', 0))}){more}", "info"))
+
+        card, lay = _card()
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(10)
+        self.quality = QComboBox()
+        self.quality.addItems([q["label"] for q in self.info["qualities"]])
+        self.quality.currentIndexChanged.connect(self._quality_changed)
+        self.audio = QComboBox()
+        subs = self.info["subs"]
+        subs_text = ", ".join(s["label"] for s in subs) + "  (embedded in the file)" if subs else "None in this stream"
+        subs_label = _label(subs_text, wrap=True)
+        subs_label.setAlignment(Qt.AlignLeft | Qt.AlignAbsolute | Qt.AlignVCenter)  # Hebrew names: stay left
+        for r, (name, w) in enumerate((("Quality", self.quality), ("Audio", self.audio),
+                                       ("Subtitles", subs_label))):
+            grid.addWidget(_label(name, "muted"), r, 0)
+            grid.addWidget(w, r, 1)
+        grid.setColumnStretch(1, 1)
+        lay.addLayout(grid)
+        root.addWidget(card)
+
+        card2, lay2 = _card()
+        g2 = QGridLayout()
+        g2.setHorizontalSpacing(14)
+        g2.setVerticalSpacing(10)
+        self.name = QLineEdit(naming.default_name(title, page))
+        self.folder = QLineEdit(jobs.default_folder(settings))
+        browse = QPushButton("Browse…")
+        browse.clicked.connect(self._browse)
+        g2.addWidget(_label("File name", "muted"), 0, 0)
+        g2.addWidget(self.name, 0, 1, 1, 2)
+        g2.addWidget(_label("Save to", "muted"), 1, 0)
+        g2.addWidget(self.folder, 1, 1)
+        g2.addWidget(browse, 1, 2)
+        self.organize = QCheckBox(f"Sort into   {self.sub}\\" if self.sub else "Sort into series / season folders")
+        self.organize.setChecked(bool(self.sub) and setting(settings, "organize"))
+        self.organize.setEnabled(bool(self.sub))
+        g2.addWidget(self.organize, 2, 1, 1, 2)
+        g2.setColumnStretch(1, 1)
+        lay2.addLayout(g2)
+        self.final = _label("", "muted", wrap=True)
+        lay2.addWidget(self.final)
+        root.addWidget(card2)
+
+        self.start_now = QCheckBox()
+        if setting(settings, "schedule_enabled") and not in_schedule(settings):
+            self.start_now.setText(f"Start now - ignore the {setting(settings, 'schedule_from')}–"
+                                   f"{setting(settings, 'schedule_to')} schedule (recommended for links that expire)")
+            root.addWidget(self.start_now)
+        else:
+            self.start_now.hide()
+
+        self.warn = _banner("", "danger")
+        self.warn.hide()
+        root.addWidget(self.warn)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        later = QPushButton("Later")
+        later.clicked.connect(self.reject)
+        self.download_btn = QPushButton("Download")
+        self.download_btn.setObjectName("primary")
+        self.download_btn.setDefault(True)
+        self.download_btn.clicked.connect(self._download)
+        btns.addWidget(later)
+        btns.addWidget(self.download_btn)
+        root.addLayout(btns)
+
+        for w in (self.name, self.folder):
+            w.textChanged.connect(self._update_final)
+        self.organize.toggled.connect(self._update_final)
+        self._quality_changed()
+        self._show_warnings()
+
+        # Pop up above the browser like IDM, then behave like a normal window.
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        QTimer.singleShot(1500, self._drop_top)
+
+    def _drop_top(self):
+        if self.isVisible():
+            self.setWindowFlag(Qt.WindowStaysOnTopHint, False)
+            self.show()
+
+    def _q(self) -> dict:
+        return self.info["qualities"][self.quality.currentIndex()]
+
+    def _out(self) -> Path:
+        return jobs.output_path(self.item, self.folder.text(), self.organize.isChecked(), self.name.text())
+
+    def _update_final(self):
+        out = self._out()
+        text = f"Will be saved as:  {out}"
+        try:
+            probe = next(p for p in [out.parent, *out.parents] if p.exists())
+            free = shutil.disk_usage(probe).free
+            need = jobs.estimate(self.item, self._q()) * 2.1  # pieces + merged file at the same moment
+            text += f"\nFree space on that drive: {fmt_size(free)}"
+            if need and free < need:
+                text += f"   ⚠ not enough - needs about {fmt_size(need)}"
+        except (StopIteration, OSError):
+            pass
+        self.final.setText(text)
+
+    def _quality_changed(self):
+        q = self._q()
+        self.tracks = jobs.audio_choices(self.info, q)
+        self.audio.clear()
+        if self.tracks:
+            self.audio.addItems([t["label"] + ("" if t.get("uri") else "  (inside video)") for t in self.tracks])
+            self.audio.setCurrentIndex(jobs.default_audio_index(self.tracks))
+            self.audio.setEnabled(True)
+        else:
+            self.audio.addItem("Included in the video")
+            self.audio.setEnabled(False)
+        dur, est = self.info.get("duration") or 0, jobs.estimate(self.item, q)
+        parts = ["Live stream" if self.info.get("live") else (fmt_duration(dur) if dur else "length unknown")]
+        if est:
+            parts.append(("≈ " if q.get("bandwidth") else "") + fmt_size(est))
+        self.chip_len.setText("  ·  ".join(parts))
+        self._update_final()
+
+    def _show_warnings(self):
+        warnings = list(self.info.get("warnings", []))
+        if self.info.get("drm"):
+            warnings.insert(0, "This video is DRM-protected and cannot be downloaded.")
+            self.download_btn.setEnabled(False)
+        if self.info.get("live"):
+            warnings.append("This is a live stream: it can only be recorded from now on, not downloaded whole.")
+        if warnings:
+            self.warn.label.setText("\n".join("⚠  " + w for w in warnings))
+            self.warn.show()
+
+    def _browse(self):
+        d = QFileDialog.getExistingDirectory(self, "Save videos to", self.folder.text() or str(Path.home()))
+        if d:
+            self.folder.setText(str(Path(d)))
+
+    def _download(self):
+        out = self._out()
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            QMessageBox.critical(self, "Folder", f"Cannot use this folder:\n{e}")
+            return
+        if out.exists():
+            if QMessageBox.question(self, "File exists", f"{out.name} already exists.\nSave as a new copy instead?") \
+                    != QMessageBox.Yes:
+                return
+            out = unique_path(out)
+        self.settings["folder"] = self.folder.text().strip()
+        if self.sub:
+            self.settings["organize"] = self.organize.isChecked()
+        job = jobs.make_job(self.item, self.settings, self.quality.currentIndex(),
+                            self.audio.currentIndex() if self.tracks else None,
+                            start_now=self.start_now.isChecked(), output=out)
+        self.on_download(self.item, job)
+        self.accept()
+
+
+# ====================================================================== settings
+class SettingsDialog(QDialog):
+    def __init__(self, parent, settings: dict, on_save):
+        super().__init__(parent)
+        self.settings, self.on_save = settings, on_save
+        self.setWindowTitle("Settings")
+        self.setMinimumWidth(560)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(22, 20, 22, 18)
+        root.setSpacing(12)
+        _fit(self, root)
+        root.addWidget(_label("Settings", "dialogTitle"))
+
+        card, lay = _card()
+        lay.addWidget(_label("Downloads", "sectionTitle"))
+        g = QGridLayout()
+        g.setHorizontalSpacing(14)
+        self.speed = _no_arrows(QDoubleSpinBox())
+        self.speed.setRange(0, 1000)
+        self.speed.setDecimals(1)
+        self.speed.setSuffix(" MB/s")
+        self.speed.setSpecialValueText("Unlimited")
+        self.speed.setValue(setting(settings, "speed_limit_mbps"))
+        self.parallel = _no_arrows(QSpinBox())
+        self.parallel.setRange(1, 5)
+        self.parallel.setValue(setting(settings, "max_parallel"))
+        g.addWidget(_label("Speed limit (all downloads)", "muted"), 0, 0)
+        g.addWidget(self.speed, 0, 1)
+        g.addWidget(_label("Downloads at the same time", "muted"), 1, 0)
+        g.addWidget(self.parallel, 1, 1)
+        g.setColumnStretch(2, 1)
+        lay.addLayout(g)
+        root.addWidget(card)
+
+        card, lay = _card()
+        lay.addWidget(_label("Schedule", "sectionTitle"))
+        row = QHBoxLayout()
+        self.sched = QCheckBox("Only download between")
+        self.sched.setChecked(setting(settings, "schedule_enabled"))
+        self.t_from, self.t_to = _no_arrows(QTimeEdit()), _no_arrows(QTimeEdit())
+        for w, key in ((self.t_from, "schedule_from"), (self.t_to, "schedule_to")):
+            w.setDisplayFormat("HH:mm")
+            w.setTime(QTime.fromString(setting(settings, key), "HH:mm"))
+        row.addWidget(self.sched)
+        row.addWidget(self.t_from)
+        row.addWidget(_label("and"))
+        row.addWidget(self.t_to)
+        row.addStretch()
+        lay.addLayout(row)
+        lay.addWidget(_banner("⚠  Some sites' links expire about 30 minutes after you play the video (aniplus "
+                              "does). A download that waits longer than that for the schedule will fail - for those "
+                              "sites tick \"Start now\" in the download window.", "warn"))
+        root.addWidget(card)
+
+        card, lay = _card()
+        lay.addWidget(_label("Files and window", "sectionTitle"))
+        self.organize = QCheckBox("Sort episodes into  <series>\\Season NN\\  folders (default for new downloads)")
+        self.organize.setChecked(setting(settings, "organize"))
+        self.tray = QCheckBox("Minimizing the window hides it to the tray (notification area)")
+        self.tray.setChecked(setting(settings, "minimize_to_tray"))
+        self.notify = QCheckBox("Silent notification when a download finishes or fails")
+        self.notify.setChecked(setting(settings, "notify"))
+        for w in (self.organize, self.tray, self.notify):
+            lay.addWidget(w)
+        trow = QHBoxLayout()
+        trow.addWidget(_label("Theme", "muted"))
+        self.theme = QComboBox()
+        self.theme.setMinimumWidth(140)
+        self.theme.addItems(["Dark", "Light"])
+        self.theme.setCurrentIndex(0 if setting(settings, "theme") == "dark" else 1)
+        trow.addWidget(self.theme)
+        trow.addStretch()
+        lay.addLayout(trow)
+        root.addWidget(card)
+
+        card, lay = _card()
+        lay.addWidget(_label("Browser extension", "sectionTitle"))
+        lay.addWidget(_label("Needed once per browser: open chrome://extensions (or edge://extensions), turn on "
+                             "Developer mode, click \"Load unpacked\" and choose the extension folder.", "muted", True))
+        erow = QHBoxLayout()
+        open_ext = QPushButton("Open extension folder")
+        open_ext.clicked.connect(lambda: os.startfile(str(extension_dir())))
+        copy_ext = QPushButton("Copy its path")
+        copy_ext.clicked.connect(lambda: QApplication.clipboard().setText(str(extension_dir())))
+        erow.addWidget(open_ext)
+        erow.addWidget(copy_ext)
+        erow.addStretch()
+        lay.addLayout(erow)
+        root.addWidget(card)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        save = QPushButton("Save")
+        save.setObjectName("primary")
+        save.clicked.connect(self._save)
+        btns.addWidget(cancel)
+        btns.addWidget(save)
+        root.addLayout(btns)
+
+    def _save(self):
+        f, t = self.t_from.time().toString("HH:mm"), self.t_to.time().toString("HH:mm")
+        if not (TIME_RE.match(f) and TIME_RE.match(t)):
+            QMessageBox.critical(self, "Settings", "Schedule times must look like 01:00 or 23:30.")
+            return
+        self.settings.update(
+            speed_limit_mbps=float(self.speed.value()), max_parallel=int(self.parallel.value()),
+            schedule_enabled=self.sched.isChecked(), schedule_from=f, schedule_to=t,
+            organize=self.organize.isChecked(), minimize_to_tray=self.tray.isChecked(),
+            notify=self.notify.isChecked(), theme="dark" if self.theme.currentIndex() == 0 else "light")
+        self.on_save()
+        self.accept()
+
+
+# ====================================================================== details
+def details_text(item: dict, group: str) -> str:
+    info = item.get("info") or {}
+    captured = datetime.fromtimestamp(item["time"] / 1000).strftime("%d/%m/%Y %H:%M:%S") if item.get("time") else ""
+    lines = [f"Page:      {item.get('pageTitle', '')}", f"Page URL:  {item.get('pageUrl', '')}",
+             f"Captured:  {captured}", f"Type:      {item['kind'].upper()} ({info.get('role', 'not analyzed')})",
+             f"Status:    {item.get('status', '')}", "", "Stream URL:", item["url"], ""]
+    if info.get("qualities"):
+        lines.append("Qualities:")
+        lines += [f"  {q['label']}" for q in info["qualities"]]
+    if info.get("audio"):
+        lines.append("Audio tracks:")
+        lines += [f"  {a['label']}{'  [default]' if a.get('default') else ''}" for a in info["audio"]]
+    if info.get("subs"):
+        lines.append("Subtitles:")
+        lines += [f"  {s['label']}" for s in info["subs"]]
+    if item.get("job"):
+        job = item["job"]
+        lines += ["", f"Download:  {job['output']}", f"Quality:   {job['quality']['label']}",
+                  f"Audio:     {(job.get('audio') or {}).get('label', 'inside the video')}",
+                  f"Group:     {group}", f"State:     {item.get('job_state', '')}"]
+        if item.get("finished_at"):
+            lines.append(f"Finished:  {datetime.fromtimestamp(item['finished_at']).strftime('%d/%m/%Y %H:%M:%S')}")
+        if item.get("error"):
+            lines.append(f"Error:     {item['error']}")
+        r = item.get("result") or {}
+        if r.get("checks"):
+            lines.append("Verification:")
+            lines += [f"  ✓ {c}" for c in r["checks"]]
+        if r.get("warnings"):
+            lines.append("Notes:")
+            lines += [f"  • {w}" for w in r["warnings"]]
+    lines += ["", "Request headers (replayed when downloading):"]
+    lines += [f"  {k}: {v}" for k, v in item.get("headers", {}).items()]
+    return "\n".join(lines)
+
+
+class DetailsDialog(QDialog):
+    def __init__(self, parent, item: dict, group: str):
+        super().__init__(parent)
+        self.setWindowTitle("Details")
+        self.resize(820, 560)
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.addWidget(_label(naming.strip_site(item.get("pageTitle") or "", item.get("pageUrl", "")) or "Details",
+                              "dialogTitle", True))
+        text = QPlainTextEdit(details_text(item, group))
+        text.setReadOnly(True)
+        root.addWidget(text)
+        row = QHBoxLayout()
+        row.addStretch()
+        copy = QPushButton("Copy all")
+        copy.clicked.connect(lambda: (text.selectAll(), text.copy(), text.moveCursor(text.textCursor().Start)))
+        close = QPushButton("Close")
+        close.setObjectName("primary")
+        close.clicked.connect(self.accept)
+        row.addWidget(copy)
+        row.addWidget(close)
+        root.addLayout(row)
+
+
+def confirm_remove(parent, count: int, leftover: int, finished_tab: bool) -> str | None:
+    """Ask how to remove. Returns 'keep', 'delete' (also delete pieces) or None (cancel)."""
+    box = QMessageBox(parent)
+    box.setWindowTitle("Remove")
+    msg = f"Remove {count} item(s) from the list?"
+    if finished_tab:
+        msg += "\n\nThe video files themselves are NOT deleted."
+    box.setText(msg)
+    if leftover:
+        box.setInformativeText(f"These unfinished downloads have {fmt_size(leftover)} of downloaded pieces on disk.")
+        delete = box.addButton(f"Remove and delete pieces ({fmt_size(leftover)})", QMessageBox.DestructiveRole)
+        keep = box.addButton("Remove, keep pieces", QMessageBox.AcceptRole)
+    else:
+        delete = None
+        keep = box.addButton("Remove", QMessageBox.AcceptRole)
+    box.addButton(QMessageBox.Cancel)
+    box.exec()
+    clicked = box.clickedButton()
+    if clicked is delete and delete is not None:
+        return "delete"
+    if clicked is keep:
+        return "keep"
+    return None
