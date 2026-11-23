@@ -14,6 +14,7 @@ the GUI thread and calls the listener.
 """
 
 import json
+import os
 import queue
 import re
 import threading
@@ -25,6 +26,8 @@ import aniplus
 import franchise
 import naming
 import titles_he
+import trakt as trakt_api
+import local_library
 from anilist import AniList, AniListError, AuthExpired, TokenStore, title_of
 from logs import log
 
@@ -43,7 +46,8 @@ class _Silent:
 
 
 class Library:
-    def __init__(self, data_dir: Path, listener=None, api_factory=AniList, client_id: str = ""):
+    def __init__(self, data_dir: Path, listener=None, api_factory=AniList, client_id: str = "",
+                 trakt_client_id: str = "", trakt_factory=trakt_api.Trakt):
         self.data_dir = data_dir
         self.file = data_dir / "library.json"
         self.tokens = TokenStore(data_dir / "anilist_account.json")
@@ -60,6 +64,21 @@ class Library:
         self.shows: dict[str, dict] = d.get("shows", {})
         self.episode_ids: dict[str, list] = d.get("episode_ids", {})    # aniplus episode id -> [media id, ep]
         self._learning: set = set()
+        # Trakt (TV & movies that aren't anime)
+        self.trakt_client_id = trakt_client_id
+        self.trakt_factory = trakt_factory
+        self.trakt_tokens = trakt_api.TraktTokens(data_dir / "trakt_account.json")
+        tl = self.trakt_tokens.load()
+        self.trakt_token, self.trakt_user = tl if tl else (None, None)
+        self.trakt_map: dict[str, dict] = d.get("trakt_map", {})      # show key -> {kind, trakt, imdb, title}
+        self.trakt_pending: list = d.get("trakt_pending", [])          # marks not sent yet
+        self.trakt_shows: list = d.get("trakt_shows", [])              # shows in progress (for the Library)
+        self.trakt_state, self.trakt_error = "idle", ""
+        # videos on this PC (library folders) and how far each file was watched (any player)
+        self.local_folders: list = d.get("local_folders", [])
+        self.local_files: list = d.get("local_files", [])
+        self.local_progress: dict = d.get("local_progress", {})       # path -> {pos, dur, watched, updated, player}
+        self._scanning = False
         self.franchise: dict[str, dict] = d.get("franchise", {})       # AniList relation graph cache
         self._franchise_busy = False
         self.entries: dict[int, dict] = {int(k): v for k, v in d.get("entries", {}).items()}  # cached list
@@ -83,7 +102,9 @@ class Library:
     def save(self):
         data = {"map": self.map, "urls": self.urls, "unmatched": self.unmatched, "pending": self.pending,
                 "resume": self.resume, "shows": self.shows, "episode_ids": self.episode_ids,
-                "franchise": self.franchise, "entries": {str(k): v for k, v in self.entries.items()},
+                "franchise": self.franchise, "trakt_map": self.trakt_map, "trakt_pending": self.trakt_pending,
+                "trakt_shows": self.trakt_shows, "local_folders": self.local_folders,
+                "local_files": self.local_files, "local_progress": self.local_progress, "entries": {str(k): v for k, v in self.entries.items()},
                 "last_sync": self.last_sync}
         tmp = self.file.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
@@ -367,7 +388,7 @@ class Library:
             self.learn_url(page_url)
         return p
 
-    def watched(self, page_url: str, page_title: str, source: str = "browser") -> str:
+    def watched(self, page_url: str, page_title: str, source: str = "browser", duration: float = 0) -> str:
         """An episode was watched. On aniplus the page itself says which AniList entry and episode it is,
         so it is identified exactly; the answer comes back via listener.library_message().
         Other sites (or if aniplus can't be read) fall back to the page title ("<name> עונה 2 פרק 8")."""
@@ -386,23 +407,245 @@ class Library:
                     self.listener.library_message(msg)
             self.learn_url(page_url, done)
             return ""
-        return self._watched_by_title(page_url, page_title)
+        return self._watched_by_title(page_url, page_title, duration)
 
-    def _watched_by_title(self, page_url: str, page_title: str) -> str:
+    def _watched_by_title(self, page_url: str, page_title: str, duration: float = 0) -> str:
         p = naming.parse_title(page_title or "", page_url or "")
         if not p["series"] or p["episode"] is None:
-            return ""
+            return self._watched_movie(page_url, p["title"], duration)
         key = show_key(p["series"], p["season"])
-        mid = self.map.get(key) or self._auto_match(p["series"], p["season"])
         label = f"{p['series']} S{p['season']:02d}E{p['episode']:02d}"
+        if key in self.trakt_map:  # matched to a Trakt show (not anime)
+            return self._trakt_mark(key, p["season"], p["episode"], label)
+        mid = self.map.get(key) or self._auto_match(p["series"], p["season"])
         if not mid:
             u = self.unmatched.setdefault(key, {"series": p["series"], "season": p["season"], "episodes": []})
             if p["episode"] not in u["episodes"]:
                 u["episodes"].append(p["episode"])
             self.save()
             self.listener.library_changed()
-            return f"Watched {label} - open Library to match it to AniList once"
+            where = "AniList or Trakt" if self.trakt_signed_in else "AniList"
+            return f"Watched {label} - open Library to match it to {where} once"
         return self._mark(mid, p["episode"], label)
+
+    # ------------------------------------------------------------------ Trakt (TV & movies)
+    @property
+    def trakt_signed_in(self) -> bool:
+        return bool(self.trakt_token and self.trakt_user)
+
+    def _trakt(self):
+        def store(tok):
+            self.trakt_token = tok
+            self.trakt_tokens.save(tok, self.trakt_user or {})
+        return self.trakt_factory(self.trakt_client_id, token=self.trakt_token, on_token=store)
+
+    def trakt_start(self, done):
+        """done(code_info|None, err): code_info has user_code + verification_url to show the user."""
+        api = self.trakt_factory(self.trakt_client_id)
+        self._run(api.device_code, done)
+
+    def trakt_poll(self, device_code: str, done):
+        """done(True) when connected, done(False) while waiting, done(None, err) on failure."""
+        api = self.trakt_factory(self.trakt_client_id)
+
+        def work():
+            tok = api.poll_token(device_code)
+            if not tok:
+                return None
+            tok.setdefault("created_at", int(time.time()))
+            user = self.trakt_factory(self.trakt_client_id, token=tok).me()
+            return tok, user
+
+        def finished(result, err):
+            if err:
+                done(None, err)
+                return
+            if not result:
+                done(False, None)
+                return
+            self.trakt_token, self.trakt_user = result
+            self.trakt_tokens.save(*result)
+            log.info("Trakt connected: %s", self.trakt_user.get("username"))
+            self.listener.library_message(f"Connected to Trakt as {self.trakt_user.get('name')}")
+            done(True, None)
+            self.trakt_refresh()
+        self._run(work, finished)
+
+    def trakt_sign_out(self, message: str = ""):
+        self.trakt_tokens.clear()
+        self.trakt_token = self.trakt_user = None
+        self.trakt_shows = []
+        self.trakt_state, self.trakt_error = ("error", message) if message else ("idle", "")
+        self.save()
+        self.listener.library_changed()
+
+    def trakt_search(self, text: str, done, kinds: str = "show,movie"):
+        api = self.trakt_factory(self.trakt_client_id)
+        self._run(lambda: api.search(text, kinds), done)
+
+    def trakt_refresh(self):
+        """Send queued marks, then read the shows in progress (most recent 25) with their next episode."""
+        if not self.trakt_signed_in:
+            return
+        api, pending = self._trakt(), list(self.trakt_pending)
+        self.trakt_state = "syncing"
+
+        def work():
+            sent = []
+            for mark in pending:
+                if mark["kind"] == "movie":
+                    api.mark_movie(mark["trakt"])
+                else:
+                    api.mark_episode(mark["trakt"], mark["season"], mark["episode"])
+                sent.append(mark)
+            shows = sorted(api.watched_shows(), key=lambda w: w.get("last_watched_at") or "", reverse=True)[:25]
+            out = []
+            for w in shows:
+                sh = w.get("show") or {}
+                ids = sh.get("ids") or {}
+                prog = api.show_progress(ids["trakt"]) if ids.get("trakt") else {}
+                nxt = prog.get("next_episode") or {}
+                out.append({"trakt": ids.get("trakt"), "imdb": ids.get("imdb"), "slug": ids.get("slug"),
+                            "title": sh.get("title"), "year": sh.get("year"), "status": sh.get("status"),
+                            "aired": prog.get("aired"), "completed": prog.get("completed"),
+                            "next": {"season": nxt.get("season"), "number": nxt.get("number"),
+                                     "title": nxt.get("title")} if nxt else None,
+                            "last_watched_at": w.get("last_watched_at")})
+            return sent, out
+
+        def finished(result, err):
+            if isinstance(err, trakt_api.TraktAuthExpired):
+                self.trakt_sign_out(str(err))
+                return
+            if err:
+                self.trakt_state, self.trakt_error = "error", str(err)
+            else:
+                sent, shows = result
+                self.trakt_pending = [m for m in self.trakt_pending if m not in sent]
+                self.trakt_shows = shows
+                self.trakt_state, self.trakt_error = "idle", ""
+            self.save()
+            self.listener.library_changed()
+        self._run(work, finished)
+
+    def match_trakt(self, series: str, season: int | None, item: dict):
+        """The user picked the Trakt show/movie for a page title. Waiting episodes are marked."""
+        key = show_key(series, season) if item["kind"] == "show" else "movie|" + series.lower().strip()
+        self.trakt_map[key] = {"kind": item["kind"], "trakt": item["ids"].get("trakt"),
+                               "imdb": item["ids"].get("imdb"), "title": item.get("title")}
+        u = self.unmatched.pop(key, None)
+        self.save()
+        if u:
+            if item["kind"] == "movie":
+                self._trakt_mark(key, None, None, item.get("title") or series)
+            else:
+                for ep in sorted(u.get("episodes") or []):
+                    self._trakt_mark(key, season or 1, ep, f"{series} S{season or 1:02d}E{ep:02d}")
+        self.listener.library_changed()
+
+    def _trakt_mark(self, key: str, season, episode, label: str) -> str:
+        t = self.trakt_map[key]
+        mark = {"kind": t["kind"], "trakt": t["trakt"], "season": season, "episode": episode}
+        if mark not in self.trakt_pending:
+            self.trakt_pending.append(mark)
+        self.save()
+        if self.trakt_signed_in:
+            self.trakt_refresh()  # sends it now
+        what = t.get("title") or label
+        return (f"Marked {what} S{season:02d}E{episode:02d} as watched on Trakt" if t["kind"] == "show"
+                else f"Marked {what} as watched on Trakt")
+
+    # ------------------------------------------------------------------ videos on this PC
+    def set_folders(self, folders: list[str]):
+        self.local_folders = list(dict.fromkeys(folders))
+        self.save()
+        self.rescan()
+
+    def rescan(self):
+        if self._scanning:
+            return
+        self._scanning = True
+        folders = list(self.local_folders)
+
+        def done(files, err):
+            self._scanning = False
+            if err:
+                log.warning("library scan failed: %s", err)
+                return
+            self.local_files = files
+            self.save()
+            self.listener.library_changed()
+        self._run(lambda: local_library.scan(folders), done)
+
+    def resolve_name(self, name: str, extra: list[dict] = ()) -> str | None:
+        """Full path of a file name seen in a player's window title (library folders, downloads)."""
+        for f in self.local_files:
+            if f["name"] == name or Path(f["name"]).stem == name:
+                return f["path"]
+        for it in extra:
+            out = (it.get("job") or {}).get("output")
+            if out and (Path(out).name == name or Path(out).stem == name):
+                return out
+        return None
+
+    def progress_of(self, path: str) -> dict:
+        """{pos, dur, watched} for a file, combining the built-in player and other players."""
+        p = dict(self.local_progress.get(path) or {})
+        if self.resume.get(path, 0) > p.get("pos", 0):
+            p["pos"] = self.resume[path]
+        return p
+
+    def local_watched(self, path: str, duration: float, player: str) -> str:
+        """A file on this PC was watched (any player): remember it and update AniList / Trakt."""
+        p = self.local_progress.setdefault(path, {})
+        if p.get("watched"):
+            return ""
+        p.update(watched=True, pos=duration or p.get("pos", 0), dur=duration, updated=time.time(), player=player)
+        self.resume.pop(path, None)
+        self.save()
+        info = local_library.parse_release(Path(path).name)
+        msg = self._watched_by_title(Path(path).as_uri(), info["title"], duration or 0)
+        self.listener.library_changed()
+        return msg or f"Watched {info['title']} ({player})"
+
+    def local_progress_event(self, path: str, pos: float, duration: float, player: str):
+        p = self.local_progress.setdefault(path, {})
+        if p.get("watched") and pos < (duration or 1) * 0.5:
+            p["watched"] = False  # watching it again
+        p.update(pos=pos, dur=duration, updated=time.time(), player=player)
+
+    def continue_watching(self) -> list[str]:
+        """Files started but not finished, most recent first."""
+        rows = []
+        for path, p in self.local_progress.items():
+            dur = p.get("dur") or 0
+            pos = self.progress_of(path).get("pos", 0)
+            if not p.get("watched") and dur and 60 < pos < dur * 0.9 and os.path.exists(path):
+                rows.append((p.get("updated", 0), path))
+        for path, pos in self.resume.items():
+            if path not in self.local_progress and os.path.exists(path):
+                rows.append((0, path))
+        return [p for _, p in sorted(rows, reverse=True)]
+
+    def imdb_for(self, series: str, season) -> str | None:
+        """IMDb id of a show/movie matched to Trakt (for intro times and subtitles)."""
+        t = self.trakt_map.get(show_key(series, season)) or self.trakt_map.get("movie|" + (series or "").lower().strip())
+        return (t or {}).get("imdb")
+
+    def _watched_movie(self, page_url: str, title: str, duration: float) -> str:
+        """A long video without an episode number (40+ min, not YouTube) - probably a movie: Trakt."""
+        host = (page_url or "").lower()
+        if not title or duration < 40 * 60 or "youtube." in host or "youtu.be" in host:
+            return ""
+        key = "movie|" + title.lower().strip()
+        if key in self.trakt_map:
+            return self._trakt_mark(key, None, None, title)
+        if not self.trakt_signed_in:
+            return ""
+        u = self.unmatched.setdefault(key, {"series": title, "season": None, "episodes": [], "kind": "movie"})
+        self.save()
+        self.listener.library_changed()
+        return f"Watched '{title}' - open Library to match it to a Trakt movie once"
 
     def watch_link(self, media_id: int, episode: int, done):
         """done(url, message): the exact aniplus page for an episode. Re-reads the show page when the

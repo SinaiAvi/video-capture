@@ -341,7 +341,8 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     } else if (msg.type === "watched") {
       // an episode on this tab was played to the end: the app marks it watched (AniList)
       const tab = sender.tab || {};
-      const ev = { pageUrl: tab.url || "", pageTitle: tab.title || "", position: msg.position,
+      // the player's own title (Netflix) beats the tab title ("Netflix")
+      const ev = { pageUrl: tab.url || "", pageTitle: msg.title || tab.title || "", position: msg.position,
                    duration: msg.duration, time: Date.now() };
       if (/^https?:/.test(ev.pageUrl)) {
         enqueue(async () => {

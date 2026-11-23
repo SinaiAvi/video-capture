@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 here = Path(__file__).parent
-TESTS = ["test_naming.py", "test_engine.py", "test_manager.py", "test_extension.py", "test_gui.py", "test_library.py", "test_franchise.py"]
+TESTS = ["test_naming.py", "test_engine.py", "test_manager.py", "test_extension.py", "test_gui.py", "test_library.py", "test_franchise.py", "test_trakt.py", "test_local.py"]
 if (here.parent / "dist" / "Video Capture" / "VideoCapture.exe").exists():
     TESTS.append("test_exe.py")  # the built program (after: python build.py)
 results = []

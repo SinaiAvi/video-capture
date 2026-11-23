@@ -7,7 +7,7 @@ import webbrowser
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QDialog, QDialogButtonBox, QFrame, QHBoxLayout,
+from PySide6.QtWidgets import (QApplication, QAbstractItemView, QButtonGroup, QDialog, QDialogButtonBox, QFrame, QHBoxLayout,
                                QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox,
                                QPushButton, QSpinBox, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
                                QComboBox)
@@ -19,7 +19,7 @@ from anilist import STATUS_LABEL, title_of
 MID_ROLE = Qt.UserRole
 GROUP_ROLE = Qt.UserRole + 1
 ACTION_ROLE = Qt.UserRole + 2
-FILTERS = [("CURRENT", "Watching"), ("PLANNING", "Planned"), ("COMPLETED", "Completed"), ("PAUSED", "Paused"),
+FILTERS = [("LOCAL", "On this PC"), ("TRAKT", "TV & Movies"), ("CURRENT", "Watching"), ("PLANNING", "Planned"), ("COMPLETED", "Completed"), ("PAUSED", "Paused"),
            ("DROPPED", "Dropped"), ("ALL", "All")]
 
 
@@ -57,6 +57,18 @@ class LibraryPage(QWidget):
             b.setCursor(Qt.PointingHandCursor)
             ah.addWidget(b)
         v.addWidget(self.account)
+        self.trakt_card = QFrame()
+        self.trakt_card.setObjectName("card")
+        th = QHBoxLayout(self.trakt_card)
+        th.setContentsMargins(14, 8, 14, 8)
+        self.trakt_text = QLabel()
+        self.trakt_text.setWordWrap(True)
+        th.addWidget(self.trakt_text, 1)
+        self.trakt_btn = QPushButton()
+        self.trakt_btn.setCursor(Qt.PointingHandCursor)
+        self.trakt_btn.clicked.connect(self.trakt_button)
+        th.addWidget(self.trakt_btn)
+        v.addWidget(self.trakt_card)
 
         # "match these shows" banner
         self.unmatched_box = QFrame()
@@ -86,6 +98,22 @@ class LibraryPage(QWidget):
         self.search.textChanged.connect(lambda _: self.refresh())
         bar.addWidget(self.search)
         v.addLayout(bar)
+
+        # folder bar (only in "On this PC")
+        self.folder_bar = QWidget()
+        fb = QHBoxLayout(self.folder_bar)
+        fb.setContentsMargins(0, 0, 0, 0)
+        self.folder_label = QLabel()
+        self.folder_label.setWordWrap(True)
+        fb.addWidget(self.folder_label, 1)
+        for label, fn in (("Add folder…", self.add_folder), ("Remove folder…", self.remove_folder),
+                          ("Rescan", lambda: self.w.lib.rescan())):
+            b = QPushButton(label)
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(fn)
+            fb.addWidget(b)
+        v.addWidget(self.folder_bar)
+        self.folder_bar.hide()
 
         actions = QHBoxLayout()
         actions.setSpacing(2)
@@ -127,8 +155,11 @@ class LibraryPage(QWidget):
         hdr.setSectionResizeMode(0, QHeaderView.Stretch)
         self.tree.itemDoubleClicked.connect(self._double_click)
         self.collapsed: set = set()  # groups the user folded (all start open)
-        self.tree.itemCollapsed.connect(lambda it: self.collapsed.add(it.data(0, GROUP_ROLE)))
-        self.tree.itemExpanded.connect(lambda it: self.collapsed.discard(it.data(0, GROUP_ROLE)))
+        self.opened: set = set()     # "On this PC" shows the user opened (they start folded)
+        self.tree.itemCollapsed.connect(lambda it: (self.collapsed.add(it.data(0, GROUP_ROLE)),
+                                                    self.opened.discard(it.data(0, GROUP_ROLE))))
+        self.tree.itemExpanded.connect(lambda it: (self.collapsed.discard(it.data(0, GROUP_ROLE)),
+                                                   self.opened.add(it.data(0, GROUP_ROLE))))
         self.tree.itemSelectionChanged.connect(self._update_actions)
         self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._menu)
@@ -172,6 +203,15 @@ class LibraryPage(QWidget):
         c = self.w.colors
         self.tree.clear()
         groups = []
+        self.folder_bar.setVisible(self.filter == "LOCAL")
+        if self.filter == "TRAKT":
+            self._fill_trakt(text)
+            self._update_actions()
+            return
+        if self.filter == "LOCAL":
+            self._fill_local(text)
+            self._update_actions()
+            return
         for g in lib.groups():
             entries = [(it, lib.entries.get(it["id"]) or {}) for it in g["items"]]
             match = [(it, e) for it, e in entries if self._status_ok(e.get("status"))]
@@ -279,6 +319,21 @@ class LibraryPage(QWidget):
         self.sync_btn.setVisible(lib.signed_in)
         self.sync_btn.setEnabled(lib.state != "syncing")
         self.sign_out_btn.setVisible(lib.signed_in)
+        if not lib.trakt_client_id:
+            self.trakt_card.hide()
+        else:
+            self.trakt_card.show()
+            if lib.trakt_signed_in:
+                state = {"syncing": "Syncing…", "error": lib.trakt_error}.get(lib.trakt_state, "connected")
+                waiting = f" · {len(lib.trakt_pending)} not sent yet" if lib.trakt_pending else ""
+                self.trakt_text.setText(f"<b>Trakt</b> (TV & movies) &nbsp;·&nbsp; {lib.trakt_user.get('name')} "
+                                        f"&nbsp;·&nbsp; <span style='color:{c['muted']}'>{state}{waiting}</span>")
+                self.trakt_btn.setText("Disconnect")
+            else:
+                err = f"<br><span style='color:{c['danger']}'>{lib.trakt_error}</span>" if lib.trakt_error else ""
+                self.trakt_text.setText("<b>Trakt</b> (TV & movies that aren't anime): connect to have episodes "
+                                        "and movies you watch on other sites marked automatically." + err)
+                self.trakt_btn.setText("Connect Trakt")
 
     def _update_unmatched(self):
         lay = self.unmatched_layout
@@ -299,10 +354,13 @@ class LibraryPage(QWidget):
             h = QHBoxLayout(row)
             h.setContentsMargins(0, 0, 0, 0)
             eps = ", ".join(str(x) for x in sorted(u.get("episodes") or []))
-            h.addWidget(QLabel(f"{u['series']}  ·  season {u['season']}  ·  watched ep {eps}"), 1)
+            if u.get("kind") == "movie":
+                h.addWidget(QLabel(f"{u['series']}  ·  movie"), 1)
+            else:
+                h.addWidget(QLabel(f"{u['series']}  ·  season {u['season']}  ·  watched ep {eps}"), 1)
             b = QPushButton("Match…")
             b.setCursor(Qt.PointingHandCursor)
-            b.clicked.connect(lambda _=False, uu=u: self.match_dialog(uu["series"], uu["season"]))
+            b.clicked.connect(lambda _=False, uu=u: self.match_dialog(uu["series"], uu["season"], uu.get("kind", "episode")))
             h.addWidget(b)
             lay.addWidget(row)
 
@@ -316,6 +374,10 @@ class LibraryPage(QWidget):
                                     "Mark these as watched (Completed) on AniList?\n\n" + names) == QMessageBox.Yes:
                 lib.mark_completed(ids)
                 self.w.status(f"Marked {len(ids)} earlier season(s) as watched")
+        elif action and action[0] == "play":
+            self._play_local(*action[1:])
+        elif action and action[0] == "trakt":
+            webbrowser.open(f"https://trakt.tv/shows/{action[1]}")
         elif action and action[0] == "add":
             m = lib.media_for(action[1])
             lib.set_progress(action[1], 0, "PLANNING", m)
@@ -421,27 +483,167 @@ class LibraryPage(QWidget):
             menu.addAction("Search on aniplus", lambda: webbrowser.open(self.w.lib.episode_url(mid, 10 ** 6)))
         menu.exec(self.tree.viewport().mapToGlobal(pos))
 
-    def match_dialog(self, series: str, season: int):
-        d = MatchDialog(self, self.w.lib, series, season)
+    def match_dialog(self, series: str, season, kind: str = "episode"):
+        d = MatchDialog(self, self.w.lib, series, season, movie=(kind == "movie"))
         if d.exec() and d.chosen:
-            self.w.lib.match(series, season, d.chosen)
-            self.w.status(f"Matched '{series}' season {season} to {title_of(d.chosen)}")
+            if d.chosen.get("_trakt"):
+                self.w.lib.match_trakt(series, season, d.chosen)
+                self.w.status(f"Matched '{series}' to {d.chosen['title']} on Trakt")
+            else:
+                self.w.lib.match(series, season, d.chosen)
+                self.w.status(f"Matched '{series}' season {season} to {title_of(d.chosen)}")
+
+    # ------------------------------------------------------------------ Trakt
+    def trakt_button(self):
+        lib = self.w.lib
+        if lib.trakt_signed_in:
+            if QMessageBox.question(self, "Disconnect Trakt", "Disconnect Trakt on this PC?\nYour Trakt history is not "
+                                                              "changed.") == QMessageBox.Yes:
+                lib.trakt_sign_out()
+            return
+        TraktConnectDialog(self, lib).exec()
+
+    # ------------------------------------------------------------------ videos on this PC
+    def add_folder(self):
+        from PySide6.QtWidgets import QFileDialog
+        f = QFileDialog.getExistingDirectory(self, "Add a video folder")
+        if f:
+            self.w.lib.set_folders(self.w.lib.local_folders + [f])
+            self.w.status(f"Scanning {f}…")
+
+    def remove_folder(self):
+        lib = self.w.lib
+        if not lib.local_folders:
+            return
+        from PySide6.QtWidgets import QInputDialog
+        f, ok = QInputDialog.getItem(self, "Remove folder", "Stop showing videos from:", lib.local_folders, 0, False)
+        if ok and f:
+            lib.set_folders([x for x in lib.local_folders if x != f])
+
+    def _fill_local(self, text: str):
+        import os
+        from library import show_key
+        lib = self.w.lib
+        c = self.w.colors
+        self.tree.clear()
+        folders = lib.local_folders
+        self.folder_label.setText("Folders: " + ("  ·  ".join(folders) if folders else
+                                                   "none yet - add the folders where your TV shows and movies are."))
+        files = [f for f in lib.local_files if not text or text in f["title"].lower() or text in f["name"].lower()]
+
+        def prog_text(path):
+            pr = lib.progress_of(path)
+            if pr.get("watched"):
+                return "✓ watched"
+            pos, dur = pr.get("pos") or 0, pr.get("dur") or 0
+            return f"{_clock(pos)} / {_clock(dur)}" if pos > 5 and dur else ""
+
+        def file_row(f, label):
+            pr = lib.progress_of(f["path"])
+            row = QTreeWidgetItem([label, prog_text(f["path"]), pr.get("player", "") if pr.get("pos") else "",
+                                   _size(f["size"]), "Resume" if (pr.get("pos") or 0) > 60 and not pr.get("watched")
+                                   else ("" if pr.get("watched") else "Play")])
+            row.setData(0, ACTION_ROLE, ("play", f["path"], f["series"], f["season"], f["episode"], f["title"]))
+            row.setToolTip(0, f["path"])
+            if pr.get("watched"):
+                row.setForeground(1, QColor(c["success"]))
+            return row
+
+        by_path = {f["path"]: f for f in files}
+        cont = [by_path[pth] for pth in lib.continue_watching() if pth in by_path]
+        if cont:
+            g = QTreeWidgetItem(["Continue watching", "", "", "", ""])
+            g.setFont(0, _bold(g.font(0)))
+            for f in cont[:10]:
+                g.addChild(file_row(f, f["title"]))
+            self.tree.addTopLevelItem(g)
+            g.setExpanded(True)
+        shows: dict[str, list] = {}
+        movies = []
+        for f in files:
+            (shows.setdefault(f["series"], []) if f["series"] else movies).append(f)
+        for name in sorted(shows, key=str.lower):
+            eps = sorted(shows[name], key=lambda f: (f["season"], f["episode"]))
+            g = QTreeWidgetItem([name, f"{sum(1 for f in eps if lib.progress_of(f['path']).get('watched'))} / "
+                                       f"{len(eps)} watched", "", "", ""])
+            g.setFont(0, _bold(g.font(0)))
+            g.setData(0, GROUP_ROLE, "local|" + name)
+            where = ("AniList" if lib.map.get(show_key(name, eps[0]["season"])) else
+                     "Trakt" if lib.trakt_map.get(show_key(name, eps[0]["season"])) else "")
+            g.setText(2, f"→ {where}" if where else "")
+            nxt = next((f for f in eps if not lib.progress_of(f["path"]).get("watched")), None)
+            if nxt:
+                g.setText(4, f"Next: S{nxt['season']:02d}E{nxt['episode']:02d}")
+            for f in eps:
+                g.addChild(file_row(f, f"S{f['season']:02d}E{f['episode']:02d}  ·  {f['name']}"))
+            self.tree.addTopLevelItem(g)
+            g.setExpanded("local|" + name in self.opened or bool(text))
+        if movies:
+            g = QTreeWidgetItem([f"Movies ({len(movies)})", "", "", "", ""])
+            g.setFont(0, _bold(g.font(0)))
+            for f in sorted(movies, key=lambda f: f["title"].lower()):
+                g.addChild(file_row(f, f"{f['title']}" + (f" ({f['year']})" if f.get("year") else "")))
+            self.tree.addTopLevelItem(g)
+            g.setExpanded(True)
+        empty = not files
+        self.empty.setText("Add a folder to see your own TV shows and movies here. Videos you play in VLC or other "
+                           "players are followed too." if not folders else "No videos found in these folders.")
+        self.empty.setVisible(empty)
+
+    def _play_local(self, path, series, season, episode, title):
+        from library import show_key
+        lib = self.w.lib
+        mid = lib.map.get(show_key(series, season)) if series else None
+        if mid:
+            self.w.play_file(path, mid, episode)
+        else:
+            self.w.play_file(path, None, None, "", title)
+
+    def _fill_trakt(self, text: str):
+        lib = self.w.lib
+        c = self.w.colors
+        self.tree.clear()
+        if not lib.trakt_signed_in:
+            self.empty.setText("Connect Trakt (above) to see the TV shows you're watching that aren't anime.")
+            self.empty.setVisible(True)
+            return
+        rows = 0
+        for sh in lib.trakt_shows:
+            if text and text not in (sh.get("title") or "").lower():
+                continue
+            nxt = sh.get("next")
+            nxt_text = f"S{nxt['season']:02d}E{nxt['number']:02d}" + (f" · {nxt['title']}" if nxt.get("title") else "") \
+                if nxt and nxt.get("season") is not None else "Up to date"
+            row = QTreeWidgetItem([f"{sh['title']} ({sh.get('year') or '?'})",
+                                   f"{sh.get('completed') or 0} / {sh.get('aired') or '?'}",
+                                   {"returning series": "Airing", "ended": "Ended", "canceled": "Canceled"}.get(
+                                       sh.get("status") or "", sh.get("status") or ""), "", nxt_text])
+            row.setData(0, ACTION_ROLE, ("trakt", sh.get("slug")))
+            row.setToolTip(0, "Double-click to open on Trakt")
+            if not nxt:
+                row.setForeground(4, QColor(c["muted"]))
+            self.tree.addTopLevelItem(row)
+            rows += 1
+        self.empty.setText("No shows watched on Trakt yet." if not rows else "")
+        self.empty.setVisible(not rows)
 
 
 class MatchDialog(QDialog):
     """Pick an AniList entry: suggestions from the user's list first, then AniList search."""
 
-    def __init__(self, parent, lib, series: str, season: int | None, title: str = ""):
+    def __init__(self, parent, lib, series: str, season: int | None, title: str = "", movie: bool = False):
         super().__init__(parent)
         self.lib = lib
+        self.movie = movie
         self.chosen = None
         self.setWindowTitle(title or "Match to AniList")
         self.resize(560, 520)
         v = QVBoxLayout(self)
         if series:
-            info = QLabel(f"Which AniList entry is <b>{series}</b> &nbsp;season {season}?<br>"
-                          "<span style='color:gray'>Each season is its own entry on AniList. You only do this once "
-                          "per season.</span>")
+            trakt_note = " Not anime? Pick a <b>Trakt</b> result (TV & movies)." if lib.trakt_signed_in else ""
+            what = f"<b>{series}</b>" + ("" if movie else f" &nbsp;season {season}")
+            info = QLabel(f"Which entry is {what}?<br><span style='color:gray'>Anime: pick the AniList entry (each "
+                          f"season is its own entry).{trakt_note} You only do this once.</span>")
             info.setWordWrap(True)
             v.addWidget(info)
         h = QHBoxLayout()
@@ -452,6 +654,10 @@ class MatchDialog(QDialog):
         go = QPushButton("Search")
         go.clicked.connect(self.run_search)
         h.addWidget(go)
+        if lib.trakt_client_id:
+            tg = QPushButton("Search Trakt (TV & movies)")
+            tg.clicked.connect(self.run_trakt_search)
+            h.addWidget(tg)
         v.addLayout(h)
         self.list = QListWidget()
         self.list.itemDoubleClicked.connect(lambda *_: self.accept_choice())
@@ -476,10 +682,13 @@ class MatchDialog(QDialog):
                 self.run_search()
             elif not self.list.count():
                 self.note.setText("Type the English or Japanese name and press Search.")
+            if lib.trakt_client_id and (movie or not guesses):
+                self.query.setText(self.query.text() or series)
+                self.run_trakt_search()
 
     def _add(self, m: dict, where: str):
         for i in range(self.list.count()):
-            if self.list.item(i).data(Qt.UserRole)["id"] == m["id"]:
+            if self.list.item(i).data(Qt.UserRole).get("id") == m["id"]:
                 return
         bits = [m.get("format") or "", str(m.get("seasonYear") or ""),
                 f"{m['episodes']} eps" if m.get("episodes") else ""]
@@ -504,11 +713,88 @@ class MatchDialog(QDialog):
             self.note.setText("" if result else "No results - try another name.")
         self.lib.search(text, done)
 
+    def run_trakt_search(self):
+        text = self.query.text().strip()
+        if not text:
+            return
+        self.note.setText("Searching Trakt…")
+
+        def done(result, err):
+            if err:
+                self.note.setText(f"Trakt search failed: {err}")
+                return
+            for r in result or []:
+                r = dict(r, _trakt=True)
+                it = QListWidgetItem(f"{r['title']}    ({r['kind']} · {r.get('year') or '?'})   — Trakt")
+                it.setData(Qt.UserRole, r)
+                self.list.addItem(it)
+                if self.list.count() == 1:
+                    self.list.setCurrentRow(0)
+            self.note.setText("" if result else "No Trakt results - try the English name.")
+        self.lib.trakt_search(text, done, "movie" if self.movie else "show,movie")
+
     def accept_choice(self):
         it = self.list.currentItem()
         if it:
             self.chosen = it.data(Qt.UserRole)
             self.accept()
+
+
+class TraktConnectDialog(QDialog):
+    """Shows the Trakt code; the user enters it at trakt.tv/activate; we poll until approved."""
+
+    def __init__(self, parent, lib):
+        super().__init__(parent)
+        self.lib = lib
+        self.setWindowTitle("Connect Trakt")
+        self.resize(460, 240)
+        v = QVBoxLayout(self)
+        self.text = QLabel("Getting a code from Trakt…")
+        self.text.setWordWrap(True)
+        self.text.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        v.addWidget(self.text)
+        self.open_btn = QPushButton("Open trakt.tv/activate")
+        self.open_btn.setEnabled(False)
+        v.addWidget(self.open_btn)
+        bb = QDialogButtonBox(QDialogButtonBox.Cancel)
+        bb.rejected.connect(self.reject)
+        v.addWidget(bb)
+        self.device = None
+        self._pump = QTimer(self)
+        self._pump.timeout.connect(lib.poll)
+        self._pump.start(100)
+        self._ask = QTimer(self)
+        self._ask.timeout.connect(self._poll_token)
+        lib.trakt_start(self._got_code)
+
+    def _got_code(self, info, err):
+        if err or not info:
+            self.text.setText(f"Could not reach Trakt: {err}")
+            return
+        self.device = info
+        url = info.get("verification_url") or "https://trakt.tv/activate"
+        self.text.setText(f"1. Open <b>{url}</b> (button below) and sign in to Trakt.<br>"
+                          f"2. Enter this code: <span style='font-size:20pt; font-weight:700'>{info['user_code']}</span>"
+                          f"<br>3. Approve. This window closes by itself.")
+        self.open_btn.setEnabled(True)
+        self.open_btn.clicked.connect(lambda: webbrowser.open(url))
+        QApplication.clipboard().setText(info["user_code"])
+        self._ask.start(max(5, int(info.get("interval") or 5)) * 1000)
+
+    def _poll_token(self):
+        if not self.device or getattr(self, "_asking", False):
+            return
+        self._asking = True
+
+        def done(ok, err):
+            self._asking = False
+            if err:
+                self._ask.stop()
+                self.text.setText(f"Trakt sign-in failed: {err}")
+            elif ok:
+                self._ask.stop()
+                self.accept()
+        self.lib.trakt_poll(self.device["device_code"], done)
 
 
 class ProgressDialog(QDialog):
@@ -544,6 +830,20 @@ class ProgressDialog(QDialog):
 
     def status(self):
         return self.combo.currentData()
+
+
+def _clock(sec: float) -> str:
+    sec = int(sec or 0)
+    return f"{sec // 3600}:{sec // 60 % 60:02d}:{sec % 60:02d}" if sec >= 3600 else f"{sec // 60}:{sec % 60:02d}"
+
+
+def _size(n: int) -> str:
+    return f"{n / 1024 ** 3:.1f} GB" if n >= 1024 ** 3 else f"{n / 1024 ** 2:.0f} MB"
+
+
+def _bold(font):
+    font.setBold(True)
+    return font
 
 
 def _release(m: dict) -> str:

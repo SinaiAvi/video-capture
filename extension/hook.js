@@ -37,6 +37,55 @@
     return send.apply(this, arguments);
   };
 
+  // Netflix shows only "Netflix" as the tab title. Read what is playing from the player instead:
+  // 1) Netflix's own player state (show, season, episode), 2) the title shown on the player controls
+  //    (kept from the last time the controls were visible). Result: "Show S01E02 - Episode" or "Movie".
+  let netflixLast = "";
+  function pad(n) { return String(n).padStart(2, "0"); }
+  function netflixFromState() {
+    try {
+      const id = (location.pathname.match(/\/watch\/(\d+)/) || [])[1];
+      const vp = window.netflix.appContext.state.playerApp.getState().videoPlayer;
+      const metas = Object.values(vp.videoMetadata || {});
+      for (const m of metas) {
+        const v = (m && (m._metadata || m.metadata || {}).video) || null;
+        if (!v || !v.title) continue;
+        if (v.type === "movie") return v.title;
+        for (const season of v.seasons || []) {
+          for (const ep of season.episodes || []) {
+            if (String(ep.id || ep.episodeId) === id) {
+              return `${v.title} S${pad(season.seq)}E${pad(ep.seq)}` + (ep.title ? ` - ${ep.title}` : "");
+            }
+          }
+        }
+      }
+    } catch (err) { /* not available */ }
+    return "";
+  }
+  function netflixFromControls() {
+    const el = document.querySelector('[data-uia="video-title"]');
+    if (!el) return "";
+    const show = (el.querySelector("h4") || {}).textContent || "";
+    const spans = [...el.querySelectorAll("span")].map((s) => s.textContent.trim()).filter(Boolean);
+    const se = spans.map((t) => t.match(/(\d+)\D+(\d+)/)).find(Boolean);
+    if (show && se) {
+      const epTitle = spans.find((t) => !/\d+\D+\d+/.test(t)) || "";
+      return `${show.trim()} S${pad(se[1])}E${pad(se[2])}` + (epTitle ? ` - ${epTitle}` : "");
+    }
+    return (show || el.textContent || "").trim();
+  }
+  if (/(^|\.)netflix\.com$/.test(location.hostname)) {
+    new MutationObserver(() => {
+      const t = netflixFromControls();
+      if (t) netflixLast = t;
+    }).observe(document.documentElement, { childList: true, subtree: true });
+    window.addEventListener("popstate", () => { netflixLast = ""; });
+  }
+  function playingTitle() {
+    if (!/(^|\.)netflix\.com$/.test(location.hostname)) return "";
+    return netflixFromState() || netflixFromControls() || netflixLast;
+  }
+
   // Episode progress: tell the app once when a long video (an episode, not an ad or a trailer)
   // has been played to 85%. The app marks that episode watched on AniList.
   const sentWatched = new WeakMap(); // video element -> "src|duration" already reported
@@ -49,7 +98,8 @@
       const key = (v.currentSrc || "") + "|" + Math.round(d);
       if (sentWatched.get(v) === key) return;
       sentWatched.set(v, key);
-      window.postMessage({ __videoCaptureWatched: true, position: v.currentTime, duration: d }, "*");
+      window.postMessage({ __videoCaptureWatched: true, position: v.currentTime, duration: d,
+                           title: playingTitle() }, "*");
     } catch (err) { /* never disturb the player */ }
   }, true);
 

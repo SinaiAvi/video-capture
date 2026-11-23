@@ -164,7 +164,8 @@ class MainWindow(QMainWindow):
         self.m = Manager(listener=self, **kwargs)
         self.lib = Library(Path(self.m.settings_file).parent, listener=self,
                            client_id=str(self.m.settings.get("anilist_client_id") or os.environ.get(
-                               "ANILIST_CLIENT_ID", "")))
+                               "ANILIST_CLIENT_ID", "")),
+                           trakt_client_id=str(self.m.settings.get("trakt_client_id") or ""))
         self.players = []
         self.colors = theme.DARK if setting(self.m.settings, "theme") == "dark" else theme.LIGHT
         self.tray = TrayIcon("Video Capture")
@@ -178,12 +179,25 @@ class MainWindow(QMainWindow):
         self.timer.start(250)
         if self.lib.signed_in:
             self.lib.sync()
+        if self.lib.trakt_signed_in:
+            self.lib.trakt_refresh()
         for eps in list(self.lib.urls.values()):  # aniplus pages seen before: learn their exact links
             for u in eps.values():
                 self.lib.learn_url(u)
         self._lib_sync_timer = QTimer(self)  # pick up changes made on the phone / website
-        self._lib_sync_timer.timeout.connect(lambda: self.lib.signed_in and self.lib.sync())
+        self._lib_sync_timer.timeout.connect(lambda: (self.lib.signed_in and self.lib.sync(),
+                                                      self.lib.trakt_signed_in and self.lib.trakt_refresh()))
         self._lib_sync_timer.start(10 * 60 * 1000)
+        # follow VLC and other players (window titles + VLC's recent files), off the GUI thread
+        from local_library import PlayerWatcher
+        from downloader import find_tool
+        self.watcher = PlayerWatcher(lambda name: self.lib.resolve_name(name, self.m.items), find_tool("ffprobe"))
+        self._watch_busy = False
+        self._watch_timer = QTimer(self)
+        self._watch_timer.timeout.connect(self._watch_players)
+        self._watch_timer.start(5000)
+        if self.lib.local_folders:
+            self.lib.rescan()
 
     # ------------------------------------------------------------------ layout
     def _build(self):
@@ -579,10 +593,30 @@ class MainWindow(QMainWindow):
             elif ev["type"] == "visited":  # an aniplus show/episode page was opened: learn its links
                 self.lib.note_page(ev["pageUrl"], "")
             elif ev["type"] == "watched":
-                msg = self.lib.watched(ev["pageUrl"], ev["pageTitle"], "browser")
+                msg = self.lib.watched(ev["pageUrl"], ev["pageTitle"], "browser", ev.get("duration") or 0)
                 if msg:
                     self.status(msg)
                     self.notify("Anime Tracker", msg, False)
+
+    def _watch_players(self):
+        if self._watch_busy:
+            return
+        self._watch_busy = True
+
+        def done(events, err):
+            self._watch_busy = False
+            for ev in events or []:
+                if ev["type"] == "progress" and ev["path"]:
+                    self.lib.local_progress_event(ev["path"], ev["position"], ev["duration"], ev["player"])
+                elif ev["type"] == "watched":
+                    if ev["path"]:
+                        msg = self.lib.local_watched(ev["path"], ev["duration"], ev["player"])
+                    else:
+                        msg = self.lib.watched("", ev["name"], ev["player"], ev["duration"])
+                    if msg:
+                        self.status(msg)
+                        self.notify("Anime Tracker", msg, False)
+        self.lib._run(self.watcher.poll, done)
 
     def library_changed(self):
         if hasattr(self, "library_page"):
@@ -607,16 +641,23 @@ class MainWindow(QMainWindow):
         lib = self.lib
 
         def watched():
+            dur = p.player.duration() / 1000 if isValid(p) else 0
             if media_id and episode:
                 msg = lib._mark(media_id, episode, Path(path).stem)
-            else:
-                msg = lib.watched(page_url, page_title, "player")
+                lib.local_progress.setdefault(path, {}).update(watched=True, pos=dur, dur=dur, updated=time.time())
+            elif page_url.startswith("http"):  # a download: its page title says what it is
+                msg = lib.watched(page_url, page_title or Path(path).stem, "player", dur)
+                lib.local_progress.setdefault(path, {}).update(watched=True, pos=dur, dur=dur, updated=time.time())
+            else:  # a file from the library folders
+                msg = lib.local_watched(path, dur, "Video Capture player")
             if msg:
                 self.status(msg)
             lib.resume.pop(path, None)
             lib.save()
 
         def position(pos, dur):
+            if dur and pos > 5:
+                lib.local_progress_event(path, pos, dur, "Video Capture player")
             if dur and 30 < pos < dur * 0.95:
                 lib.resume[path] = round(pos, 1)
             else:
@@ -635,8 +676,19 @@ class MainWindow(QMainWindow):
             from anilist import title_of
             m = (lib.entries.get(media_id) or {}).get("media") or {}
             title = f"{title_of(m)} - episode {episode}" if m else title
+        def segments(duration):
+            """Intro / recap / credits times: AniSkip for anime (MyAnimeList id), IntroDB for TV (IMDb id)."""
+            import intros
+            if media_id and episode:
+                mal = ((lib.entries.get(media_id) or {}).get("media") or {}).get("idMal")
+                return intros.anime(mal, episode, duration) if mal else []
+            parsed = naming.parse_title(page_title or Path(path).stem, page_url or "")
+            imdb = lib.imdb_for(parsed["series"], parsed["season"]) if parsed["series"] else None
+            return intros.tv(imdb, parsed["season"], parsed["episode"]) if imdb else []
+
         p = PlayerWindow(path, title, self.colors, lib.resume.get(path, 0.0), on_watched=watched,
-                         on_position=position, on_next=next_ep if media_id else None)
+                         on_position=position, on_next=next_ep if media_id else None,
+                         settings=self.m.settings, save_settings=self.m.save_settings, segments_loader=segments)
         self.players = [x for x in self.players if isValid(x)] + [p]
         p.destroyed.connect(lambda *_: lib.save())
         p.show()

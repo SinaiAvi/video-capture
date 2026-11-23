@@ -11,7 +11,8 @@ window.addEventListener("message", (e) => {
 window.addEventListener("message", (e) => {
   if (e.source !== window || !e.data || e.data.__videoCaptureWatched !== true) return;
   const { position, duration } = e.data;
+  const title = typeof e.data.title === "string" ? e.data.title.slice(0, 300) : "";
   if (typeof position === "number" && typeof duration === "number") {
-    chrome.runtime.sendMessage({ type: "watched", position, duration }).catch(() => {});
+    chrome.runtime.sendMessage({ type: "watched", position, duration, title }).catch(() => {});
   }
 });

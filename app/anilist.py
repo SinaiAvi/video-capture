@@ -25,6 +25,7 @@ DEFAULT_CLIENT_ID = os.environ.get("ANILIST_CLIENT_ID", "")
 
 MEDIA_FIELDS = """
   id
+  idMal
   title { romaji english native }
   synonyms
   episodes

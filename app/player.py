@@ -15,7 +15,7 @@ from PySide6.QtCore import QEvent, Qt, QTimer, QUrl
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaMetaData, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
-from PySide6.QtWidgets import (QComboBox, QFileDialog, QGraphicsScene, QGraphicsTextItem, QGraphicsView, QHBoxLayout,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QGraphicsScene, QGraphicsTextItem, QGraphicsView, QHBoxLayout,
                                QLabel, QPushButton, QSlider, QToolButton, QVBoxLayout, QWidget, QDoubleSpinBox)
 from PySide6.QtCore import QSizeF
 
@@ -89,12 +89,20 @@ def fmt_time(ms: int) -> str:
 # ----------------------------------------------------------------------------- player window
 class PlayerWindow(QWidget):
     def __init__(self, path: str, title: str = "", colors: dict | None = None, resume: float = 0.0,
-                 on_watched=None, on_position=None, on_next=None):
+                 on_watched=None, on_position=None, on_next=None, settings: dict | None = None,
+                 save_settings=None, segments_loader=None):
         super().__init__()
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.path = Path(path)
         self.colors = colors or theme.DARK
         self.on_watched, self.on_position, self.on_next = on_watched, on_position, on_next
+        self.settings = settings if settings is not None else {}
+        self.save_settings = save_settings or (lambda: None)
+        # intro / recap / credits times from AniSkip / IntroDB: segments_loader(duration_sec) -> [segments]
+        self.segments_loader = segments_loader
+        self.segments: list = []
+        self._seg_result = None
+        self._skipped: set = set()
         self.reported = False
         self.ext_cues: list[tuple[float, float, str]] = []
         self.sub_delay = 0.0
@@ -144,10 +152,15 @@ class PlayerWindow(QWidget):
         row2.addWidget(self.play_btn)
         row2.addWidget(self._btn("prev", "Back 10 s (Left)", lambda: self.seek(-10)))
         row2.addWidget(self._btn("next", "Forward 10 s (Right)", lambda: self.seek(10)))
-        skip = QPushButton("Skip intro +85s")
-        skip.setToolTip("Jump over a typical anime opening (S)")
-        skip.clicked.connect(lambda: self.seek(85))
-        row2.addWidget(skip)
+        self.jump = QPushButton("+85 s")
+        self.jump.setToolTip("No intro times known for this episode: jump 85 s (S)")
+        self.jump.clicked.connect(lambda: self.seek(85))
+        row2.addWidget(self.jump)
+        self.auto_skip = QCheckBox("Auto-skip intros")
+        self.auto_skip.setToolTip("Skip intros and recaps by themselves when their times are known")
+        self.auto_skip.setChecked(bool(self.settings.get("auto_skip_intro")))
+        self.auto_skip.toggled.connect(self._auto_skip_changed)
+        row2.addWidget(self.auto_skip)
         if on_next:
             nb = QPushButton("Next episode ▶")
             nb.setToolTip("Mark this one watched and play the next downloaded episode (N)")
@@ -187,6 +200,13 @@ class PlayerWindow(QWidget):
         row2.addWidget(self._btn("fullscreen", "Fullscreen (F / double-click)", self.toggle_fullscreen))
         cv.addLayout(row2)
 
+        self.skip_btn = QPushButton("Skip intro", self)
+        self.skip_btn.setCursor(Qt.PointingHandCursor)
+        self.skip_btn.setStyleSheet("QPushButton { background: rgba(20,20,20,0.85); color: white; border: 1px solid "
+                                    "rgba(255,255,255,0.6); border-radius: 6px; padding: 10px 22px; font-size: 13pt; "
+                                    "font-weight: 600; } QPushButton:hover { background: white; color: black; }")
+        self.skip_btn.clicked.connect(self.skip_segment)
+        self.skip_btn.hide()
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
@@ -196,7 +216,7 @@ class PlayerWindow(QWidget):
         for key, fn in [("Space", self.toggle), ("Left", lambda: self.seek(-10)), ("Right", lambda: self.seek(10)),
                         ("Up", lambda: self.vol.setValue(self.vol.value() + 5)),
                         ("Down", lambda: self.vol.setValue(self.vol.value() - 5)), ("F", self.toggle_fullscreen),
-                        ("Escape", self.exit_fullscreen), ("S", lambda: self.seek(85)), ("M",
+                        ("Escape", self.exit_fullscreen), ("S", self.skip_segment), ("M",
                         lambda: self.audio.setMuted(not self.audio.isMuted())),
                         ("[", lambda: self.delay.setValue(self.delay.value() - 0.25)),
                         ("]", lambda: self.delay.setValue(self.delay.value() + 0.25))]:
@@ -245,6 +265,64 @@ class PlayerWindow(QWidget):
         self.play_btn.setIcon(theme.icon("pause" if st == QMediaPlayer.PlayingState else "play",
                                          self.colors["text"], 18))
 
+    # ------------------------------------------------------------------ intro / recap / credits
+    def _load_segments(self, duration: float):
+        if not self.segments_loader or self._seg_result is not None:
+            return
+        self._seg_result = []
+        import threading
+
+        def work():
+            try:
+                self._seg_result = self.segments_loader(duration) or []
+            except Exception:
+                self._seg_result = []
+        threading.Thread(target=work, daemon=True).start()
+
+    def _auto_skip_changed(self, on: bool):
+        self.settings["auto_skip_intro"] = on
+        self.save_settings()
+
+    def _segment_now(self, t: float):
+        import intros
+        if not self.segments and self._seg_result:
+            self.segments = self._seg_result
+            self.jump.setVisible(False)
+        seg = intros.at(self.segments, t)
+        if seg is None:
+            self.skip_btn.hide()
+            return
+        if seg["type"] == "credits":
+            label = "Next episode ▶" if self.on_next else "Skip credits"
+        else:
+            label = {"intro": "Skip intro", "recap": "Skip recap"}[seg["type"]]
+            key = (seg["type"], seg["start"])
+            if self.auto_skip.isChecked() and key not in self._skipped:
+                self._skipped.add(key)
+                self.player.setPosition(int(seg["end"] * 1000))
+                return
+        self.skip_btn.setText(label)
+        self._place_skip_btn()
+        self.skip_btn.show()
+        self.skip_btn.raise_()
+
+    def skip_segment(self):
+        import intros
+        seg = intros.at(self.segments, self.player.position() / 1000)
+        if seg is None:
+            self.seek(85)
+        elif seg["type"] == "credits" and self.on_next:
+            self.next_episode()
+        else:
+            self._skipped.add((seg["type"], seg["start"]))
+            self.player.setPosition(int(seg["end"] * 1000))
+        self.skip_btn.hide()
+
+    def _place_skip_btn(self):
+        r = self.view.geometry()
+        self.skip_btn.adjustSize()
+        self.skip_btn.move(r.right() - self.skip_btn.width() - 28, r.bottom() - self.skip_btn.height() - 70)
+
     def _duration(self, d: int):
         self.slider.setRange(0, d)
         self.dur_label.setText(fmt_time(d))
@@ -264,6 +342,9 @@ class PlayerWindow(QWidget):
         if self.on_position and p % 5000 < 300:  # about every 5 s
             self.on_position(p / 1000, d / 1000)
         self._update_sub(p / 1000)
+        if d > 0:
+            self._load_segments(d / 1000)
+            self._segment_now(p / 1000)
 
     # ------------------------------------------------------------------ tracks & subtitles
     def _tracks(self):
@@ -284,6 +365,7 @@ class PlayerWindow(QWidget):
         for name, cues in getattr(self, "_ext_files", []):
             self.sub_combo.addItem(f"File: {name}", f"file:{name}")
         self.sub_combo.addItem("Add subtitle file…", "add")
+        self.sub_combo.addItem("Search online (Wizdom / OpenSubtitles)…", "online")
         self.sub_combo.blockSignals(False)
         if choice is None and self.player.subtitleTracks():
             choice = "emb:0"  # default: first embedded track, like most players
@@ -297,6 +379,15 @@ class PlayerWindow(QWidget):
     def _sub_chosen(self, idx: int):
         data = self.sub_combo.itemData(idx) or "off"
         kind, _, val = data.partition(":")
+        if kind == "online":
+            from subtitle_dialog import SubtitleSearchDialog
+            self.player.pause()
+            d = SubtitleSearchDialog(self, self.path, self.settings, self.save_settings,
+                                     lambda p: self.load_subtitle_file(Path(p), select=True))
+            d.exec()
+            self._fill_subs()
+            self.player.play()
+            return
         if kind == "add":
             f, _ = QFileDialog.getOpenFileName(self, "Add subtitles", str(self.path.parent),
                                                "Subtitles (*.srt *.vtt *.ass *.ssa)")
