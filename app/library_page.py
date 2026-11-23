@@ -206,6 +206,8 @@ class LibraryPage(QWidget):
         self.tree.itemSelectionChanged.connect(self._update_actions)
         self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._menu)
+        from PySide6.QtGui import QKeySequence, QShortcut
+        QShortcut(QKeySequence.Delete, self.tree, self.remove_selected, context=Qt.WidgetShortcut)
         v.addWidget(self.tree, 1)
         self.empty = QLabel()
         self.empty.setObjectName("emptyText")
@@ -866,9 +868,28 @@ class LibraryPage(QWidget):
             menu.addAction("Open on AniList", lambda: webbrowser.open(f"https://anilist.co/anime/{mid}"))
             if m:
                 menu.addAction("Search on aniplus", lambda: webbrowser.open(self.w.lib.episode_url(mid, 10 ** 6)))
+            if mid in self.w.lib.entries:
+                menu.addSeparator()
+                menu.addAction(theme.icon("clear", self.w.colors["text"], 16), "Remove from list…\tDel",
+                               self.remove_selected)
         if menu.isEmpty():
             return
         menu.exec(self.tree.viewport().mapToGlobal(pos))
+
+    def remove_selected(self):
+        """Take the selected show off the AniList list (e.g. added by mistake), after asking."""
+        if (self._view or "anilist") != "anilist":
+            return
+        mid = self.current_id()
+        if mid is None or mid not in self.w.lib.entries:
+            return
+        name = title_of(self.w.lib.media_for(mid))
+        if QMessageBox.question(self, "Remove from list",
+                                f"Remove {name} from your list?\nIt is also removed on AniList "
+                                "(your progress for it is lost).") != QMessageBox.Yes:
+            return
+        self.w.lib.remove(mid)
+        self.w.status(f"Removed {name} from your list")
 
     def match_dialog(self, series: str, season, kind: str = "episode"):
         d = MatchDialog(self, self.w.lib, series, season, movie=(kind == "movie"))

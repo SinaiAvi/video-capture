@@ -194,6 +194,19 @@ class AniList:
                  SaveMediaListEntry(mediaId: $m, status: $s, progress: $p) { id mediaId status progress updatedAt } }"""
         return self.query(q, {"m": media_id, "s": status, "p": progress})["SaveMediaListEntry"]
 
+    def entry_id(self, user_id: int, media_id: int) -> int | None:
+        q = """query ($u: Int, $m: Int) { MediaList(userId: $u, mediaId: $m) { id } }"""
+        try:
+            return (self.query(q, {"u": user_id, "m": media_id}).get("MediaList") or {}).get("id")
+        except Exception as e:  # 404 = not on the list (any more)
+            if "404" in str(e) or "Not Found" in str(e):
+                return None
+            raise
+
+    def delete_entry(self, entry_id: int) -> bool:
+        q = """mutation ($i: Int) { DeleteMediaListEntry(id: $i) { deleted } }"""
+        return bool((self.query(q, {"i": entry_id}).get("DeleteMediaListEntry") or {}).get("deleted"))
+
     def search(self, text: str, per_page: int = 15) -> list[dict]:
         q = f"""query ($s: String, $n: Int) {{ Page(perPage: $n) {{ media(search: $s, type: ANIME) {{ {MEDIA_FIELDS} }} }} }}"""
         return self.query(q, {"s": text, "n": per_page}, auth=False)["Page"]["media"]

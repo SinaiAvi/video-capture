@@ -192,7 +192,12 @@ class Library:
         def work():
             uploaded = []
             for mid, p in pending.items():
-                api.save_entry(int(mid), p["status"], p["progress"])
+                if p.get("delete"):
+                    eid = p.get("entry_id") or api.entry_id(user_id, int(mid))
+                    if eid:
+                        api.delete_entry(eid)
+                else:
+                    api.save_entry(int(mid), p["status"], p["progress"])
                 uploaded.append(mid)
             return uploaded, api.list_entries(user_id)
 
@@ -207,7 +212,9 @@ class Library:
                     self.pending.pop(mid, None)
             fresh = {e["mediaId"]: e for e in entries}
             for mid, p in self.pending.items():  # still-queued local changes win
-                if int(mid) in fresh:
+                if p.get("delete"):
+                    fresh.pop(int(mid), None)
+                elif int(mid) in fresh:
                     fresh[int(mid)].update(status=p["status"], progress=p["progress"])
             self.entries = fresh
             self.state, self.error = "idle", ""
@@ -394,6 +401,33 @@ class Library:
             self.save()
             self.listener.library_changed()
         self._run(lambda: api.save_entry(media_id, want["status"], want["progress"]), done)
+
+    def remove(self, media_id: int):
+        """Take a show off the list (added by mistake) - also on AniList."""
+        e = self.entries.pop(media_id, None)
+        if e is None:
+            return
+        want = {"delete": True, "entry_id": e.get("id")}
+        self.pending[str(media_id)] = want
+        self.save()
+        self.listener.library_changed()
+        if not self.signed_in:
+            return
+        api, user_id = self._api(), self.user["id"]
+
+        def work():
+            eid = want["entry_id"] or api.entry_id(user_id, media_id)
+            return api.delete_entry(eid) if eid else True
+
+        def done(_ok, err):
+            if err:
+                self.state, self.error = "error", f"Not removed on AniList yet ({err}) - will retry"
+            elif self.pending.get(str(media_id)) == want:
+                self.pending.pop(str(media_id), None)
+                self.state, self.error = "idle", ""
+            self.save()
+            self.listener.library_changed()
+        self._run(work, done)
 
     def search(self, text: str, done):
         """AniList search on the worker; done(list_of_media | None, error)."""

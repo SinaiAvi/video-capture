@@ -56,6 +56,18 @@ class FakeAniList:
         e.update(status=status, progress=progress)
         return {"id": e["id"], "mediaId": mid, "status": status, "progress": progress}
 
+    def entry_id(self, user_id, mid):
+        self._check()
+        return (FakeAniList.remote.get(mid) or {}).get("id")
+
+    def delete_entry(self, eid):
+        self._check()
+        for mid, e in list(FakeAniList.remote.items()):
+            if e["id"] == eid:
+                del FakeAniList.remote[mid]
+                return True
+        return False
+
     def search(self, text):
         self._check()
         return [m for m in CATALOG.values() if text.lower().split(" season")[0] in m["title"]["english"].lower()]
@@ -191,6 +203,24 @@ check("pending change uploaded on next sync", wait(lib, lambda: not lib.pending 
 FakeAniList.remote[3]["progress"] = 27  # changed on the phone
 lib.sync()
 check("changes from other devices come down", wait(lib, lambda: lib.entries[3]["progress"] == 27))
+
+print("\n--- removing a show added by mistake")
+lib.set_progress(5, 0, "PLANNING", CATALOG[5])
+wait(lib, lambda: "5" not in lib.pending)
+lib.remove(5)
+check("removed from the list here", 5 not in lib.entries)
+check("removed on AniList", wait(lib, lambda: 5 not in FakeAniList.remote and not lib.pending))
+lib.set_progress(5, 0, "PLANNING", CATALOG[5])
+wait(lib, lambda: "5" not in lib.pending)
+FakeAniList.online = False
+lib.remove(5)
+wait(lib, lambda: lib.state == "error")
+check("offline removal kept as pending", lib.pending.get("5", {}).get("delete") is True)
+FakeAniList.online = True
+lib.sync()
+check("removal sent on next sync and not brought back",
+      wait(lib, lambda: not lib.pending and lib.state == "idle") and 5 not in FakeAniList.remote
+      and 5 not in lib.entries)
 
 print("\n--- downloads belong to matched shows")
 f = DATA / "Black Clover S02E10.mkv"
