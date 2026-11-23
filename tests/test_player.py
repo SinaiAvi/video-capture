@@ -159,6 +159,12 @@ def open_player(path):
     return w
 
 
+rw = PlayerWindow(str(video), "test", resume=100.0, settings=settings, memory_file=MEM)
+rw.show()
+check("Resume really starts where you stopped (seek repeated until the file is ready)",
+      pump(lambda: rw.player.position() > 95_000 and rw._resume == 0, 20), str(rw.player.position()))
+rw.close()
+pump(lambda: False, 0.3)
 w = open_player(video)
 check("video opens, embedded track listed", len(w.player.subtitleTracks()) == 1, str(w.player.duration()))
 check("subtitle file next to the video chosen", w._sub_choice == "file:Test Show S01E01.he.srt", str(w._sub_choice))

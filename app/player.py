@@ -314,6 +314,7 @@ class PlayerWindow(QWidget):
         self.player.errorOccurred.connect(lambda e, s: self._show_text(f"Cannot play this file: {s}"))
         self._resume = resume
         self._closing = False
+        self._resume_tries = 0
         self._mouse_timer = QTimer(self)
         self._mouse_timer.setInterval(150)
         self._mouse_timer.timeout.connect(self._mouse_tick)
@@ -595,6 +596,8 @@ class PlayerWindow(QWidget):
                                          self.colors["text"], 18))
 
     def _media_status(self, st):
+        if self._resume and st in (QMediaPlayer.LoadedMedia, QMediaPlayer.BufferedMedia):
+            self._try_resume(self.player.position())
         if st == QMediaPlayer.EndOfMedia and self.on_next and self.autoplay_action.isChecked() \
                 and not self._countdown_cancelled:
             self.start_countdown(5)
@@ -726,11 +729,30 @@ class PlayerWindow(QWidget):
     def _duration(self, d: int):
         self.slider.setRange(0, d)
         self.dur_label.setText(fmt_time(d))
-        if self._resume and d and self._resume * 1000 < d * 0.95:
-            self.player.setPosition(int(self._resume * 1000))
+        if self._resume and d and self._resume * 1000 >= d * 0.95:
+            self._resume = 0          # (almost) finished: start from the beginning
+
+    def _try_resume(self, p: int) -> bool:
+        """Jump to where you stopped. A seek sent before the file is ready is ignored by the FFmpeg backend,
+        so it is repeated until the position really is there (or given up after a few tries)."""
+        target = int(self._resume * 1000)
+        if abs(p - target) < 5000:
             self._resume = 0
+            return False
+        if self.player.duration() <= 0 or self.player.mediaStatus() not in (
+                QMediaPlayer.LoadedMedia, QMediaPlayer.BufferedMedia, QMediaPlayer.BufferingMedia):
+            return True
+        self._resume_tries += 1
+        if self._resume_tries > 40:
+            self._resume = 0
+            return False
+        if self._resume_tries == 1 or self._resume_tries % 5 == 0:
+            self.player.setPosition(target)
+        return True
 
     def _position(self, p: int):
+        if self._resume and self._try_resume(p):
+            return
         if len(self._ab) == 2 and p >= self._ab[1]:
             self.player.setPosition(self._ab[0])
             return
