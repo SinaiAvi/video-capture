@@ -41,7 +41,7 @@ STYLE_DEFAULT = {"size": 26, "color": "#ffffff", "box": False, "pos": 6}
 COLORS = [("White", "#ffffff"), ("Yellow", "#ffe14d"), ("Light blue", "#9fe0ff"), ("Light green", "#b4f5a6")]
 
 KEYS = [("Space / click", "Play / pause"), ("← / →", "Back / forward 10 s"), ("Shift + ← / →", "Back / forward 60 s"),
-        ("↑ / ↓, wheel", "Volume (up to 200%)"), ("M", "Mute"),
+        ("↑ / ↓, wheel", "Volume"), ("M", "Mute"),
         ("Ctrl+N", "Even out the volume (night mode)"), ("F / double-click", "Fullscreen"), ("Esc", "Leave fullscreen"),
         ("S", "Skip intro / recap / credits"), ("N", "Next episode"), ("[ / ]", "Subtitles 0.1 s earlier / later"),
         ("Ctrl + [ / ]", "Subtitles 1 s earlier / later"), ("A", "Auto-sync subtitles to the voices"),
@@ -434,12 +434,10 @@ class PlayerWindow(QWidget):
         self.speed.currentTextChanged.connect(lambda t: self.player.setPlaybackRate(float(t[:-1])))
         row2.addWidget(self.speed)
         self.vol = QSlider(Qt.Horizontal)
-        self.vol.setRange(0, 200)
-        self.vol.setValue(int(self.settings.get("player_volume", 90)))
+        self.vol.setRange(0, 100)
+        self.vol.setValue(min(100, int(self.settings.get("player_volume", 90))))
         self.vol.setFixedWidth(110)
-        self.vol.setToolTip("Volume - above the middle mark is louder than 100% (up to 200%)")
-        self.vol.setTickPosition(QSlider.TicksBelow)
-        self.vol.setTickInterval(100)
+        self.vol.setToolTip("Volume")
         self.vol.valueChanged.connect(self._volume_changed)
         self.mute_btn = self._btn("volume", "Mute (M)", self.toggle_mute)
         row2.addWidget(self.mute_btn)
@@ -482,7 +480,7 @@ class PlayerWindow(QWidget):
         self.autoplay_action.setCheckable(True)
         self.autoplay_action.setChecked(self.settings.get("player_autoplay", True) is not False)
         self.autoplay_action.toggled.connect(self._autoplay_changed)
-        self.norm_action = m.addAction("Even out the volume (quiet voices louder, loud music softer)")
+        self.norm_action = m.addAction("Even out the volume (loud music and bangs softer)")
         self.norm_action.setCheckable(True)
         self.norm_action.setChecked(bool(self.settings.get("player_normalize")))
         self.norm_action.toggled.connect(self._normalize_changed)
@@ -600,16 +598,16 @@ class PlayerWindow(QWidget):
                 and not self._countdown_cancelled:
             self.start_countdown(5)
 
-    # ------------------------------------------------------------------ volume (boost above 100%, normaliser)
+    # ------------------------------------------------------------------ volume (+ optional evening out)
     def _apply_audio(self):
         v = self.vol.value() / 100
         norm = self.norm_action.isChecked()
-        if v > 1.0001 or norm or self.booster is not None and self.booster.active:
-            if self.booster is None:
-                import audio_boost
-                self.booster = audio_boost.Booster(self.player, self.audio, self)
+        if norm and self.booster is None:
+            import audio_boost
+            self.booster = audio_boost.Booster(self.player, self.audio, self)
+        if self.booster is not None:
             self.booster.set(v, norm, self._muted)
-        if self.booster is None or not self.booster.active:
+        else:
             self.audio.setVolume(min(1.0, v))
             self.audio.setMuted(self._muted)
         self.mute_btn.setIcon(theme.icon("mute" if self._muted else "volume", self.colors["text"], 18))
@@ -620,9 +618,9 @@ class PlayerWindow(QWidget):
         self._vol_save.start(1500)
 
     def nudge_volume(self, d: int):
-        self.vol.setValue(max(0, min(200, self.vol.value() + d)))
+        self.vol.setValue(max(0, min(100, self.vol.value() + d)))
         if not (self._countdown > 0 or self._sync_stop is not None):
-            self.show_toast(f"Volume {self.vol.value()}%" + ("  (boosted)" if self.vol.value() > 100 else ""), ms=1000)
+            self.show_toast(f"Volume {self.vol.value()}%", ms=1000)
 
     def toggle_mute(self):
         self._muted = not self._muted
@@ -632,7 +630,7 @@ class PlayerWindow(QWidget):
         self.settings["player_normalize"] = on
         self.save_settings()
         self._apply_audio()
-        self.show_toast("Volume evened out: quiet voices louder, loud parts softer" if on else
+        self.show_toast("Volume evened out: loud parts are turned down (you can set the volume higher)" if on else
                         "Volume as recorded", ms=2500)
 
     # ------------------------------------------------------------------ intro / recap / credits

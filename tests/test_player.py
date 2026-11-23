@@ -392,23 +392,25 @@ check("preview picture made by ffmpeg", pump(lambda: w.preview_img.pixmap() is n
                                               not w.preview_img.pixmap().isNull(), 20))
 w._hide_preview()
 import audio_boost  # noqa: E402
-pr = audio_boost.Processor()
-pr.normalize = True
-quiet = (np.sin(np.arange(4800) / 7) * 0.01).astype(np.float32)
-for _ in range(60):
-    y = pr.process(quiet)
-pr.normalize, pr.gain = False, 3.0
-loud = pr.process(np.full(960, 0.9, np.float32))
-check("normaliser lifts quiet talking", pr.agc > 3 and np.abs(y).max() > 0.03, f"agc {pr.agc:.2f}")
-check("boost never clips", float(np.abs(loud).max()) <= 1.0)
+lv = audio_boost.Leveler()
+quiet = (np.sin(np.arange(4800) / 7) * 0.05).astype(np.float32)
+for _ in range(30):
+    f_quiet = lv.feed(quiet)
+for _ in range(10):
+    f_loud = lv.feed(np.full(4800, 0.6, np.float32))
+check("evening out: talking stays at full volume", f_quiet > 0.97, f"{f_quiet:.2f}")
+check("evening out: loud part turned down", f_loud < 0.4, f"{f_loud:.2f}")
 w.toggle_mute()                       # no noise from the test
-w.vol.setValue(150)
-check("volume above 100%: boosted path on, Qt output muted", w.booster.active and w.audio.isMuted())
-w.player.play()
-check("audio flows through the booster", pump(lambda: w.booster.blocks > 3, 10), str(w.booster.blocks))
-w.player.pause()
+check("volume stops at 100%", w.vol.maximum() == 100)
 w.vol.setValue(80)
-check("back to normal output at 80%", not w.booster.active and abs(w.audio.volume() - 0.8) < 0.01)
+w.norm_action.setChecked(True)
+check("evening out listens, Qt output stays the player", w.booster.active and w.audio.isMuted())
+w.player.play()
+check("audio measured while playing", pump(lambda: w.booster.blocks > 3, 10), str(w.booster.blocks))
+w.player.pause()
+check("volume never above what the user set", w.audio.volume() <= 0.8001, f"{w.audio.volume():.2f}")
+w.norm_action.setChecked(False)
+check("evening out off: plain volume", not w.booster.active and abs(w.audio.volume() - 0.8) < 0.01)
 w.toggle_mute()
 check("volume remembered", settings["player_volume"] == 80)
 w.close()
