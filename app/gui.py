@@ -673,8 +673,8 @@ class MainWindow(QMainWindow):
                 lib.local_progress_event(path, pos, dur, "Video Capture player")
             if dur and 30 < pos < dur * 0.95:
                 lib.resume[path] = round(pos, 1)
-            else:
-                lib.resume.pop(path, None)
+            elif dur and pos >= dur * 0.95:
+                lib.resume.pop(path, None)   # (a jump back to the start keeps the old spot until 30 s)
 
         def next_ep():
             dl = lib.downloaded(self.m.items).get(media_id, {})
@@ -703,7 +703,9 @@ class MainWindow(QMainWindow):
             from player_memory import next_episode_file
             nxt = next_episode_file(Path(path))
             next_ep = (lambda: self.play_file(str(nxt))) if nxt else None
-        p = PlayerWindow(path, title, self.colors, lib.resume.get(path, 0.0), on_watched=watched,
+        prog = lib.progress_of(path)   # built-in player or VLC & co., whichever stopped later
+        start = 0.0 if prog.get("watched") else float(prog.get("pos") or 0)
+        p = PlayerWindow(path, title, self.colors, start if start > 30 else 0.0, on_watched=watched,
                          on_position=position, on_next=next_ep,
                          settings=self.m.settings, save_settings=self.m.save_settings, segments_loader=segments)
         self.players = [x for x in self.players if isValid(x)] + [p]

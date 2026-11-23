@@ -313,6 +313,7 @@ class PlayerWindow(QWidget):
         self.player.mediaStatusChanged.connect(self._media_status)
         self.player.errorOccurred.connect(lambda e, s: self._show_text(f"Cannot play this file: {s}"))
         self._resume = resume
+        self._closing = False
         self._mouse_timer = QTimer(self)
         self._mouse_timer.setInterval(150)
         self._mouse_timer.timeout.connect(self._mouse_tick)
@@ -741,7 +742,7 @@ class PlayerWindow(QWidget):
             self.reported = True
             if self.on_watched:
                 self.on_watched()
-        if self.on_position and p % 5000 < 300:  # about every 5 s
+        if self.on_position and p % 5000 < 300 and not self._closing:  # about every 5 s
             self.on_position(p / 1000, d / 1000)
         self._update_sub(p / 1000)
         if d > 0:
@@ -1528,8 +1529,9 @@ class PlayerWindow(QWidget):
             self._remember_delay()
         if self._sync_stop is not None:
             self._sync_stop.set()
-        if self.on_position:
+        if self.on_position and not self._closing:
             self.on_position(self.player.position() / 1000, self.player.duration() / 1000)
+        self._closing = True   # stop() jumps to 0:00 - that must not overwrite where you stopped
         self.player.stop()
         super().closeEvent(ev)
 

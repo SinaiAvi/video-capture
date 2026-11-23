@@ -413,7 +413,14 @@ w.norm_action.setChecked(False)
 check("evening out off: plain volume", not w.booster.active and abs(w.audio.volume() - 0.8) < 0.01)
 w.toggle_mute()
 check("volume remembered", settings["player_volume"] == 80)
+w.player.setPosition(90_000)
+pump(lambda: abs(w.player.position() - 90_000) < 2000, 5)
+reported = []
+w.on_position = lambda pos, dur: reported.append(pos)
 w.close()
+pump(lambda: False, 0.5)
+check("closing reports where you stopped, never the jump back to 0:00",
+      reported and min(reported) > 80, str(reported))
 pump(lambda: False, 0.3)
 check("next episode file found on disk", player_memory.next_episode_file(video) == ep2)
 season2 = D / "Show2" / "Season 02"
