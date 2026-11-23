@@ -79,3 +79,43 @@ class PlayerMemory:
             tmp.replace(self.path)
         except OSError:
             pass
+
+
+VIDEO_EXT = (".mkv", ".mp4", ".avi", ".webm", ".m4v", ".mov", ".ts", ".wmv")
+
+
+def next_episode_file(video: Path) -> Path | None:
+    """The next episode of the same show on disk: same folder first, then sibling season folders
+    ('Show/Season 01/..E12' -> 'Show/Season 02/..E01'). None for movies or the last episode."""
+    try:
+        import local_library
+    except ImportError:
+        return None
+    video = Path(video)
+    me = local_library.parse_release(video.name)
+    if me.get("episode") is None:
+        return None
+    key = show_key(video)
+    cur = (me.get("season") or 1, me["episode"])
+    folders = [video.parent]
+    if re.search(r"season|עונה|^s\d+$", video.parent.name, re.I):  # 'Show/Season 01' -> also 'Season 02'
+        try:
+            folders += sorted(p for p in video.parent.parent.iterdir() if p.is_dir() and p != video.parent)
+        except OSError:
+            pass
+    best = None
+    for folder in folders:
+        try:
+            files = [f for f in folder.iterdir() if f.suffix.lower() in VIDEO_EXT and f != video]
+        except OSError:
+            continue
+        for f in files:
+            p = local_library.parse_release(f.name)
+            if p.get("episode") is None or show_key(f) != key:
+                continue
+            se = (p.get("season") or 1, p["episode"])
+            if se > cur and (best is None or se < best[0]):
+                best = (se, f)
+        if best and folder == video.parent:
+            break  # a later episode in the same folder wins
+    return best[1] if best else None

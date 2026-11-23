@@ -699,8 +699,12 @@ class MainWindow(QMainWindow):
             imdb = lib.imdb_for(parsed["series"], parsed["season"]) if parsed["series"] else None
             return intros.tv(imdb, parsed["season"], parsed["episode"]) if imdb else []
 
+        if not media_id:  # a file on this PC: the next episode file next to it, if any
+            from player_memory import next_episode_file
+            nxt = next_episode_file(Path(path))
+            next_ep = (lambda: self.play_file(str(nxt))) if nxt else None
         p = PlayerWindow(path, title, self.colors, lib.resume.get(path, 0.0), on_watched=watched,
-                         on_position=position, on_next=next_ep if media_id else None,
+                         on_position=position, on_next=next_ep,
                          settings=self.m.settings, save_settings=self.m.save_settings, segments_loader=segments)
         self.players = [x for x in self.players if isValid(x)] + [p]
         p.destroyed.connect(lambda *_: lib.save())

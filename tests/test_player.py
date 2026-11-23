@@ -272,4 +272,106 @@ w2.on_next = lambda: nexts.append(1)
 w2.start_countdown(2)
 pump(lambda: nexts, 5)
 check("next-episode countdown plays the next one", nexts == [1])
+
+print("\n--- smarter matching")
+ass_text = ("[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Hello there\n"
+            "Dialogue: 0,0:00:04.00,0:00:06.00,OP_Romaji,,0,0,0,,{\\k20}Sora {\\k30}no\n"
+            "Dialogue: 0,0:00:05.00,0:00:07.00,Default,,0,0,0,,{\\pos(320,50)}SCHOOL GATE\n"
+            "Dialogue: 0,0:00:08.00,0:00:09.00,Default,,0,0,0,,♪ la la ♪\n"
+            "Dialogue: 0,0:00:10.00,0:00:12.00,Default,,0,0,0,,[door slams]\n")
+meta = []
+c = S.parse_text(ass_text, True, meta)
+check("songs, karaoke, signs and sound notes don't count for the voice fit",
+      S.dialogue_weights(c, meta) == [1.0, 0.0, 0.0, 0.0, 0.0], str(S.dialogue_weights(c, meta)))
+# 25 % of the lines are a song over music: they must not pull the fit
+song = [(s0, e0, "♪ " + x) for s0, e0, x in truth[::4]]
+mixed = sorted([(s0 - 3.0, e0 - 3.0, x) for s0, e0, x in truth] + [(s0 + 40, e0 + 40, x) for s0, e0, x in song])
+r = S.align(mixed, speech, weights=S.dialogue_weights(mixed))
+real = [(a0, b0) for a0, b0 in zip(r["cues"], mixed) if "♪" not in b0[2]]
+check("fit ignores song lines", max(abs(a0[0] - (b0[0] + 3.0)) for a0, b0 in real) < 0.12, r["text"])
+samples = make_audio(truth, 600)
+curves = S.speech_curves(samples)
+check("two independent hearings of the audio", set(curves) == {"loudness", "voice model"}
+      and len(curves["voice model"]) == len(curves["loudness"]))
+r = S.align_best([(s0 + 6, e0 + 6, x) for s0, e0, x in truth], curves)
+check("best hearing chosen, both agree -> sure", r["agree"] and r["confidence"] >= 0.9 and
+      max_err(r["cues"], truth) < 0.12, f"{r['hearing']} {r['all']}")
+r = S.align([(s0 * 1.002, e0 * 1.002, x) for s0, e0, x in truth], speech)
+check("odd speed (not a frame-rate pair) found", max_err(r["cues"], truth) < 0.15, r["text"])
+other = [(s0 + 0.1, e0 - 0.1, "eng") for s0, e0, _ in truth]
+r = S.align_to_reference([((s0 - 2) * 23.976 / 25, (e0 - 2) * 23.976 / 25, x) for s0, e0, x in truth], other, 600)
+check("timing copied from another subtitle track", max_err(r["cues"], truth) < 0.15, r["text"])
+
+print("\n--- learning from correctly timed subtitles (sync_train)")
+import json  # noqa: E402
+import sync_train  # noqa: E402
+TR = D / "train"
+TR.mkdir()
+for k in range(3):
+    ln = make_lines(150)
+    wv = TR / f"a{k}.wav"
+    with wave.open(str(wv), "wb") as w_:
+        w_.setnchannels(1)
+        w_.setsampwidth(2)
+        w_.setframerate(S.RATE)
+        w_.writeframes(make_audio(ln, 150).tobytes())
+    subprocess.run([ffmpeg, "-v", "error", "-y", "-i", str(wv), "-c:a", "aac", str(TR / f"Train S01E0{k + 1}.mka")],
+                   check=True)
+    S.write_srt(ln, TR / f"Train S01E0{k + 1}.en.srt")
+sync_train.VIDEO_EXT += (".mka",)
+code = sync_train.main([str(TR), "--save", "--report", str(D / "report.json")])
+model_file = D / "data" / "sync_model.json"
+rep = json.loads((D / "report.json").read_text(encoding="utf-8"))
+check("training ran and tested on unseen files", code == 0 and rep["test"]["after"]["total"] == 18,
+      str(rep["test"]))
+check("learned model saved and used by the sync", model_file.exists() and S.load_model()["source"] == "trained")
+check("learned model fixes the broken copies", rep["test"]["after"]["right"] >= 17, str(rep["test"]["after"]))
+
+print("\n--- player: reference track, preview pictures, volume, next file")
+w = open_player(video)
+w._apply_choice("file:Test Show S01E01.he.srt")
+w.delay.setValue(0)
+w.auto_sync(reference="emb:0")
+ok = pump(lambda: w._sync_stop is None and "synced" in (w._sub_choice or ""), 60)
+check("Sync > match to the embedded track", ok and max_err(w.base_cues, lines) < 0.05 and
+      "copied from" in w.toast_label.text(), w.toast_label.text())
+w.undo_sync()
+w._hover_seek(60_000, w.slider.mapToGlobal(QPoint(w.slider.width() // 3, 5)))
+check("seek-bar preview shows the time", w.preview.isVisible() and w.preview_time.text() == "1:00")
+check("preview picture made by ffmpeg", pump(lambda: w.preview_img.pixmap() is not None and
+                                              not w.preview_img.pixmap().isNull(), 20))
+w._hide_preview()
+import audio_boost  # noqa: E402
+pr = audio_boost.Processor()
+pr.normalize = True
+quiet = (np.sin(np.arange(4800) / 7) * 0.01).astype(np.float32)
+for _ in range(60):
+    y = pr.process(quiet)
+pr.normalize, pr.gain = False, 3.0
+loud = pr.process(np.full(960, 0.9, np.float32))
+check("normaliser lifts quiet talking", pr.agc > 3 and np.abs(y).max() > 0.03, f"agc {pr.agc:.2f}")
+check("boost never clips", float(np.abs(loud).max()) <= 1.0)
+w.toggle_mute()                       # no noise from the test
+w.vol.setValue(150)
+check("volume above 100%: boosted path on, Qt output muted", w.booster.active and w.audio.isMuted())
+w.player.play()
+check("audio flows through the booster", pump(lambda: w.booster.blocks > 3, 10), str(w.booster.blocks))
+w.player.pause()
+w.vol.setValue(80)
+check("back to normal output at 80%", not w.booster.active and abs(w.audio.volume() - 0.8) < 0.01)
+w.toggle_mute()
+check("volume remembered", settings["player_volume"] == 80)
+w.close()
+pump(lambda: False, 0.3)
+check("next episode file found on disk", player_memory.next_episode_file(video) == ep2)
+season2 = D / "Show2" / "Season 02"
+season1 = D / "Show2" / "Season 01"
+season1.mkdir(parents=True)
+season2.mkdir(parents=True)
+for f in (season1 / "Show2 S01E12.mkv", season2 / "Show2 S02E01.mkv", season2 / "Show2 S02E02.mkv"):
+    f.write_bytes(b"x")
+check("…also in the next season's folder", player_memory.next_episode_file(season1 / "Show2 S01E12.mkv")
+      == season2 / "Show2 S02E01.mkv")
+check("last episode: none", player_memory.next_episode_file(season2 / "Show2 S02E02.mkv") is None)
 finish()

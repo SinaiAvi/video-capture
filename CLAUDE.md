@@ -61,23 +61,45 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
      delay/sync/style work for them too. Style (size, colour, box, height) in `settings.json`
      `player_sub_style`; second subtitle line at the top (More menu).
    - Timing: `−` / offset / `+` next to the subtitle menu, `[ ]` ±0.1 s, `Ctrl+[ ]` ±1 s. **Sync** menu:
-     **Auto-sync (A)** = `subsync.py` (numpy, no AI service): ffmpeg audio 8 kHz voice band → loudness per
-     10 ms → *local contrast* (minus the 4 s average; essential on real anime audio, plain loudness failed) →
-     FFT cross-correlation for every frame-rate ratio (23.976/24/25/29.97/30) → `t' = a·t + b`, normal speed
-     preferred unless clearly better → split fit (DP over all lines, ±90 s, jump penalty, lines keep their
-     order, parts must stand out with z ≥ 4 or they follow their neighbour) for ads/cut scenes. Result saved
-     as `<video>.<lang>.synced.srt` (or `.trackN.synced.srt`), selected, Undo (Ctrl+Z) restores/deletes it.
-     ~3 s audio decode + <1 s maths per episode. Manual: **J** = "which line did you just hear?" (1 line =
-     shift, 2+ lines = speed + shift via `fit_points`).
+     **Auto-sync (A)** = `subsync.py` (numpy, no AI service, ~3-5 s per episode):
+     1. ffmpeg audio 8 kHz mono → spectrum every 10 ms → two independent "hearings": *loudness* (voice band
+        300-3400 Hz) and the *voice model* (logistic regression over `FEATURES`: loudness + its local contrast,
+        cepstral pitch strength + contrast, syllable rhythm 3-8 Hz, spectral flux, flatness, bass/treble/F1
+        ratios; weights `DEFAULT_MODEL` or learned `sync_model.json`).
+     2. Every hearing → *local contrast* (minus its 4 s average; plain loudness failed on real anime audio) →
+        FFT cross-correlation for every frame-rate ratio (23.976/24/25/29.97/30) + odd speeds ±0.4 % →
+        `t' = a·t + b`, normal speed preferred unless clearly better after the split fit.
+     3. Split fit (DP over all lines, ±90 s, jump penalty, lines keep their order, parts must stand out with
+        z ≥ 4 or follow their neighbour) for ads / extra or missing scenes.
+     4. `align_best` keeps the clearest hearing (highest z); both agreeing → confidence up. Lines that are
+        not dialogue (♪ songs, [sounds], ASS signs `\pos`/`\move`, karaoke `\k`, OP/ED/sign/song styles) have
+        weight 0 (`dialogue_weights`) and just follow their neighbours.
+     5. Cross-check: if the video has another embedded text track it is fitted too (`align_to_reference`);
+        agreement → "agrees with the English track ✓"; if the voices are unclear its timing is used.
+     Sync menu also has **Match timing to another subtitle track** (copy timing of a track that is in sync).
+     Result saved as `<video>.<lang>.synced.srt` (or `.trackN.synced.srt`), selected, Undo (Ctrl+Z).
+     Manual: **J** = "which line did you just hear?" (1 line = shift, 2+ = speed + shift, `fit_points`).
+   - **Training** (`app/sync_train.py`): `python app\sync_train.py <folder|video> [--track N] --save`.
+     Needs videos with *correct* subtitles next to them (same name) or a correct embedded track. It refits
+     each file first (slightly-off files are corrected if both hearings agree, else skipped), learns the
+     voice model, then breaks every file 6 ways (shifts, both fps directions, a scene more in the subtitles,
+     a scene more in the video) and fixes it with old vs new model (leave-one-out with 3+ files); saves
+     `%LOCALAPPDATA%\VideoCapture\sync_model.json` only if not worse. The user will provide such files.
    - Memory `%LOCALAPPDATA%\VideoCapture\player.json` (`player_memory.py`): per file chosen subtitles, delay,
      audio track; per show (`show_key` from the release name) last delay (offered as a one-click toast on the
      next episode), subtitle language/kind, audio language. Synced files are listed first.
    - Fullscreen: controls leave the layout and float over the video (`_overlay`), shown only when the mouse
      is in the bottom ~110 px, hidden with the pointer after 2.5 s without movement (`_mouse_tick` polls
      `QCursor.pos()` every 150 ms; kept while a menu is open or the seek bar dragged). Esc/F leave.
-   - Extras: next-episode countdown at credits/end (only when `on_next` is given, i.e. AniList episodes;
-     setting `player_autoplay`), click-to-seek + hover time on the seek bar, wheel = volume, Shift+S
-     screenshot (Pictures\Video Capture), B = A-B repeat, T = always on top, F1/? = shortcut help.
+   - Extras: next-episode countdown at credits/end (setting `player_autoplay`; `on_next` = AniList episodes,
+     or for files on this PC `player_memory.next_episode_file`: same folder, then next "Season NN" folder -
+     wired in `gui.play_file`), click-to-seek + seek-bar **preview pictures** (`Thumbs`: ffmpeg grabs one
+     frame per 5 s on demand), wheel = volume, Shift+S screenshot (Pictures\Video Capture), B = A-B repeat,
+     T = always on top, F1/? = shortcut help.
+   - Volume up to **200 %** and **Even out the volume** (Ctrl+N, setting `player_normalize`): `audio_boost.py`
+     mutes Qt's output (it keeps the clock), takes decoded audio from `QAudioBufferOutput` (arrives ~40 ms
+     before it is due), applies gain + slow AGC + soft limiter, plays it through a `QAudioSink` (~125 ms
+     buffer). Only active above 100 % or with normalise; volume remembered (`player_volume`).
    - Tested only off-screen with generated media (`tests/test_player.py`) + the sync on one real episode's
      audio with artificial shifts/cuts; **not yet tried by the user with real out-of-sync subtitles**.
    - numpy is imported by `subsync.py` → PyInstaller bundles it (exe folder grows ~20-30 MB); sync shows a
@@ -114,9 +136,9 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
   copy and exits (several copies used to run at once and overwrite each other's `library.json`).
 
 ## Known limits / to-do ideas
-- Player ideas not done yet: seek-bar preview thumbnails, volume boost/normalise (needs an audio filter),
-  next-episode for On this PC files (gui.play_file passes `on_next` only for AniList episodes), a neural VAD
-  (e.g. Silero ONNX - ask before adding packages) if the loudness-based sync misjudges music-heavy scenes.
+- Sync ideas: a neural speech detector (Silero VAD via `onnxruntime`, ~15 MB) as a 3rd hearing - needs the
+  user's OK to install; train the voice model on the user's files (`sync_train.py`). Boost path lip-sync
+  (~0.1 s) not measured on real hardware.
 - Netflix + real VLC tracking need a real-world test; Netflix DOM/state selectors may change.
 - Player watcher counts paused time; could add Windows media-session (SMTC, needs `winrt` package —
   ask before installing) for exact positions in apps that support it.

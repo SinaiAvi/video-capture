@@ -41,7 +41,8 @@ STYLE_DEFAULT = {"size": 26, "color": "#ffffff", "box": False, "pos": 6}
 COLORS = [("White", "#ffffff"), ("Yellow", "#ffe14d"), ("Light blue", "#9fe0ff"), ("Light green", "#b4f5a6")]
 
 KEYS = [("Space / click", "Play / pause"), ("← / →", "Back / forward 10 s"), ("Shift + ← / →", "Back / forward 60 s"),
-        ("↑ / ↓, wheel", "Volume"), ("M", "Mute"), ("F / double-click", "Fullscreen"), ("Esc", "Leave fullscreen"),
+        ("↑ / ↓, wheel", "Volume (up to 200%)"), ("M", "Mute"),
+        ("Ctrl+N", "Even out the volume (night mode)"), ("F / double-click", "Fullscreen"), ("Esc", "Leave fullscreen"),
         ("S", "Skip intro / recap / credits"), ("N", "Next episode"), ("[ / ]", "Subtitles 0.1 s earlier / later"),
         ("Ctrl + [ / ]", "Subtitles 1 s earlier / later"), ("A", "Auto-sync subtitles to the voices"),
         ("J", "Manual sync: mark the line just spoken"), ("Ctrl+Z", "Undo subtitle sync"),
@@ -102,8 +103,74 @@ class SeekSlider(QSlider):
 
     def mouseMoveEvent(self, ev):
         if self.maximum() > 0:
-            QToolTip.showText(ev.globalPosition().toPoint(), fmt_time(self._value_at(int(ev.position().x()))), self)
+            self.pw._hover_seek(self._value_at(int(ev.position().x())), ev.globalPosition().toPoint())
         super().mouseMoveEvent(ev)
+
+    def leaveEvent(self, ev):
+        self.pw._hide_preview()
+        super().leaveEvent(ev)
+
+
+class Thumbs:
+    """Seek-bar preview pictures: one small frame per 5 s, made on demand by ffmpeg in a worker thread
+    (always the latest wish first), kept in memory."""
+    STEP = 5
+
+    def __init__(self, video: Path, emit):
+        self.video, self.emit = video, emit
+        self.cache: dict[int, bytes] = {}
+        self.want = None
+        self.cond = threading.Condition()
+        self.closed = False
+        self.thread = None
+
+    def bucket(self, sec: float) -> int:
+        return int(max(0.0, sec) // self.STEP) * self.STEP
+
+    def get(self, sec: float) -> bytes | None:
+        b = self.bucket(sec)
+        if b in self.cache:
+            return self.cache[b]
+        with self.cond:
+            self.want = b
+            self.cond.notify()
+        if self.thread is None:
+            self.thread = threading.Thread(target=self._run, daemon=True)
+            self.thread.start()
+        return None
+
+    def _run(self):
+        import subprocess
+        try:
+            ff = subsync._ffmpeg()
+        except RuntimeError:
+            return
+        while True:
+            with self.cond:
+                while self.want is None and not self.closed:
+                    self.cond.wait()
+                if self.closed:
+                    return
+                b, self.want = self.want, None
+            if b in self.cache:
+                continue
+            try:
+                out = subprocess.run([ff, "-nostdin", "-v", "error", "-ss", str(b + self.STEP / 2), "-i",
+                                      str(self.video), "-frames:v", "1", "-vf", "scale=208:-2", "-f", "image2pipe",
+                                      "-c:v", "mjpeg", "-q:v", "6", "pipe:1"], capture_output=True, timeout=8,
+                                     creationflags=subsync.NO_WINDOW).stdout
+            except (OSError, subprocess.SubprocessError):
+                out = b""
+            if out:
+                if len(self.cache) > 600:
+                    self.cache.clear()
+                self.cache[b] = out
+                self.emit("thumb", b)
+
+    def close(self):
+        with self.cond:
+            self.closed = True
+            self.cond.notify()
 
 
 class LinePickDialog(QDialog):
@@ -170,6 +237,7 @@ class PlayerWindow(QWidget):
         self._emb_cues: dict[int, list] = {}             # embedded text tracks read with ffmpeg
         self._emb_pending: set = set()
         self._emb_failed: set = set()
+        self._meta: dict = {}                            # source -> per-line {style, sign} (songs/signs)
         self._sub_choice = None                          # "off" | "emb:N" | "file:NAME"
         self._applied = None
         self.base_cues: list = []                        # current subtitles, file times (before the delay)
@@ -190,6 +258,8 @@ class PlayerWindow(QWidget):
         self._idle_since = time.monotonic()
         self._cursor_hidden = False
         self.style_ = {**STYLE_DEFAULT, **(self.settings.get("player_sub_style") or {})}
+        self.booster = None
+        self._muted = False
         self.bridge = _Bridge()
         self.bridge.sig.connect(self._on_bridge)
 
@@ -200,7 +270,6 @@ class PlayerWindow(QWidget):
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
         self.player.setAudioOutput(self.audio)
-        self.audio.setVolume(0.9)
 
         # video + subtitle overlay in a graphics scene (subtitles drawn by us: embedded and external alike)
         self.scene = QGraphicsScene(self)
@@ -257,6 +326,10 @@ class PlayerWindow(QWidget):
         self.view.setMouseTracking(True)
         self.view.viewport().setMouseTracking(True)
 
+        self._vol_save = QTimer(self)
+        self._vol_save.setSingleShot(True)
+        self._vol_save.timeout.connect(self.save_settings)
+        self._apply_audio()
         self.player.setSource(QUrl.fromLocalFile(str(self.path)))
         self.player.play()
         self._fill_subs()
@@ -340,6 +413,10 @@ class PlayerWindow(QWidget):
         m = QMenu(self.sync_btn)
         m.addAction("Auto-sync to the voices\tA", self.auto_sync)
         m.addAction("Manual: mark the line just spoken\tJ", self.mark_line)
+        self.ref_menu = m.addMenu("Match timing to another subtitle track")
+        self.ref_menu.setToolTip("When another track of this video is in sync (e.g. the English one), copy its "
+                                 "timing - very reliable")
+        self.ref_menu.aboutToShow.connect(self._fill_ref_menu)
         self.undo_action = m.addAction("Undo sync\tCtrl+Z", self.undo_sync)
         m.addAction("Reset delay to 0", lambda: self.delay.setValue(0))
         m.aboutToShow.connect(lambda: self.undo_action.setEnabled(bool(self._undo)))
@@ -357,11 +434,15 @@ class PlayerWindow(QWidget):
         self.speed.currentTextChanged.connect(lambda t: self.player.setPlaybackRate(float(t[:-1])))
         row2.addWidget(self.speed)
         self.vol = QSlider(Qt.Horizontal)
-        self.vol.setRange(0, 100)
-        self.vol.setValue(90)
-        self.vol.setFixedWidth(90)
-        self.vol.valueChanged.connect(lambda v: self.audio.setVolume(v / 100))
-        row2.addWidget(self._btn("volume", "Mute (M)", lambda: self.audio.setMuted(not self.audio.isMuted())))
+        self.vol.setRange(0, 200)
+        self.vol.setValue(int(self.settings.get("player_volume", 90)))
+        self.vol.setFixedWidth(110)
+        self.vol.setToolTip("Volume - above the middle mark is louder than 100% (up to 200%)")
+        self.vol.setTickPosition(QSlider.TicksBelow)
+        self.vol.setTickInterval(100)
+        self.vol.valueChanged.connect(self._volume_changed)
+        self.mute_btn = self._btn("volume", "Mute (M)", self.toggle_mute)
+        row2.addWidget(self.mute_btn)
         row2.addWidget(self.vol)
         self.more_btn = QToolButton()
         self.more_btn.setIcon(theme.icon("settings", self.colors["text"], 18))
@@ -401,6 +482,10 @@ class PlayerWindow(QWidget):
         self.autoplay_action.setCheckable(True)
         self.autoplay_action.setChecked(self.settings.get("player_autoplay", True) is not False)
         self.autoplay_action.toggled.connect(self._autoplay_changed)
+        self.norm_action = m.addAction("Even out the volume (quiet voices louder, loud music softer)")
+        self.norm_action.setCheckable(True)
+        self.norm_action.setChecked(bool(self.settings.get("player_normalize")))
+        self.norm_action.toggled.connect(self._normalize_changed)
         self.top_action = m.addAction("Always on top\tT")
         self.top_action.setCheckable(True)
         self.top_action.toggled.connect(self._set_on_top)
@@ -443,6 +528,24 @@ class PlayerWindow(QWidget):
         self._toast_timer = QTimer(self)
         self._toast_timer.setSingleShot(True)
         self._toast_timer.timeout.connect(self.hide_toast)
+        # seek-bar preview (picture + time)
+        self.preview = QFrame(self)
+        self.preview.setStyleSheet("QFrame { background: rgba(10,10,14,0.92); border: 1px solid "
+                                   "rgba(255,255,255,0.35); border-radius: 6px; } QLabel { border: none; "
+                                   "background: transparent; color: white; font-weight: 600; }")
+        pv = QVBoxLayout(self.preview)
+        pv.setContentsMargins(4, 4, 4, 2)
+        pv.setSpacing(2)
+        self.preview_img = QLabel()
+        self.preview_img.setFixedSize(208, 117)
+        self.preview_img.setAlignment(Qt.AlignCenter)
+        self.preview_time = QLabel("0:00")
+        self.preview_time.setAlignment(Qt.AlignCenter)
+        pv.addWidget(self.preview_img)
+        pv.addWidget(self.preview_time)
+        self.preview.hide()
+        self._hover_ms = None
+        self.thumbs = Thumbs(self.path, self.bridge.sig.emit)
         self.help = QLabel(self)
         self.help.setStyleSheet("background: rgba(10,10,14,0.92); color: white; border-radius: 10px; padding: 18px;"
                                 " font-size: 10.5pt;")
@@ -455,10 +558,10 @@ class PlayerWindow(QWidget):
     def _shortcuts(self, on_next):
         keys = [("Space", self.toggle), ("Left", lambda: self.seek(-10)), ("Right", lambda: self.seek(10)),
                 ("Shift+Left", lambda: self.seek(-60)), ("Shift+Right", lambda: self.seek(60)),
-                ("Up", lambda: self.vol.setValue(self.vol.value() + 5)),
-                ("Down", lambda: self.vol.setValue(self.vol.value() - 5)), ("F", self.toggle_fullscreen),
+                ("Up", lambda: self.nudge_volume(5)),
+                ("Down", lambda: self.nudge_volume(-5)), ("F", self.toggle_fullscreen),
                 ("Escape", self.escape), ("S", self.skip_segment),
-                ("M", lambda: self.audio.setMuted(not self.audio.isMuted())),
+                ("M", self.toggle_mute), ("Ctrl+N", lambda: self.norm_action.toggle()),
                 ("[", lambda: self.nudge_delay(-0.1)), ("]", lambda: self.nudge_delay(0.1)),
                 ("Ctrl+[", lambda: self.nudge_delay(-1)), ("Ctrl+]", lambda: self.nudge_delay(1)),
                 ("A", self.auto_sync), ("J", self.mark_line), ("Ctrl+Z", self.undo_sync),
@@ -496,6 +599,41 @@ class PlayerWindow(QWidget):
         if st == QMediaPlayer.EndOfMedia and self.on_next and self.autoplay_action.isChecked() \
                 and not self._countdown_cancelled:
             self.start_countdown(5)
+
+    # ------------------------------------------------------------------ volume (boost above 100%, normaliser)
+    def _apply_audio(self):
+        v = self.vol.value() / 100
+        norm = self.norm_action.isChecked()
+        if v > 1.0001 or norm or self.booster is not None and self.booster.active:
+            if self.booster is None:
+                import audio_boost
+                self.booster = audio_boost.Booster(self.player, self.audio, self)
+            self.booster.set(v, norm, self._muted)
+        if self.booster is None or not self.booster.active:
+            self.audio.setVolume(min(1.0, v))
+            self.audio.setMuted(self._muted)
+        self.mute_btn.setIcon(theme.icon("mute" if self._muted else "volume", self.colors["text"], 18))
+
+    def _volume_changed(self, v: int):
+        self._apply_audio()
+        self.settings["player_volume"] = v
+        self._vol_save.start(1500)
+
+    def nudge_volume(self, d: int):
+        self.vol.setValue(max(0, min(200, self.vol.value() + d)))
+        if not (self._countdown > 0 or self._sync_stop is not None):
+            self.show_toast(f"Volume {self.vol.value()}%" + ("  (boosted)" if self.vol.value() > 100 else ""), ms=1000)
+
+    def toggle_mute(self):
+        self._muted = not self._muted
+        self._apply_audio()
+
+    def _normalize_changed(self, on: bool):
+        self.settings["player_normalize"] = on
+        self.save_settings()
+        self._apply_audio()
+        self.show_toast("Volume evened out: quiet voices louder, loud parts softer" if on else
+                        "Volume as recorded", ms=2500)
 
     # ------------------------------------------------------------------ intro / recap / credits
     def _load_segments(self, duration: float):
@@ -757,8 +895,10 @@ class PlayerWindow(QWidget):
         self._starts = [c[0] for c in self.base_cues]
 
     def load_subtitle_file(self, path: Path, select: bool = True):
+        meta: list = []
         try:
-            cues = parse_subtitles(path)
+            cues = subsync.parse_file(path, meta)
+            self._meta[f"file:{path.name}"] = meta
         except OSError as e:
             self.show_toast(f"Could not read {path.name}: {e}")
             return
@@ -793,13 +933,47 @@ class PlayerWindow(QWidget):
 
         def work():
             try:
-                cues = subsync.extract_track(self.path, i, stop)
+                meta: list = []
+                cues = subsync.extract_track(self.path, i, stop, meta)
+                self._meta[f"emb:{i}"] = meta
                 self.bridge.sig.emit("emb", (i, cues, None))
             except Exception as e:  # picture subtitles, ffmpeg missing, closed
                 self.bridge.sig.emit("emb", (i, None, e))
         threading.Thread(target=work, daemon=True).start()
 
+    def _hover_seek(self, ms: int, gpos: QPoint):
+        self._hover_ms = ms
+        self.preview_time.setText(fmt_time(ms))
+        data = self.thumbs.get(ms / 1000)
+        if data:
+            self._set_preview(data)
+        elif self.thumbs.bucket(ms / 1000) != getattr(self, "_preview_bucket", None):
+            self.preview_img.setText("…")
+        local = self.mapFromGlobal(gpos)
+        top = self.slider.mapTo(self, QPoint(0, 0)).y()
+        self.preview.adjustSize()
+        x = max(4, min(self.width() - self.preview.width() - 4, local.x() - self.preview.width() // 2))
+        self.preview.move(x, top - self.preview.height() - 8)
+        self.preview.show()
+        self.preview.raise_()
+
+    def _set_preview(self, data: bytes):
+        from PySide6.QtGui import QPixmap
+        pm = QPixmap()
+        if pm.loadFromData(data):
+            self.preview_img.setPixmap(pm.scaled(self.preview_img.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            self._preview_bucket = self.thumbs.bucket(self._hover_ms / 1000) if self._hover_ms is not None else None
+
+    def _hide_preview(self):
+        self.preview.hide()
+        self._hover_ms = None
+
     def _on_bridge(self, kind: str, payload):
+        if kind == "thumb":
+            if self._hover_ms is not None and self.preview.isVisible() and \
+                    self.thumbs.bucket(self._hover_ms / 1000) == payload:
+                self._set_preview(self.thumbs.cache[payload])
+            return
         if kind == "emb":
             i, cues, err = payload
             self._emb_pending.discard(i)
@@ -821,7 +995,7 @@ class PlayerWindow(QWidget):
         elif kind == "sync-progress":
             frac, text = payload
             if self._sync_stop is not None:
-                self.show_toast(f"Syncing subtitles to the voices… {int(frac * 100)}%  ({text})",
+                self.show_toast(f"Syncing subtitles… {int(frac * 100)}%  ({text})",
                                 [("Cancel", self.cancel_sync)], ms=0)
         elif kind == "sync-done":
             self._sync_done(*payload)
@@ -846,7 +1020,31 @@ class PlayerWindow(QWidget):
         self.memory.remember_show(self.path, delay=round(self.sub_delay, 2))
 
     # ------------------------------------------------------------------ automatic sync
-    def auto_sync(self):
+    def _sources(self, exclude: str | None = None) -> list[tuple[str, str]]:
+        """(label, source) of every subtitle source except `exclude`."""
+        out = [(_track_name(md, f"Track {i + 1}"), f"emb:{i}") for i, md in enumerate(self.player.subtitleTracks())
+               if i not in self._emb_failed]
+        out += [(n, f"file:{n}") for n, _ in self._ext_files]
+        return [x for x in out if x[1] != exclude]
+
+    def _fill_ref_menu(self):
+        self.ref_menu.clear()
+        opts = self._sources(self._sub_choice)
+        if not opts:
+            a = self.ref_menu.addAction("(no other subtitles)")
+            a.setEnabled(False)
+        for label, src in opts:
+            self.ref_menu.addAction(label, lambda s=src: self.auto_sync(reference=s))
+
+    def _cues_of(self, src: str):
+        kind, _, val = src.partition(":")
+        if kind == "file":
+            return dict(self._ext_files).get(val)
+        return self._emb_cues.get(int(val)) if kind == "emb" else None
+
+    def auto_sync(self, reference: str | None = None):
+        """A: fit the subtitles to the voices (two independent hearings), then cross-check against another
+        embedded text track if there is one. With `reference`: copy the timing of that subtitle track."""
         if self._sync_stop is not None:
             self.show_toast("Sync is already running…", ms=2000)
             return
@@ -868,20 +1066,55 @@ class PlayerWindow(QWidget):
             self.show_toast("Automatic sync needs the numpy package, which is missing in this copy.")
             return
         cues = subsync.shift(self.base_cues, 1.0, self.sub_delay)
+        weights = subsync.dialogue_weights(self.base_cues, self._meta.get(self._sub_choice))
         source = self._sub_choice
         stop = threading.Event()
         self._sync_stop = stop
         audio_i = max(0, self.player.activeAudioTrack())
         dur = self.player.duration() / 1000
-        self.show_toast("Syncing subtitles to the voices… 0%", [("Cancel", self.cancel_sync)], ms=0)
+        names = dict((src, label) for label, src in self._sources())
+        known = {src: self._cues_of(src) for src in names}
+        if reference:
+            checks = [reference]
+        else:  # other embedded text tracks are usually in sync with their own video: use them as a check
+            checks = [src for src in names if src.startswith("emb:")][:1]
+        self.show_toast("Syncing subtitles… 0%", [("Cancel", self.cancel_sync)], ms=0)
+        emit = self.bridge.sig.emit
+
+        def ref_cues(src):
+            if known.get(src):
+                return known[src]
+            meta: list = []
+            c = subsync.extract_track(self.path, int(src[4:]), stop, meta)
+            emit("emb", (int(src[4:]), c, None))
+            return c
 
         def work():
             try:
-                r = subsync.sync_file(self.path, cues, audio_i, dur,
-                                      lambda f, t: self.bridge.sig.emit("sync-progress", (f, t)), stop)
-                self.bridge.sig.emit("sync-done", (source, cues, r, None))
+                if reference:
+                    r = subsync.align_to_reference(cues, ref_cues(reference), dur, weights,
+                                                   lambda f, t: emit("sync-progress", (f, "Matching the lines")))
+                    r["checked"] = f"timing copied from {names.get(reference, reference)}"
+                else:
+                    r = subsync.sync_file(self.path, cues, audio_i, dur,
+                                          lambda f, t: emit("sync-progress", (f * 0.9, t)), stop, weights)
+                    for src in checks:
+                        try:
+                            rr = subsync.align_to_reference(cues, ref_cues(src), dur, weights)
+                        except Exception:
+                            continue
+                        name = names.get(src, src)
+                        if subsync._agree(r["cues"], rr["cues"]) < 0.25:
+                            r["confidence"] = max(r["confidence"], 0.9)
+                            r["checked"] = f"agrees with the {name} track ✓"
+                        elif r["confidence"] < 0.5 and rr["confidence"] >= 0.6:
+                            rr["checked"] = f"voices unclear - timing copied from the {name} track"
+                            r = rr
+                        else:
+                            r["checked"] = f"the {name} track has another timing (kept the voices)"
+                emit("sync-done", (source, cues, r, None))
             except Exception as e:
-                self.bridge.sig.emit("sync-done", (source, cues, None, e))
+                emit("sync-done", (source, cues, None, e))
         threading.Thread(target=work, daemon=True).start()
 
     def cancel_sync(self):
@@ -906,7 +1139,9 @@ class PlayerWindow(QWidget):
                             "version). Try the manual sync (J).")
             return
         sure = "" if r["confidence"] >= 0.35 else "  (not sure - check a few lines, Undo if worse)"
-        self._apply_synced(source, r["cues"], f"Subtitles synced: {r['text']}{sure}")
+        extra = f" · {r['checked']}" if r.get("checked") else (" · both hearings agree ✓" if r.get("agree") else "")
+        self._last_sync = r
+        self._apply_synced(source, r["cues"], f"Subtitles synced: {r['text']}{extra}{sure}")
 
     def _apply_synced(self, source: str, cues, message: str):
         """Save the fixed subtitles next to the video, switch to them, offer Undo."""
@@ -1133,7 +1368,7 @@ class PlayerWindow(QWidget):
         elif t == QEvent.MouseMove and self._overlay:
             self._mouse_tick()
         elif t == QEvent.Wheel:
-            self.vol.setValue(self.vol.value() + (5 if ev.angleDelta().y() > 0 else -5))
+            self.nudge_volume(5 if ev.angleDelta().y() > 0 else -5)
             return True
         return super().eventFilter(obj, ev)
 
@@ -1287,6 +1522,9 @@ class PlayerWindow(QWidget):
 
     def closeEvent(self, ev):
         self._cd_timer.stop()
+        self.thumbs.close()
+        if self.booster is not None and self.booster.active:
+            self.booster.off()
         if self._save_timer.isActive():
             self._save_timer.stop()
             self._remember_delay()

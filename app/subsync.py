@@ -52,9 +52,10 @@ def decode(raw: bytes) -> str:
     return raw.decode("latin-1", "replace")
 
 
-def parse_text(text: str, ass: bool = False) -> list[Cue]:
-    """[(start, end, text)] from the text of an .srt/.vtt (or .ass/.ssa when ass=True); styling dropped."""
-    cues = []
+def parse_text(text: str, ass: bool = False, meta: list | None = None) -> list[Cue]:
+    """[(start, end, text)] from the text of an .srt/.vtt (or .ass/.ssa when ass=True); styling dropped.
+    `meta` (a list) receives {style, sign} per returned line, same order (for dialogue_weights)."""
+    cues, info = [], []
     if ass:
         fmt = None
         for line in text.splitlines():
@@ -63,9 +64,12 @@ def parse_text(text: str, ass: bool = False) -> list[Cue]:
             elif line.startswith("Dialogue:") and fmt:
                 vals = line[9:].split(",", len(fmt) - 1)
                 d = dict(zip(fmt, vals))
-                t = re.sub(r"\{[^}]*\}", "", d.get("text", "")).replace("\\N", "\n").replace("\\n", "\n")
+                raw = d.get("text", "")
+                t = re.sub(r"\{[^}]*\}", "", raw).replace("\\N", "\n").replace("\\n", "\n")
                 if t.strip():
                     cues.append((_ts(d["start"]), _ts(d["end"]), t.strip()))
+                    info.append({"style": f"{d.get('style', '').strip()} {d.get('name', '').strip()}",
+                                 "sign": bool(re.search(r"\\(pos|move)\(|\\[kK][fo]?\d", raw))})
     else:
         for block in re.split(r"\n\s*\n", text.replace("\r", "")):
             m = re.search(r"([\d:.,]+)\s*-->\s*([\d:.,]+)", block)
@@ -76,12 +80,33 @@ def parse_text(text: str, ass: bool = False) -> list[Cue]:
             t = re.sub(r"\{\\[^}]*\}", "", re.sub(r"<[^>]+>", "", t)).strip()
             if t:
                 cues.append((_ts(m.group(1)), _ts(m.group(2)), t))
-    cues.sort()
-    return cues
+                info.append({})
+    order = sorted(range(len(cues)), key=lambda k: cues[k])
+    if meta is not None:
+        meta[:] = [info[k] for k in order]
+    return [cues[k] for k in order]
 
 
-def parse_file(path: Path) -> list[Cue]:
-    return parse_text(decode(Path(path).read_bytes()), Path(path).suffix.lower() in (".ass", ".ssa"))
+def parse_file(path: Path, meta: list | None = None) -> list[Cue]:
+    return parse_text(decode(Path(path).read_bytes()), Path(path).suffix.lower() in (".ass", ".ssa"), meta)
+
+
+SONG = re.compile(r"[♪♫]|^\s*[\[(（【][^\])）】]*[\])）】]\s*$")
+NON_DIALOGUE_STYLE = re.compile(r"\b(op|ed|opening|ending|song|songs|karaoke|kara|sign|signs|title|insert|lyrics?|"
+                                r"romaji|kanji|notes?|credits?|typeset|ts)\b", re.I)
+
+
+def dialogue_weights(cues: list[Cue], meta: list | None = None) -> list[float]:
+    """How much each line counts when fitting to voices: songs (♪), [sound notes], signs and karaoke / OP /
+    ED styles of .ass files count 0; very short or very long lines count less."""
+    out = []
+    for k, (s, e, t) in enumerate(cues):
+        m = meta[k] if meta and k < len(meta) else {}
+        if SONG.search(t) or m.get("sign") or NON_DIALOGUE_STYLE.search(m.get("style", "").replace("_", " ")):
+            out.append(0.0)
+        else:
+            out.append(0.4 if (e - s) < 0.4 or (e - s) > 12 else 1.0)
+    return out
 
 
 def _srt_time(t: float) -> str:
@@ -140,15 +165,16 @@ def _ffmpeg() -> str:
     return exe
 
 
-def extract_track(video: Path, index: int, stop: threading.Event | None = None) -> list[Cue]:
-    """Text of embedded subtitle track number `index` (0-based among subtitle streams) as cues.
-    Picture subtitles (PGS/VobSub) cannot be read -> RuntimeError."""
-    cmd = [_ffmpeg(), "-nostdin", "-v", "error", "-i", str(video), "-map", f"0:s:{index}", "-f", "srt", "pipe:1"]
+def extract_track(video: Path, index: int, stop: threading.Event | None = None,
+                  meta: list | None = None) -> list[Cue]:
+    """Text of embedded subtitle track number `index` (0-based among subtitle streams) as cues. Read as .ass
+    so styles (signs, songs) survive for dialogue_weights. Picture subtitles (PGS/VobSub) -> RuntimeError."""
+    cmd = [_ffmpeg(), "-nostdin", "-v", "error", "-i", str(video), "-map", f"0:s:{index}", "-f", "ass", "pipe:1"]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
     out, err = _communicate(p, stop)
     if p.returncode != 0 or not out:
         raise RuntimeError((err.decode("utf-8", "replace").strip().splitlines() or ["no text in this track"])[-1])
-    return parse_text(out.decode("utf-8", "replace"))
+    return parse_text(out.decode("utf-8", "replace"), True, meta)
 
 
 def _communicate(p, stop):
@@ -164,11 +190,10 @@ def _communicate(p, stop):
 
 def extract_audio(video: Path, audio_index: int = 0, duration: float = 0.0, progress=None,
                   stop: threading.Event | None = None):
-    """Mono 8 kHz voice-band samples (numpy int16) of audio track `audio_index`."""
+    """Mono 8 kHz samples (numpy int16) of audio track `audio_index`."""
     import numpy as np
     cmd = [_ffmpeg(), "-nostdin", "-v", "error", "-i", str(video), "-map", f"0:a:{max(0, audio_index)}?",
-           "-vn", "-sn", "-ac", "1", "-ar", str(RATE), "-af", "highpass=f=250,lowpass=f=3400",
-           "-f", "s16le", "pipe:1"]
+           "-vn", "-sn", "-ac", "1", "-ar", str(RATE), "-f", "s16le", "pipe:1"]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
     err_buf = []
     threading.Thread(target=lambda: err_buf.append(p.stderr.read()), daemon=True).start()
@@ -193,28 +218,123 @@ def extract_audio(video: Path, audio_index: int = 0, duration: float = 0.0, prog
 
 
 # ----------------------------------------------------------------------------- the alignment
-def speech_curve(samples, rate: int = RATE):
-    """Per 10 ms: 0..1, how much it sounds like talking (voice-band loudness between the episode's quiet
-    floor and its loud parts), smoothed over ~50 ms."""
+# ----------------------------------------------------------------------------- hearing speech
+# Spectrum every 10 ms (32 ms window). Bins are 31.25 Hz wide at 8 kHz.
+WIN = 256
+VOICE = (10, 109)        # 300 - 3400 Hz
+FORMANT1 = (10, 32)      # 300 - 1000 Hz
+FEATURES = ["voice", "voice_contrast", "pitch", "pitch_contrast", "syllables", "flux", "flatness", "bass",
+            "treble", "formant1"]
+# Hand-set starting weights (standardised features). `sync_train.py` learns better ones from correctly
+# timed subtitle files and saves them to the data folder (sync_model.json), which wins over these.
+DEFAULT_MODEL = {"w": [0.4, 1.2, 0.5, 0.5, 0.7, 0.3, -0.4, -0.3, -0.1, 0.2], "b": 0.0, "source": "default"}
+
+
+def _spectrum_features(samples, rate: int = RATE):
+    """Raw per-frame measurements -> dict name -> float32 array (one value per 10 ms)."""
     import numpy as np
     hop = rate // FPS
-    n = len(samples) // hop
-    x = samples[: n * hop].astype(np.float32).reshape(n, hop)
-    loud = np.log10((x * x).mean(axis=1) + 1.0)
-    lo, hi = np.percentile(loud, 15), np.percentile(loud, 97)
-    s = np.clip((loud - lo) / max(hi - lo, 1e-6), 0.0, 1.0)
-    k = np.ones(5, dtype=np.float32) / 5
-    return np.convolve(s, k, mode="same")
+    x = np.concatenate([np.zeros(WIN // 2, np.float32), samples.astype(np.float32) / 32768.0])  # centred frames
+    n = max(0, (len(x) - WIN) // hop + 1)
+    win = np.hanning(WIN).astype(np.float32)
+    out = {k: np.zeros(n, dtype=np.float32) for k in ("voice", "pitch", "flux", "flatness", "bass", "treble",
+                                                       "formant1")}
+    prev = None
+    lo, hi = VOICE
+    for c0 in range(0, n, 20000):  # chunks: keeps memory small (~20 MB)
+        c1 = min(n, c0 + 20000)
+        idx = (np.arange(c0, c1) * hop)[:, None] + np.arange(WIN)[None, :]
+        P = np.abs(np.fft.rfft(x[idx] * win, axis=1)) ** 2 + 1e-10
+        logP = np.log(P)
+        v = P[:, lo:hi].sum(1)
+        out["voice"][c0:c1] = np.log(v)
+        out["bass"][c0:c1] = np.log(P[:, 1:lo].sum(1)) - np.log(v)
+        out["treble"][c0:c1] = np.log(P[:, hi:].sum(1)) - np.log(v)
+        out["formant1"][c0:c1] = np.log(P[:, FORMANT1[0]:FORMANT1[1]].sum(1)) - np.log(v)
+        lv = logP[:, lo:hi]
+        out["flatness"][c0:c1] = lv.mean(1) - np.log(P[:, lo:hi].mean(1))
+        d = np.abs(np.diff(lv, axis=0, prepend=lv[:1] if prev is None else prev[None, :]))
+        out["flux"][c0:c1] = d.mean(1)
+        prev = lv[-1]
+        # voicing: cepstrum peak at a speaking pitch (80-400 Hz = quefrency 20-100 samples)
+        cep = np.fft.irfft(logP, axis=1)
+        out["pitch"][c0:c1] = cep[:, 20:100].max(1)
+    return out
 
 
-def cue_curve(cues: list[Cue], length: int, a: float = 1.0, b: float = 0.0):
+def _smooth(x, k: int):
+    import numpy as np
+    return np.convolve(x, np.ones(k, dtype=np.float32) / k, mode="same") if k > 1 else x
+
+
+def features(samples, rate: int = RATE, raw: dict | None = None):
+    """(frames, len(FEATURES)) standardised per file (median / spread), so episodes with different loudness
+    look alike to the model."""
+    import numpy as np
+    raw = raw or _spectrum_features(samples, rate)
+    e = _smooth(raw["voice"], 3)
+    # syllable rhythm: talking goes up and down 3-8 times a second, music and noise much less
+    syl = _smooth(np.abs(_smooth(e, 5) - _smooth(e, 25)), 50)
+    cols = {"voice": e, "voice_contrast": e - _smooth(e, 4 * FPS), "pitch": _smooth(raw["pitch"], 5),
+            "syllables": syl, "flux": _smooth(raw["flux"], 5), "flatness": _smooth(raw["flatness"], 5),
+            "bass": _smooth(raw["bass"], 5), "treble": _smooth(raw["treble"], 5),
+            "formant1": _smooth(raw["formant1"], 5)}
+    cols["pitch_contrast"] = cols["pitch"] - _smooth(cols["pitch"], 4 * FPS)
+    F = np.stack([cols[k] for k in FEATURES], axis=1).astype(np.float32)
+    med = np.median(F, axis=0)
+    spread = np.percentile(F, 90, axis=0) - np.percentile(F, 10, axis=0)
+    return (F - med) / np.maximum(spread, 1e-6)
+
+
+def load_model() -> dict:
+    """Learned weights from the data folder (sync_train.py), else the defaults."""
+    import json
+    try:
+        from paths import DATA_DIR
+        m = json.loads((DATA_DIR / "sync_model.json").read_text(encoding="utf-8"))
+        if m.get("features") == FEATURES and len(m.get("w", [])) == len(FEATURES):
+            return m
+    except (OSError, ValueError, ImportError):
+        pass
+    return DEFAULT_MODEL
+
+
+def speech_prob(F, model: dict | None = None):
+    """0..1 per 10 ms: how likely someone is talking (logistic model over the features)."""
+    import numpy as np
+    m = model or load_model()
+    z = F @ np.asarray(m["w"], dtype=np.float32) + float(m["b"])
+    return _smooth(1.0 / (1.0 + np.exp(-np.clip(z, -30, 30))), 5).astype(np.float32)
+
+
+def speech_curve(samples, rate: int = RATE):
+    """Per 10 ms: 0..1 voice-band loudness between the episode's quiet floor and its loud parts."""
+    import numpy as np
+    raw = _spectrum_features(samples, rate)["voice"]
+    lo, hi = np.percentile(raw, 15), np.percentile(raw, 97)
+    s = np.clip((raw - lo) / max(hi - lo, 1e-6), 0.0, 1.0)
+    return _smooth(s, 5).astype(np.float32)
+
+
+def speech_curves(samples, model: dict | None = None) -> dict:
+    """Several independent 'hearings' of the same audio; align_best() keeps the one that fits clearest."""
+    import numpy as np
+    raw = _spectrum_features(samples)  # computed once, shared
+    lo, hi = np.percentile(raw["voice"], 15), np.percentile(raw["voice"], 97)
+    loud = _smooth(np.clip((raw["voice"] - lo) / max(hi - lo, 1e-6), 0.0, 1.0), 5).astype(np.float32)
+    return {"loudness": loud, "voice model": speech_prob(features(samples, raw=raw), model)}
+
+
+def cue_curve(cues: list[Cue], length: int, a: float = 1.0, b: float = 0.0, weights=None):
+    """On/off curve of the lines (or their weight, see dialogue_weights), per 10 ms."""
     import numpy as np
     on = np.zeros(length, dtype=np.float32)
-    for s, e, _ in cues:
+    for k, (s, e, _) in enumerate(cues):
         i, j = int(round((a * s + b) * FPS)), int(round((a * e + b) * FPS))
         i, j = max(0, i), min(length, j)
         if j > i:
-            on[i:j] = 1.0
+            w = 1.0 if weights is None else weights[k]
+            on[i:j] = np.maximum(on[i:j], w)
     return on
 
 
@@ -236,34 +356,42 @@ def _fps_text(a: float) -> str:
     return f"speed ×{a:.4f}"
 
 
-def align(cues: list[Cue], speech, max_shift: float = 600.0, split: bool = True, progress=None) -> dict:
-    """Fit `cues` to the speech curve. Returns
-    {cues, a, b, splits, confidence (0..1), before, after (match scores), text}."""
+def fine_speeds() -> list[float]:
+    """Speeds near 1 that are no frame-rate pair (badly converted releases) - tried too."""
+    return [round(1 + k * 0.001, 4) for k in range(-4, 5) if k]
+
+
+def _contrast(speech):
+    """Local contrast: above the 4 s around it. Whole loud scenes (action, music) then don't attract every
+    line; the starts and ends of talking do. (Plain loudness failed on real anime audio; this works.)"""
     import numpy as np
     speech = np.asarray(speech, dtype=np.float32)
+    return speech - _smooth(speech, 4 * FPS)
+
+
+def align(cues: list[Cue], speech, max_shift: float = 600.0, split: bool = True, progress=None,
+          weights=None) -> dict:
+    """Fit `cues` to a speech curve (0..1 per 10 ms); `weights` per line from dialogue_weights. Returns
+    {cues, a, b, splits, confidence (0..1), z, before, after (match scores), text}."""
+    import numpy as np
     n = len(speech)
     if not cues or n < FPS * 30:
         raise ValueError("too little audio or no subtitle lines")
-    # local contrast: louder than the 4 s around it. Whole loud scenes (action, music) then don't attract
-    # every line; the starts and ends of talking do.
-    k = 4 * FPS
-    v = speech - np.convolve(speech, np.ones(k, dtype=np.float32) / k, mode="same")
+    if weights is not None and sum(weights) < 3:
+        weights = None  # (almost) nothing looks like dialogue: use every line
+    v = _contrast(speech)
     on_count = lambda c: max(1.0, float(c.sum()))  # noqa: E731
-
-    def score(a, b):
-        c = cue_curve(cues, n, a, b)
-        return float((c * v).sum() / on_count(c))
-
-    before = score(1.0, 0.0)
-    best = None
+    before = _score_cues(cues, v, weights)
+    best = normal = None
     max_lag = int(max_shift * FPS)
-    cands = speed_candidates()
+    cands = speed_candidates() + fine_speeds()
+    size = 1 << int(np.ceil(np.log2(n + (cues[-1][1] * 1.1 + 2) * FPS + 1)))
+    V = np.fft.rfft(v, size)
+    m = min(max_lag, size // 2)
+    lags = np.concatenate([np.arange(0, m), np.arange(-m, 0)])  # lag L>=0 at corr[L], negative at the end
     for k, a in enumerate(cands):
-        sub = cue_curve(cues, int(cues[-1][1] * a * FPS) + 2, a, 0.0)
-        size = 1 << int(np.ceil(np.log2(n + len(sub) + 1)))
-        corr = np.fft.irfft(np.fft.rfft(v, size) * np.conj(np.fft.rfft(sub, size)), size)
-        # lag L>=0 at corr[L], negative lags at the end
-        lags = np.concatenate([np.arange(0, min(max_lag, size // 2)), np.arange(-min(max_lag, size // 2), 0)])
+        sub = cue_curve(cues, int(cues[-1][1] * a * FPS) + 2, a, 0.0, weights)
+        corr = np.fft.irfft(V * np.conj(np.fft.rfft(sub, size)), size)
         vals = corr[lags]
         i = int(np.argmax(vals))
         z = (vals[i] - np.median(vals)) / (vals.std() + 1e-9)
@@ -273,7 +401,7 @@ def align(cues: list[Cue], speech, max_shift: float = 600.0, split: bool = True,
         if best is None or cand[0] > best[0] + 1e-4:
             best = cand
         if progress:
-            progress((k + 1) / len(cands) * (0.6 if split else 1.0), "Finding speed and shift…")
+            progress((k + 1) / len(cands) * (0.7 if split else 1.0), "Finding speed and shift…")
     # normal speed unless another speed is clearly better after the split fit too (a cut/ad in the middle
     # can look like a slight speed change)
     tries = [normal] + ([best] if best is not normal else [])
@@ -282,8 +410,8 @@ def align(cues: list[Cue], speech, max_shift: float = 600.0, split: bool = True,
         new = shift(cues, a, b)
         splits = 0
         if split and len(cues) >= 8:
-            new, splits = _split_fit(new, v)
-        results.append((_score_cues(new, v), a, b, z, new, splits))
+            new, splits = _split_fit(new, v, weights=weights)
+        results.append((_score_cues(new, v, weights), a, b, z, new, splits))
     pick = results[0]
     if len(results) > 1 and results[1][0] > results[0][0] * 1.02 + 1e-4:
         pick = results[1]
@@ -295,22 +423,59 @@ def align(cues: list[Cue], speech, max_shift: float = 600.0, split: bool = True,
     parts = []
     if abs(a - 1.0) > 1e-6:
         parts.append(_fps_text(a))
-    mean_shift = sum(moved) / len(moved)
     if abs(b) >= 0.05 or not parts:
         parts.insert(0, f"shifted {b:+.2f} s")
     if splits:
         parts.append(f"{splits} split{'s' if splits > 1 else ''} (cut/ad) fixed")
-    return {"cues": new, "a": a, "b": b, "splits": splits, "confidence": conf, "before": before, "after": after,
-            "mean_shift": mean_shift, "text": ", ".join(parts)}
+    return {"cues": new, "a": a, "b": b, "splits": splits, "confidence": conf, "z": z, "before": before,
+            "after": after, "mean_shift": sum(moved) / len(moved), "text": ", ".join(parts)}
 
 
-def _score_cues(cues, v) -> float:
-    c = cue_curve(cues, len(v))
+def _agree(c1: list[Cue], c2: list[Cue]) -> float:
+    """Median distance (s) between two fits of the same lines."""
+    d = sorted(abs(x[0] - y[0]) for x, y in zip(c1, c2))
+    return d[len(d) // 2] if d else 99.0
+
+
+def align_best(cues: list[Cue], curves: dict, weights=None, progress=None) -> dict:
+    """Fit with every 'hearing' of the audio and keep the clearest one (highest z). When independent
+    hearings land on the same timing that is strong evidence: confidence goes up ('agree')."""
+    results = {}
+    names = list(curves)
+    for k, name in enumerate(names):
+        p = (lambda f, t, k=k: progress((k + f) / len(names), t)) if progress else None
+        results[name] = align(cues, curves[name], progress=p, weights=weights)
+    name = max(results, key=lambda x: results[x]["z"])
+    r = dict(results[name])
+    r["hearing"] = name
+    others = [results[x] for x in results if x != name]
+    r["agree"] = bool(others) and all(_agree(r["cues"], o["cues"]) < 0.25 for o in others)
+    if r["agree"]:
+        r["confidence"] = min(1.0, r["confidence"] + 0.35)
+    r["all"] = {x: {"z": round(results[x]["z"], 1), "text": results[x]["text"]} for x in results}
+    return r
+
+
+def align_to_reference(cues: list[Cue], ref: list[Cue], duration: float = 0.0, weights=None,
+                       progress=None) -> dict:
+    """Fit subtitles to another subtitle track that is in sync (e.g. the English track inside the video):
+    its lines play the role of the voices. Very reliable when the two tracks are translations of the same
+    dialogue."""
+    import numpy as np
+    end = max(duration, ref[-1][1] if ref else 0.0, cues[-1][1] if cues else 0.0) + 30
+    curve = _smooth(cue_curve(ref, int(end * FPS)), 9).astype(np.float32)
+    r = align(cues, curve, progress=progress, weights=weights)
+    r["hearing"], r["agree"] = "reference subtitles", False
+    return r
+
+
+def _score_cues(cues, v, weights=None) -> float:
+    c = cue_curve(cues, len(v), weights=weights)
     return float((c * v).sum() / max(1.0, float(c.sum())))
 
 
 def _split_fit(cues: list[Cue], v, window: float = 90.0, step: float = 0.1, jump_penalty: float = 150.0,
-               drift_penalty: float = 2.0, min_part: int = 4, min_z: float = 4.0):
+               drift_penalty: float = 2.0, min_part: int = 4, min_z: float = 4.0, weights=None):
     """Every line gets an extra offset from a grid (+-window s, step s). Dynamic programming maximises
     'talking under the lines' minus a penalty per jump (big) or per small step (small, follows slow drift).
     Lines keep their order: a line may only move back as far as the pause before it (a cut scene), so a
@@ -324,6 +489,8 @@ def _split_fit(cues: list[Cue], v, window: float = 90.0, step: float = 0.1, jump
     s = np.array([int(round(c[0] * FPS)) for c in cues])
     e = np.array([max(int(round(c[1] * FPS)), int(round(c[0] * FPS)) + 1) for c in cues])
     S = (csum[np.clip(e[:, None] + offs[None, :], 0, n)] - csum[np.clip(s[:, None] + offs[None, :], 0, n)])
+    if weights is not None:  # songs / signs don't vote; they follow their neighbours
+        S = S * np.asarray(weights, dtype=np.float64)[:, None]
     # a line pushed outside the audio scores nothing - and must not win that way
     S0 = S
     S = np.where((s[:, None] + offs[None, :] < 0) | (e[:, None] + offs[None, :] > n), -1e6, S)
@@ -380,11 +547,12 @@ def _split_fit(cues: list[Cue], v, window: float = 90.0, step: float = 0.1, jump
 
 
 def sync_file(video: Path, cues: list[Cue], audio_index: int = 0, duration: float = 0.0, progress=None,
-              stop: threading.Event | None = None) -> dict:
-    """Whole job: audio -> speech curve -> align(). progress(fraction 0..1, text)."""
+              stop: threading.Event | None = None, weights=None, model: dict | None = None) -> dict:
+    """Whole job: audio -> several speech curves -> align_best(). progress(fraction 0..1, text)."""
     p = progress or (lambda f, t: None)
-    samples = extract_audio(video, audio_index, duration, lambda f, t: p(f * 0.8, t), stop)
-    speech = speech_curve(samples)
+    samples = extract_audio(video, audio_index, duration, lambda f, t: p(f * 0.6, t), stop)
+    p(0.62, "Listening for voices…")
+    curves = speech_curves(samples, model)
     if stop is not None and stop.is_set():
         raise InterruptedError("cancelled")
-    return align(cues, speech, progress=lambda f, t: p(0.8 + f * 0.2, t))
+    return align_best(cues, curves, weights, progress=lambda f, t: p(0.7 + f * 0.3, t))
