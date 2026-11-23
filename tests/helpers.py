@@ -20,6 +20,9 @@ MEDIA = TESTS / "media"
 WORK = TESTS / "_work"
 sys.path.insert(0, str(APP))
 os.environ["VC_NO_TRAY"] = "1"
+# tests never use the real data folder (%LOCALAPPDATA%\\VideoCapture): an offscreen test run once
+# cached icon images there without fonts, and the real app then showed empty boxes
+os.environ["VC_DATA_DIR"] = str(WORK / "appdata")
 
 import logs  # noqa: E402
 from downloader import find_tool  # noqa: E402

@@ -85,20 +85,53 @@ def app_icon() -> QIcon:
     return ic
 
 
-def glyph_image(name: str, color: str, size: int = 14) -> str:
-    """Icon glyph saved as a PNG file (Qt stylesheets can only use image files)."""
+# Small shapes for the stylesheet (checkmark, + / -, chevrons), drawn with lines - not from the icon
+# font, which isn't available everywhere (an image cached without it showed an empty box for good).
+SHAPES = {
+    "check": [[(0.18, 0.53), (0.42, 0.76), (0.84, 0.28)]],
+    "plus": [[(0.2, 0.5), (0.8, 0.5)], [(0.5, 0.2), (0.5, 0.8)]],
+    "minus": [[(0.2, 0.5), (0.8, 0.5)]],
+    "down": [[(0.22, 0.36), (0.5, 0.66), (0.78, 0.36)]],
+    "right": [[(0.36, 0.22), (0.66, 0.5), (0.36, 0.78)]],
+}
+
+
+def shape_pixmap(kind: str, color: str, size: int, scale: int = 1, width: float = 1.8) -> QPixmap:
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QPen
+    n = size * scale
+    pm = QPixmap(n, n)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    pen = QPen(QColor(color), width * scale)
+    pen.setCapStyle(Qt.RoundCap)
+    pen.setJoinStyle(Qt.RoundJoin)
+    p.setPen(pen)
+    for line in SHAPES[kind]:
+        p.drawPolyline([QPointF(x * n, y * n) for x, y in line])
+    p.end()
+    return pm
+
+
+def shape_image(kind: str, color: str, size: int, width: float = 1.8) -> str:
+    """The shape saved as PNG files at 1x, 2x and 3x (Qt picks the one for the screen's scaling)."""
     from paths import DATA_DIR
     cache = DATA_DIR / "cache"
     cache.mkdir(parents=True, exist_ok=True)
-    path = cache / f"{name}_{color.lstrip('#')}_{size}.png"
-    if not path.exists():
-        icon(name, color, size).pixmap(size * 2, size * 2).save(str(path))
-    return path.as_posix()
+    base = cache / f"shape2_{kind}_{color.lstrip('#')}_{size}"
+    for scale, suffix in ((1, ""), (2, "@2x"), (3, "@3x")):
+        f = base.with_name(base.name + suffix + ".png")
+        if not f.exists():
+            shape_pixmap(kind, color, size, scale, width).save(str(f))
+    return base.with_suffix(".png").as_posix()
 
 
 def stylesheet(c: dict) -> str:
-    check = glyph_image("check", c["accent_text"])
-    up, down = glyph_image("up", c["muted"], 10), glyph_image("down", c["muted"], 10)
+    check = shape_image("check", c["accent_text"], 14, 2.2)
+    plus, minus = shape_image("plus", c["text"], 12), shape_image("minus", c["text"], 12)
+    down = shape_image("down", c["muted"], 12)
+    b_open, b_closed = shape_image("down", c["muted"], 14, 1.6), shape_image("right", c["muted"], 14, 1.6)
     return f"""
     * {{ font-family: "Segoe UI Variable Text", "Segoe UI"; font-size: 10pt; color: {c['text']}; }}
     QMainWindow, QDialog {{ background: {c['bg']}; }}
@@ -151,7 +184,10 @@ def stylesheet(c: dict) -> str:
     QCheckBox {{ spacing: 8px; }}
     QCheckBox::indicator {{ width: 18px; height: 18px; border-radius: 5px; border: 1px solid {c['border']};
                            background: {c['surface']}; }}
+    QCheckBox::indicator:hover {{ border-color: {c['accent']}; }}
     QCheckBox::indicator:checked {{ background: {c['accent']}; border-color: {c['accent']}; image: url("{check}"); }}
+    QCheckBox::indicator:checked:hover {{ background: {c['accent_hover']}; border-color: {c['accent_hover']}; }}
+    QCheckBox::indicator:disabled {{ background: {c['surface2']}; border-color: {c['border']}; }}
     QAbstractSpinBox {{ padding-right: 26px; }}
     QAbstractSpinBox::up-button, QAbstractSpinBox::down-button {{ subcontrol-origin: border; width: 24px;
         border: none; background: transparent; margin-right: 2px; }}
@@ -159,9 +195,12 @@ def stylesheet(c: dict) -> str:
     QAbstractSpinBox::down-button {{ subcontrol-position: bottom right; margin-bottom: 3px; }}
     QAbstractSpinBox::up-button:hover, QAbstractSpinBox::down-button:hover {{ background: {c['hover']};
         border-radius: 4px; }}
-    QAbstractSpinBox::up-arrow {{ image: url("{up}"); width: 10px; height: 10px; }}
-    QAbstractSpinBox::down-arrow {{ image: url("{down}"); width: 10px; height: 10px; }}
-    QComboBox::down-arrow {{ image: url("{down}"); width: 10px; height: 10px; }}
+    QAbstractSpinBox::up-button:pressed, QAbstractSpinBox::down-button:pressed {{ background: {c['border']}; }}
+    QAbstractSpinBox::up-arrow {{ image: url("{plus}"); width: 12px; height: 12px; }}
+    QAbstractSpinBox::down-arrow {{ image: url("{minus}"); width: 12px; height: 12px; }}
+    QAbstractSpinBox::up-arrow:disabled, QAbstractSpinBox::up-arrow:off,
+    QAbstractSpinBox::down-arrow:disabled, QAbstractSpinBox::down-arrow:off {{ image: none; }}
+    QComboBox::down-arrow {{ image: url("{down}"); width: 12px; height: 12px; }}
     QCheckBox:disabled {{ color: {c['muted']}; }}
 
     QFrame#card {{ background: {c['surface']}; border: 1px solid {c['border']}; border-radius: 12px; }}
@@ -173,6 +212,8 @@ def stylesheet(c: dict) -> str:
     QTreeWidget::item:hover {{ background: {c['hover']}; }}
     QTreeWidget::item:selected {{ background: {c['selection']}; color: {c['text']}; }}
     QTreeWidget::branch {{ background: transparent; }}
+    QTreeView::branch:has-children:closed {{ image: url("{b_closed}"); }}
+    QTreeView::branch:has-children:open {{ image: url("{b_open}"); }}
     QHeaderView::section {{ background: {c['surface']}; color: {c['muted']}; border: none;
         border-bottom: 1px solid {c['border']}; padding: 8px 6px; font-weight: 600; font-size: 9pt; }}
     QScrollBar:vertical {{ background: transparent; width: 10px; margin: 4px; }}
