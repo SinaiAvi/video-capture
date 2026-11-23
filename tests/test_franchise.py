@@ -51,16 +51,25 @@ check("two franchises (crossover not merged)", set(gs) == {"Rock", "Pirates"}, l
 rock = gs["Rock"]
 labels = {it["id"]: it["label"] for it in rock["items"]}
 check("season numbering skips movies, Part 2 continues a season",
-      labels[6] == "Season 4" and labels[8] == "OVA (2025)", labels)
+      labels[6] == "Season 4 · Part 1" and labels[8] == "OVA (2025)", labels)
 miss = [m["label"] for m in rock["missing"]]
 check("missing seasons listed with correct numbers",
-      miss == ["Season 1", "Season 2", "Season 3", "Season 3 · Part 2", "Season 4 · Part 2"], miss)
+      miss == ["Season 1", "Season 2", "Season 3 · Part 1", "Season 3 · Part 2", "Season 4 · Part 2"], miss)
 check("movie in the middle is not a season", all(m["id"] != 3 for m in rock["missing"]))
 check("announced season keeps its status", rock["missing"][-1]["status"] == "NOT_YET_RELEASED")
 pir = gs["Pirates"]
 check("side-story movie on the list joins the main show", {it["id"] for it in pir["items"]} == {50, 55}
       and [it["label"] for it in pir["items"]] == ["TV series", "Movie (2004)"])
 check("side stories are never suggested as missing seasons", pir["missing"] == [])
+
+check("a season with one entry has no part label (\"4th Season Part 1 & 2\")",
+      franchise.number_seasons([{"id": 1, "title": {"romaji": "X"}},
+                                {"id": 2, "title": {"romaji": "X 2nd Season Part 1 & 2"}}]) == {1: (1, None), 2: (2, None)})
+check("items carry part, episode count and airing info", all("part" in i and "episodes" in i and "next_airing" in i
+                                                             for i in rock["items"] + rock["missing"]))
+
+check("one entry covering two parts is labelled so", franchise.part_text(
+    {"title": {"romaji": "Tensei Shitara Slime Datta Ken 4th Season Part 1 & 2"}}, 1) == "Part 1 & 2")
 
 print("\n--- names")
 check("base name", franchise.base_name({"title": {"english": "JUJUTSU KAISEN Season 3: The Culling Game Part 1"}})

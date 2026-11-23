@@ -21,6 +21,7 @@ MID_ROLE = Qt.UserRole
 GROUP_ROLE = Qt.UserRole + 1
 ACTION_ROLE = Qt.UserRole + 2
 OPEN_ROLE = Qt.UserRole + 3   # a group's default fold state (until the user opens/folds it)
+TARGET_ROLE = Qt.UserRole + 4  # a group row: the AniList entry its buttons act on (the season you're on)
 FILTERS = [("LOCAL", "On this PC"), ("TRAKT", "TV && Movies"), ("CURRENT", "Watching"), ("PLANNING", "Planned"), ("COMPLETED", "Completed"), ("PAUSED", "Paused"),
            ("DROPPED", "Dropped"), ("ALL", "All")]
 # column titles per view (same 5 columns, different meaning)
@@ -273,22 +274,29 @@ class LibraryPage(QWidget):
         return ("a", a[0], a[1]) if a and a[0] in ("play", "trakt") else None
 
     def _all_rows(self):
+        """Every row, groups first, at any depth (franchise > split season > part)."""
+        def walk(row):
+            yield row
+            for j in range(row.childCount()):
+                yield from walk(row.child(j))
         for i in range(self.tree.topLevelItemCount()):
-            top = self.tree.topLevelItem(i)
-            yield top
-            for j in range(top.childCount()):
-                yield top.child(j)
+            yield from walk(self.tree.topLevelItem(i))
+
+    @staticmethod
+    def _rows_under(row):
+        for j in range(row.childCount()):
+            yield row.child(j)
+            yield from LibraryPage._rows_under(row.child(j))
 
     def _finish_rows(self, text: str, keep):
         """Folds (the user's choice, remembered in library.json, else the group's default), full-text
         tooltips for every cell, and the selection from before the refresh."""
         folds = self.w.lib.ui.get("fold", {})
-        for i in range(self.tree.topLevelItemCount()):
-            top = self.tree.topLevelItem(i)
-            key = top.data(0, GROUP_ROLE)
-            if top.childCount():
+        for row in list(self._all_rows()):
+            key = row.data(0, GROUP_ROLE)
+            if row.childCount():
                 state = folds.get(key) if key else None
-                top.setExpanded(bool(text) or (state if state is not None else bool(top.data(0, OPEN_ROLE))))
+                row.setExpanded(bool(text) or (state if state is not None else bool(row.data(0, OPEN_ROLE))))
         selected = None
         for row in self._all_rows():
             for col in range(5):
@@ -296,7 +304,7 @@ class LibraryPage(QWidget):
                     row.setToolTip(col, row.text(col))
             if keep and selected is None and self._row_key(row) == keep:
                 selected = row
-        if selected and selected.parent() and not selected.parent().isExpanded():
+        while selected and selected.parent() and not selected.parent().isExpanded():
             selected = selected.parent()  # selecting inside a folded group would open it again
         if selected:
             selected.setSelected(True)
@@ -311,10 +319,9 @@ class LibraryPage(QWidget):
             self._save_later.start(800)
 
     def fold_all(self, expand: bool):
-        for i in range(self.tree.topLevelItemCount()):
-            top = self.tree.topLevelItem(i)
-            if top.childCount():
-                top.setExpanded(expand)  # each change is remembered (_folded)
+        for row in list(self._all_rows()):
+            if row.childCount():
+                row.setExpanded(expand)  # each change is remembered (_folded)
 
     def _set_view(self, view: str):
         if view == self._view:
@@ -394,8 +401,34 @@ class LibraryPage(QWidget):
                     parent.setText(4, f"{nxt['label']} {_release(nxt)}")
                     parent.setForeground(4, QColor(c["muted"]))
             self.tree.addTopLevelItem(parent)
+            # a season split into parts: one "Season 2" row with "Part 1", "Part 2" below it
+            parts: dict[int, list] = {}
             for it, e in match:
-                parent.addChild(self._entry_row(it, e, downloaded.get(it["id"], {}), selected))
+                if it.get("part"):
+                    parts.setdefault(it["season"], []).append((it, e))
+            done_seasons = set()
+            for it, e in match:
+                sn = it.get("season")
+                if sn in parts and len(parts[sn]) > 1:
+                    if sn in done_seasons:
+                        continue
+                    done_seasons.add(sn)
+                    parent.addChild(self._season_row(g, sn, parts[sn], downloaded))
+                else:
+                    parent.addChild(self._entry_row(it, e, downloaded.get(it["id"], {}), selected))
+            target = self._target(match)
+            parent.setData(0, TARGET_ROLE, target)
+            # folded, the group line shows the season you're on: progress, status, next episode
+            trow = next((r for r in self._rows_under(parent) if r.data(0, MID_ROLE) == target), None)
+            if trow is not None:
+                label = next((it["label"] for it, _ in match if it["id"] == target), "")
+                short = "" if label == "TV series" or len(g["items"]) == 1 else label.replace("Season ", "S") + ": "
+                parent.setText(1, short + trow.text(1))
+                parent.setText(2, trow.text(2))
+                parent.setToolTip(1, f"{len(g['items'])} on your list · {label}")
+                if not (g["new_season"] or trow.text(4).startswith("Finished") and g["next_missing"]):
+                    parent.setText(4, trow.text(4))
+                    parent.setForeground(4, trow.foreground(4))
             if g["earlier_missing"] and self.filter in ("ALL", "CURRENT", "COMPLETED"):
                 labels = ", ".join(m["label"] for m in g["earlier_missing"])
                 row = QTreeWidgetItem([f"Not on your list: {labels}", "", "", "", "Mark as watched…"])
@@ -425,7 +458,38 @@ class LibraryPage(QWidget):
     def _status_ok(self, st) -> bool:
         return self.filter == "ALL" or st == self.filter or (self.filter == "CURRENT" and st == "REPEATING")
 
-    def _entry_row(self, it: dict, e: dict, dl: dict, selected) -> QTreeWidgetItem:
+    def _target(self, match) -> int | None:
+        """The entry a group row acts on (Watch next / +1 on the group): the first season on the list
+        that isn't finished, else the last one (Watch next then moves on to the next season)."""
+        line = [(it, e) for it, e in match if it.get("season")] or list(match)
+        for it, e in line:
+            total = (e.get("media") or {}).get("episodes")
+            if e.get("status") != "COMPLETED" and not (total and (e.get("progress") or 0) >= total):
+                return it["id"]
+        return line[-1][0]["id"] if line else None
+
+    def _season_row(self, g: dict, season: int, parts: list, downloaded: dict) -> QTreeWidgetItem:
+        """A "Season 2" row with its parts (separate AniList entries) as rows below it."""
+        prog = sum((e.get("progress") or 0) for _, e in parts)
+        totals = [(e.get("media") or {}).get("episodes") for _, e in parts]
+        total = sum(totals) if all(totals) else None
+        statuses = {e.get("status") for _, e in parts}
+        row = QTreeWidgetItem([f"Season {season}", f"{prog} / {total or '?'}",
+                               STATUS_LABEL.get(statuses.pop(), "") if len(statuses) == 1 else "", "", ""])
+        row.setFont(0, _bold(row.font(0)))
+        row.setData(0, GROUP_ROLE, f"al|{g['id']}|s{season}")
+        row.setData(0, OPEN_ROLE, True)
+        target = self._target(parts)
+        row.setData(0, TARGET_ROLE, target)
+        for it, e in parts:
+            child = self._entry_row(it, e, downloaded.get(it["id"], {}), None,
+                                    it["label"].split(" · ", 1)[-1])  # "Part 1", "Part 1 & 2"
+            row.addChild(child)
+            if it["id"] == target:
+                row.setText(4, child.text(4))
+        return row
+
+    def _entry_row(self, it: dict, e: dict, dl: dict, selected, label: str = "") -> QTreeWidgetItem:
         c = self.w.colors
         lib = self.w.lib
         mid = it["id"]
@@ -433,23 +497,32 @@ class LibraryPage(QWidget):
         total = m.get("episodes")
         prog = e.get("progress") or 0
         nxt = prog + 1
-        aired = (m.get("nextAiringEpisode") or {}).get("episode")
-        if total and prog >= total:
-            nxt_text = "Finished"
-        elif aired and nxt >= aired:
-            nxt_text = f"Ep {nxt} airs " + _when((m.get("nextAiringEpisode") or {}).get("airingAt"))
+        finished = bool(total and prog >= total)
+        later = "" if finished else lib.not_out(mid, nxt)
+        na = lib.media_for(mid).get("nextAiringEpisode") or {}
+        if finished:
+            ns = lib.next_season(mid)
+            nxt_text = "Finished" + (f" → {ns['label']}" if ns and (lib.entries.get(ns["id"]) or {}).get(
+                "status") != "COMPLETED" else "")
+        elif later and na.get("airingAt") and m.get("status") != "NOT_YET_RELEASED":
+            nxt_text = f"Ep {nxt} airs " + _when(na["airingAt"] + (nxt - na.get("episode", nxt)) * 604800)
+        elif later:
+            nxt_text = "Not out yet"
         else:
             nxt_text = f"Ep {nxt}" + ("  ·  downloaded" if nxt in dl else "")
         dl_text = f"{len(dl)} ep" + ("s" if len(dl) != 1 else "") if dl else ""
         title = title_of(m)
-        row = QTreeWidgetItem([f"{it['label']}  ·  {title}", f"{prog} / {total or '?'}",
+        row = QTreeWidgetItem([f"{label or it['label']}  ·  {title}", f"{prog} / {total or '?'}",
                                STATUS_LABEL.get(e.get("status"), "-"), dl_text, nxt_text])
         row.setData(0, MID_ROLE, mid)
         row.setToolTip(0, title)
         if str(mid) in lib.pending:
             row.setForeground(1, QColor(c["warn"]))
             row.setToolTip(1, "Not saved to AniList yet - will retry")
-        if nxt in dl:
+        if later:
+            row.setForeground(4, QColor(c["muted"]))
+            row.setToolTip(4, later)
+        elif nxt in dl:
             row.setForeground(4, QColor(c["success"]))
         if mid == selected:
             row.setSelected(True)
@@ -548,8 +621,11 @@ class LibraryPage(QWidget):
     _double_click = _activated  # older name
 
     def current_id(self) -> int | None:
+        """The selected AniList entry; on a franchise/season row, the season you're on."""
         rows = self.tree.selectedItems()
-        return rows[0].data(0, MID_ROLE) if rows else None
+        if not rows or self.filter in ("LOCAL", "TRAKT"):
+            return None
+        return rows[0].data(0, MID_ROLE) or rows[0].data(0, TARGET_ROLE)
 
     def current_local(self) -> dict | None:
         """The selected row in "On this PC": {"file": file dict} for a video, {"show": name, "files": [...]}
@@ -617,8 +693,10 @@ class LibraryPage(QWidget):
     def select_media(self, media_id: int):
         for row in self._all_rows():
             if row.data(0, MID_ROLE) == media_id:
-                if row.parent():
-                    row.parent().setExpanded(True)
+                up = row.parent()
+                while up:
+                    up.setExpanded(True)
+                    up = up.parent()
                 self.tree.clearSelection()
                 row.setSelected(True)
                 self.tree.setCurrentItem(row)
@@ -674,15 +752,36 @@ class LibraryPage(QWidget):
             return
         e = lib.entries.get(mid) or {}
         prog = e.get("progress") or 0
-        if key == "plus":
-            lib.set_progress(mid, prog + 1)
+        if key in ("plus", "set"):
+            if key == "plus":
+                lib.set_progress(mid, prog + 1)
+            else:
+                d = ProgressDialog(self, e)
+                if not d.exec():
+                    return
+                lib.set_progress(mid, d.value(), d.status())
+            if (lib.entries.get(mid) or {}).get("status") == "COMPLETED" and e.get("status") != "COMPLETED":
+                self.w.status(f"Finished {title_of(lib.media_for(mid))}." + lib._advance(mid))
         elif key == "minus":
             lib.set_progress(mid, prog - 1)
-        elif key == "set":
-            d = ProgressDialog(self, e)
-            if d.exec():
-                lib.set_progress(mid, d.value(), d.status())
         elif key in ("next", "play"):
+            if key == "next":
+                target, ep = lib.next_step(mid)
+                if ep is None:
+                    self.w.status(f"You've watched all of {title_of(lib.media_for(mid))} - no later season "
+                                  "on AniList yet.")
+                    return
+                why = lib.not_out(target, ep)
+                if why:  # nothing to open yet: say so instead of opening aniplus
+                    self.w.status(why)
+                    return
+                if target != mid:
+                    t = lib.entries.get(target)
+                    if not t or t.get("status") in (None, "PLANNING", "PAUSED"):
+                        lib.set_progress(target, (t or {}).get("progress") or 0, "CURRENT", lib.media_for(target))
+                    self.w.status(f"Moving on to {lib.season_label(target)}…")
+                    mid, prog = target, ep - 1
+                    self.select_media(mid)
             dl = lib.downloaded(self.w.m.items).get(mid, {})
             nxt = prog + 1
             if key == "play" or nxt in dl:

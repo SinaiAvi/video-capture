@@ -26,7 +26,7 @@ REFRESH_SECONDS = 7 * 86400
 
 QUERY = """query ($ids: [Int], $page: Int) { Page(page: $page, perPage: 50) { pageInfo { hasNextPage }
   media(id_in: $ids, type: ANIME) { id format status episodes title { romaji english }
-    startDate { year month day } coverImage { medium }
+    startDate { year month day } coverImage { medium } nextAiringEpisode { episode airingAt }
     relations { edges { relationType node { id type format } } } } } }"""
 
 
@@ -48,7 +48,8 @@ def node_from_media(m: dict) -> dict:
            for e in (m.get("relations") or {}).get("edges", []) if (e.get("node") or {}).get("type") == "ANIME"]
     return {"id": m["id"], "format": m.get("format"), "status": m.get("status"), "episodes": m.get("episodes"),
             "title": m.get("title") or {}, "startDate": m.get("startDate") or {},
-            "cover": (m.get("coverImage") or {}).get("medium"), "relations": rel, "fetched": time.time()}
+            "cover": (m.get("coverImage") or {}).get("medium"), "next_airing": m.get("nextAiringEpisode"),
+            "relations": rel, "fetched": time.time()}
 
 
 def _date_key(node: dict) -> tuple:
@@ -127,6 +128,13 @@ def part_number(node: dict) -> int | None:
     return None
 
 
+def part_text(node: dict, part: int) -> str:
+    """"Part 2", or "Part 1 & 2" when one entry covers two parts (Slime "4th Season Part 1 & 2")."""
+    t = " ".join(x for x in (node.get("title") or {}).values() if x)
+    m = re.search(r"(?i)\b(?:part|cour)\s*(\d+)\s*(?:&|and|\+)\s*(\d+)", t)
+    return f"Part {m.group(1)} & {m.group(2)}" if m and int(m.group(1)) == part else f"Part {part}"
+
+
 def number_seasons(seasons: list[dict]) -> dict[int, tuple[int, int | None]]:
     """{id: (season, part)} for main-line TV entries in airing order. A "Part 2+" entry continues the
     season before it (Dr. STONE Science Future Cour 3 = Season 4 Part 3, not Season 7)."""
@@ -138,6 +146,13 @@ def number_seasons(seasons: list[dict]) -> dict[int, tuple[int, int | None]]:
         else:
             season += 1
             out[n["id"]] = (season, part)
+    # a season split into parts: its first entry is "Part 1" even without it in the title; a season with
+    # one entry has no part label (e.g. "4th Season Part 1 & 2" is one entry = Season 4)
+    count: dict[int, int] = {}
+    for s, _p in out.values():
+        count[s] = count.get(s, 0) + 1
+    for i, (s, p) in out.items():
+        out[i] = (s, (p or 1) if count[s] > 1 else None)
     return out
 
 
@@ -174,7 +189,7 @@ def group(list_ids, cache: dict) -> list[dict]:
                 return "TV series"
             if n["id"] in season_no:
                 sn, part = season_no[n["id"]]
-                return f"Season {sn}" + (f" · Part {part}" if part else "")
+                return f"Season {sn}" + (f" · {part_text(n, part)}" if part else "")
             name = {"MOVIE": "Movie", "OVA": "OVA", "ONA": "ONA", "SPECIAL": "Special", "TV_SHORT": "Short",
                     "MUSIC": "Music"}.get(fmt, "Related")
             if n["id"] not in main and any(r == "SPIN_OFF" for r, o, f in n["relations"]):
@@ -183,6 +198,8 @@ def group(list_ids, cache: dict) -> list[dict]:
 
         def item(n):
             return {"id": n["id"], "label": label(n), "season": season_no.get(n["id"], (None, None))[0],
+                    "part": season_no.get(n["id"], (None, None))[1], "episodes": n.get("episodes"),
+                    "next_airing": n.get("next_airing"), "start": n.get("startDate") or {},
                     "format": n.get("format"),
                     "year": (n.get("startDate") or {}).get("year"), "status": n.get("status"),
                     "order": _date_key(n), "on_list": n["id"] in on_list, "title": n.get("title") or {}}

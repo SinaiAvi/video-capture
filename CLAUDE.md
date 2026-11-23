@@ -27,6 +27,17 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
      `watch_link` also guesses an unread season from a read sibling's `seasons` list; last resort = aniplus
      search (`search_name`, verified working; the search page renders client-side, so it can't be read by code).
      At start, aniplus pages of old captures not yet known are re-read (max 5).
+   - **Seasons** (`Library.season_line/next_season/next_step/not_out/_advance`): Watch next on a finished
+     season opens the next season's next episode (added to Watching if needed); finishing a season's last
+     episode (any source, or +1/Set progress) puts the next season in Watching when it is out. "Not out yet"
+     comes from AniList (status NOT_YET_RELEASED + start date, `nextAiringEpisode` + 7 days per later
+     episode) → a message, no website. Franchise nodes now store `next_airing` (nodes without it are
+     re-fetched once). Split seasons: `franchise.number_seasons` labels the first entry "Part 1" (or
+     "Part 1 & 2" from the title) when a season has several entries, none when it has one; the page shows
+     "Season N" with the parts below it. **The phone's FranchiseResolver.kt still uses the old labels.**
+   - Group rows act on the season you're on (`TARGET_ROLE`); folded, they show its progress/status/next.
+   - New aniplus season a year later: `watch_link` re-reads a linked sibling season's page (fresh `seasons`
+     list) before falling back to the search; the sibling rule works both ways.
    - Folds remembered in `library.json` `ui.fold` (keys `al|<group id>`, `local|show|<name>`,
      `local|continue`, `local|movies`, `trakt|next`, `trakt|done`); defaults: Watching open, other AniList
      groups with >4 rows folded, local shows folded. Expand all / Collapse all. Column widths per view in

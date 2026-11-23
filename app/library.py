@@ -226,8 +226,8 @@ class Library:
             return
         ids = list(self.entries)
         cache = {k: dict(v) for k, v in self.franchise.items()}
-        if force:
-            for v in cache.values():
+        for v in cache.values():
+            if force or "next_airing" not in v:  # cached by an older version (no airing info)
                 v["fetched"] = 0
         self._franchise_busy = True
         fetch = franchise.fetch_with(self.api_factory(None))
@@ -270,12 +270,85 @@ class Library:
     def media_for(self, media_id: int) -> dict:
         """Media info for an entry that may not be on the list yet (from the relation cache)."""
         e = self.entries.get(media_id)
-        if e:
-            return e.get("media") or {}
         n = self.franchise.get(str(media_id)) or {}
+        if e and e.get("media"):
+            m = dict(e["media"])
+            if not m.get("nextAiringEpisode") and n.get("next_airing"):
+                m["nextAiringEpisode"] = n["next_airing"]
+            m.setdefault("startDate", n.get("startDate") or {})
+            return m
         return {"id": media_id, "title": n.get("title") or {}, "episodes": n.get("episodes"),
-                "format": n.get("format"), "status": n.get("status"),
-                "seasonYear": (n.get("startDate") or {}).get("year")}
+                "format": n.get("format"), "status": n.get("status"), "nextAiringEpisode": n.get("next_airing"),
+                "startDate": n.get("startDate") or {}, "seasonYear": (n.get("startDate") or {}).get("year")}
+
+    # ------------------------------------------------------------------ seasons: what's out, what's next
+    def season_line(self, media_id: int) -> list[dict]:
+        """The main-line seasons/parts of media_id's franchise in watch order (on the list or not)."""
+        for g in self.groups():
+            line = sorted((i for i in g["items"] + g["missing"] if i.get("season")), key=lambda i: i["order"])
+            if media_id in [i["id"] for i in g["items"] + g["missing"]]:
+                return line
+        return []
+
+    def next_season(self, media_id: int) -> dict | None:
+        """The season/part that comes after media_id (None: last one, or not a season)."""
+        line = self.season_line(media_id)
+        ids = [i["id"] for i in line]
+        if media_id not in ids:
+            return None
+        k = ids.index(media_id)
+        return line[k + 1] if k + 1 < len(line) else None
+
+    def season_label(self, media_id: int) -> str:
+        for i in self.season_line(media_id):
+            if i["id"] == media_id:
+                return i["label"]
+        return title_of(self.media_for(media_id))
+
+    def not_out(self, media_id: int, episode: int, now: float | None = None) -> str:
+        """"" when the episode is out; else why not, from AniList's data (season not released yet,
+        episode airs later). Weekly shows: episodes after the next airing one are a week apart each."""
+        now = now or time.time()
+        m = self.media_for(media_id)
+        name = title_of(m) or self.season_label(media_id)
+        if m.get("status") == "NOT_YET_RELEASED":
+            d = m.get("startDate") or {}
+            when = ("starts " + "/".join(str(x) for x in (d.get("day"), d.get("month"), d.get("year")) if x)
+                    if d.get("year") else "no date yet")
+            return f"{name} isn't out yet ({when})."
+        na = m.get("nextAiringEpisode") or {}
+        if na.get("episode") and na.get("airingAt") and episode >= na["episode"]:
+            at = na["airingAt"] + (episode - na["episode"]) * 7 * 86400
+            if at > now:
+                return f"{name} episode {episode} isn't out yet - it airs {_when_text(at - now)}."
+        return ""
+
+    def next_step(self, media_id: int) -> tuple[int, int | None]:
+        """What Watch next should open for an entry: (media id, episode). A finished season moves on to
+        the next season (on the list or not); episode None = everything watched, nothing later known."""
+        e = self.entries.get(media_id) or {}
+        prog = e.get("progress") or 0
+        total = self.media_for(media_id).get("episodes")
+        if (total and prog >= total) or (e.get("status") == "COMPLETED" and not total):
+            nxt = self.next_season(media_id)
+            if not nxt:
+                return media_id, None
+            return self.next_step(nxt["id"]) if (self.entries.get(nxt["id"]) or {}).get("status") == "COMPLETED" \
+                else (nxt["id"], ((self.entries.get(nxt["id"]) or {}).get("progress") or 0) + 1)
+        return media_id, prog + 1
+
+    def _advance(self, media_id: int) -> str:
+        """A season was just finished: put the next one in Watching when it is out (no manual step)."""
+        nxt = self.next_season(media_id)
+        if not nxt:
+            return ""
+        e = self.entries.get(nxt["id"])
+        if e and e.get("status") not in (None, "PLANNING", "PAUSED"):
+            return ""
+        if self.not_out(nxt["id"], 1):
+            return f" {nxt['label']} isn't out yet."
+        self.set_progress(nxt["id"], (e or {}).get("progress") or 0, "CURRENT", self.media_for(nxt["id"]))
+        return f" Moved on: {nxt['label']} is now in Watching."
 
     def mark_completed(self, media_ids: list[int]):
         """"I watched these" - e.g. all earlier seasons in one click."""
@@ -440,9 +513,12 @@ class Library:
         seasons = self._season_numbers(groups)
         season = rec.get("season")
         if season:  # a linked sibling season: same franchise group, the entry with this season number
+            mine = {str(a) for a in rec.get("seasons", {}).values()}  # a new season's page lists the old ones
             for other in self.aniplus.values():
                 sib = other.get("media_id")
-                if not sib or other is rec or                         str(rec["anime_id"]) not in {str(a) for a in other.get("seasons", {}).values()}:
+                theirs = {str(a) for a in other.get("seasons", {}).values()}
+                if not sib or other is rec or (str(rec["anime_id"]) not in theirs
+                                               and str(other["anime_id"]) not in mine):
                     continue
                 for g in groups:
                     members = g["items"] + g["missing"]
@@ -798,7 +874,7 @@ class Library:
         self.listener.library_changed()
         return f"Watched '{title}' - open Library to match it to a Trakt movie once"
 
-    def watch_link(self, media_id: int, episode: int, done):
+    def watch_link(self, media_id: int, episode: int, done, _retry: bool = True):
         """done(url, message): the exact aniplus page for an episode. Re-reads the show page when the
         episode isn't known yet (new weekly episode). Unknown shows open the aniplus search."""
         sh = self.shows.get(str(media_id))
@@ -814,10 +890,15 @@ class Library:
                     self._link(rec)
                     self.save()
                 if str(media_id) in self.shows:
-                    self.watch_link(media_id, episode, done)
+                    self.watch_link(media_id, episode, done, False)
                 else:
                     done(self.episode_url(media_id, episode), "Opened the aniplus search.")
             self.learn_url(f"{aniplus.BASE}/anime/{guess}", learned_guess)
+            return
+        sib = None if sh or not _retry else self._linked_sibling(media_id)
+        if sib:  # a new season: read the series again (its season list now has it), then try again
+            self.learn_url(f"{aniplus.BASE}/anime/{sib}",
+                           lambda _info: self.watch_link(media_id, episode, done, False))
             return
         if not sh:
             done(self.episode_url(media_id, episode),
@@ -837,6 +918,12 @@ class Library:
             else:
                 done(show_url, f"Episode {episode} isn't on aniplus yet - opened the show page.")
         self.learn_url(show_url, learned)
+
+    def _linked_sibling(self, media_id: int) -> int | None:
+        """aniplus anime id of another season of media_id's franchise that is already linked."""
+        ids = {i["id"] for i in self.season_line(media_id)}
+        recs = [r for r in self.aniplus.values() if r.get("media_id") in ids and r.get("media_id") != media_id]
+        return int(max(recs, key=lambda r: r.get("fetched", 0))["anime_id"]) if recs else None
 
     def _aniplus_guess(self, media_id: int) -> int | None:
         """aniplus anime id for an AniList entry whose aniplus page wasn't read yet, taken from the season
@@ -860,10 +947,14 @@ class Library:
             return ""  # already counted
         media = (e or {}).get("media")
         if e is None:
-            media = {"id": media_id, "title": {"english": label}, "episodes": None}
+            media = self.media_for(media_id) if str(media_id) in self.franchise else \
+                {"id": media_id, "title": {"english": label}, "episodes": None}
         self.set_progress(media_id, episode, None, media)
         name = title_of((self.entries.get(media_id) or {}).get("media") or {}) or label
-        return f"Marked {name} episode {episode} as watched"
+        msg = f"Marked {name} episode {episode} as watched"
+        if (self.entries.get(media_id) or {}).get("status") == "COMPLETED":
+            msg += "." + self._advance(media_id)
+        return msg
 
     def match(self, series: str, season: int, media: dict):
         """The user picked the AniList entry for an aniplus show + season."""
@@ -958,6 +1049,15 @@ class Library:
             if mid and ep is not None and Path(out_path).exists():
                 out.setdefault(mid, {})[ep] = out_path
         return out
+
+
+def _when_text(sec: float) -> str:
+    if sec < 3600:
+        return f"in {max(1, int(sec // 60))} min"
+    if sec < 86400:
+        return f"in {int(sec // 3600)} h"
+    return f"in {int(round(sec / 86400))} days" if sec < 14 * 86400 else \
+        "on " + time.strftime("%d/%m/%Y", time.localtime(time.time() + sec))
 
 
 def _norm(s) -> str:

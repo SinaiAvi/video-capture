@@ -287,6 +287,46 @@ check("aniplus links survive a restart", Library(s2, api_factory=FakeAniList).an
       if lib_later.save() is None else False)
 check("two equally good guesses: no link (better than a wrong one)",
       slib._best_by_name({"anime_id": 9, "name": "Tensei", "season": 9}, list(smedia), {}) is None)
+
+print("\n--- seasons: moving on, not out yet, a sequel a year later")
+now = time.time()
+# Slime S2 is split: 108511 = Part 1, 116742 = Part 2
+line = [i["label"] for i in slib.season_line(182205)]
+check("split season: Season 2 Part 1 and Part 2", line == ["Season 1", "Season 2 · Part 1", "Season 2 · Part 2",
+                                                            "Season 3", "Season 4"], line)
+check("finished season -> Watch next moves on to the next one", slib.next_step(156822) == (182205, 3))
+slib.entries[182205]["media"]["nextAiringEpisode"] = {"episode": 4, "airingAt": now + 2 * 86400}
+check("episode not aired yet: said so (no aniplus page)", "airs in 2 days" in slib.not_out(182205, 4, now),
+      slib.not_out(182205, 4, now))
+check("weekly: the episode after airs a week later", "in 9 days" in slib.not_out(182205, 5, now))
+check("aired episodes are out", slib.not_out(182205, 3, now) == "")
+# Season 5 announced (not on the list): finishing season 4 says it isn't out; when it is out it is added
+slib.franchise["182205"]["relations"].append(["SEQUEL", 300, "TV"])
+slib.franchise["300"] = {"id": 300, "format": "TV", "status": "NOT_YET_RELEASED", "episodes": None,
+                         "title": {"romaji": "Tensei Shitara Slime Datta Ken 5th Season"},
+                         "startDate": {"year": 2027, "month": 4}, "relations": [["PREQUEL", 182205, "TV"]],
+                         "next_airing": None, "fetched": now}
+slib.entries[182205]["progress"] = 23
+msg = slib._mark(182205, 24, "x")
+check("last episode of a season: next season not out -> told so", "isn't out yet" in msg and 300 not in slib.entries,
+      msg)
+check("Watch next on a finished season with an announced sequel: 'not out yet'",
+      slib.next_step(182205) == (300, 1) and "isn't out yet" in slib.not_out(300, 1))
+slib.franchise["300"]["status"] = "RELEASING"
+slib.franchise["300"]["next_airing"] = {"episode": 3, "airingAt": now + 86400}
+check("sequel airing: episode 1 is out, episode 3 not yet", slib.not_out(300, 1) == "" and slib.not_out(300, 3))
+slib.entries[182205]["progress"] = 23
+slib.entries[182205]["status"] = "CURRENT"
+msg = slib._mark(182205, 24, "x")
+check("finishing a season puts the next one (out now) in Watching by itself",
+      slib.entries.get(300, {}).get("status") == "CURRENT" and "Moved on" in msg, msg)
+# a year later: aniplus adds season 5; the season list read before doesn't have it
+SLIME[1900] = (5, "Tensei shitara Slime Datta Ken 5th Season", {1: 30001, 2: 30002})
+links = []
+slib.watch_link(300, 1, lambda u, m: links.append(u))
+check("new season: the series page is read again and Watch next opens the exact episode (no search)",
+      wait(slib, lambda: links) and links == ["https://aniplus.co/episode/30001"], links)
+check("the new aniplus season is linked", slib.aniplus.get("1900", {}).get("media_id") == 300)
 library.aniplus.show_info, library.aniplus.episode_info = fake_show_info, fake_episode_info
 
 print("\n--- real AniList (needs internet; skipped when offline)")
@@ -433,6 +473,41 @@ check("every cell has its full text as a tooltip", all(row.toolTip(c) for c in r
 page.add_to_list(CATALOG[5])
 check("Add show: switches to Planned and selects the new show",
       page.filter == "PLANNING" and page.current_id() == 5)
+print("\n--- Library page: split seasons, moving on, not out yet")
+import webbrowser  # noqa: E402
+opened = []
+webbrowser.open = lambda url, *a, **k: opened.append(url)
+w.lib.entries = {k: dict(v) for k, v in slib.entries.items()}
+w.lib.franchise = dict(slib.franchise)
+w.lib.aniplus, w.lib.shows, w.lib.episode_ids = slib.aniplus, slib.shows, slib.episode_ids
+page.set_filter("ALL")
+page.fold_all(True)
+rows = {r.text(0): r for r in page._all_rows()}
+s2 = rows.get("Season 2")
+check("Season 2 row with Part 1 and Part 2 below it (their own titles)",
+      s2 is not None and [s2.child(i).text(0).split("  ·  ")[0] for i in range(s2.childCount())] == ["Part 1", "Part 2"]
+      and "Season 2 Part 2" in s2.child(1).text(0), [r for r in rows][:12])
+check("Season 2 adds up its parts' episodes", s2 is not None and s2.text(1) == "24 / 24", s2.text(1) if s2 else "")
+w.lib.entries[300]["progress"] = 2  # season 5: episode 3 airs tomorrow
+page.refresh()
+page.select_media(300)
+page.do("next")
+check("Watch next on an episode that isn't out: message, no website",
+      not opened and "isn't out yet" in w.footer.text(), w.footer.text())
+s4 = next(r for r in page._all_rows() if r.data(0, library_page.MID_ROLE) == 300)
+check("Next column says when it airs", s4.text(4).startswith("Ep 3 airs"), s4.text(4))
+group = next(r for r in page._all_rows() if r.data(0, library_page.GROUP_ROLE) == f"al|{101280}")
+page.tree.clearSelection()
+group.setSelected(True)
+check("selecting the franchise row acts on the season you're on", page.current_id() == 300)
+w.lib.entries[300]["progress"] = 0
+w.lib.entries[300]["status"] = "PLANNING"
+page.refresh()
+page.tree.clearSelection()
+next(r for r in page._all_rows() if r.data(0, library_page.MID_ROLE) == 182205).setSelected(True)
+page.do("next")
+check("Watch next on a finished season opens the next season's first episode",
+      opened == ["https://aniplus.co/episode/30001"] and w.lib.entries[300]["status"] == "CURRENT", str(opened))
 for theme_name in ("dark", "light"):
     w.m.settings["theme"] = theme_name
     w.apply_theme()
