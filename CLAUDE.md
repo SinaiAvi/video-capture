@@ -52,11 +52,36 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
      **Untested with a real VLC session.**
 4. **On this PC**: user-chosen folders scanned (`local_library.scan`, release-name parser `parse_release`),
    Continue watching (positions from built-in player + VLC), shows/episodes/movies, play with resume.
-5. **Built-in player** (Qt Multimedia, FFmpeg backend): tracks, subtitle files (srt/vtt/ass, cp1255),
-   delay, speed, resume, next episode, **Skip intro/recap/credits from real data** (`intros.py`: AniSkip by
-   MAL id for anime, IntroDB by IMDb id for TV), auto-skip option, **online subtitles**
-   (`subtitles.py`, `subtitle_dialog.py`: Wizdom Hebrew by IMDb id; OpenSubtitles with API key; saved as
-   `<video>.<lang>.srt` next to the file). The user plans to improve the "streamer"/player later.
+5. **Built-in player** (`player.py`, Qt Multimedia, FFmpeg backend): tracks, subtitle files (srt/vtt/ass,
+   cp1255), speed, resume, next episode, **Skip intro/recap/credits from real data** (`intros.py`: AniSkip by
+   MAL id for anime, IntroDB by IMDb id for TV), auto-skip option, **online subtitles** (`subtitles.py`,
+   `subtitle_dialog.py`: Wizdom Hebrew by IMDb id; OpenSubtitles with API key; saved as `<video>.<lang>.srt`).
+   - All subtitles are drawn by us from cues: embedded *text* tracks are read with ffmpeg in the background
+     (`subsync.extract_track`, until then Qt's text is shown; picture tracks PGS/VobSub can't be read), so
+     delay/sync/style work for them too. Style (size, colour, box, height) in `settings.json`
+     `player_sub_style`; second subtitle line at the top (More menu).
+   - Timing: `−` / offset / `+` next to the subtitle menu, `[ ]` ±0.1 s, `Ctrl+[ ]` ±1 s. **Sync** menu:
+     **Auto-sync (A)** = `subsync.py` (numpy, no AI service): ffmpeg audio 8 kHz voice band → loudness per
+     10 ms → *local contrast* (minus the 4 s average; essential on real anime audio, plain loudness failed) →
+     FFT cross-correlation for every frame-rate ratio (23.976/24/25/29.97/30) → `t' = a·t + b`, normal speed
+     preferred unless clearly better → split fit (DP over all lines, ±90 s, jump penalty, lines keep their
+     order, parts must stand out with z ≥ 4 or they follow their neighbour) for ads/cut scenes. Result saved
+     as `<video>.<lang>.synced.srt` (or `.trackN.synced.srt`), selected, Undo (Ctrl+Z) restores/deletes it.
+     ~3 s audio decode + <1 s maths per episode. Manual: **J** = "which line did you just hear?" (1 line =
+     shift, 2+ lines = speed + shift via `fit_points`).
+   - Memory `%LOCALAPPDATA%\VideoCapture\player.json` (`player_memory.py`): per file chosen subtitles, delay,
+     audio track; per show (`show_key` from the release name) last delay (offered as a one-click toast on the
+     next episode), subtitle language/kind, audio language. Synced files are listed first.
+   - Fullscreen: controls leave the layout and float over the video (`_overlay`), shown only when the mouse
+     is in the bottom ~110 px, hidden with the pointer after 2.5 s without movement (`_mouse_tick` polls
+     `QCursor.pos()` every 150 ms; kept while a menu is open or the seek bar dragged). Esc/F leave.
+   - Extras: next-episode countdown at credits/end (only when `on_next` is given, i.e. AniList episodes;
+     setting `player_autoplay`), click-to-seek + hover time on the seek bar, wheel = volume, Shift+S
+     screenshot (Pictures\Video Capture), B = A-B repeat, T = always on top, F1/? = shortcut help.
+   - Tested only off-screen with generated media (`tests/test_player.py`) + the sync on one real episode's
+     audio with artificial shifts/cuts; **not yet tried by the user with real out-of-sync subtitles**.
+   - numpy is imported by `subsync.py` → PyInstaller bundles it (exe folder grows ~20-30 MB); sync shows a
+     message if numpy is missing.
 
 ## Accounts, keys, data (never commit these)
 - Data dir `%LOCALAPPDATA%\VideoCapture\`: `settings.json` (AniList client id, Trakt client id, OpenSubtitles
@@ -78,7 +103,7 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
 ## Build / run / test / install
 - Run from source: `python app\main.py` (needs `PySide6-Essentials` + `PySide6-Addons` 6.12, Python 3.14).
 - Tests: `python tests\run_all.py` (or single `python -X utf8 tests\test_<x>.py`): naming, engine, manager,
-  extension (real Edge), gui, library, franchise, trakt, local, exe. Offline fakes; a few live checks
+  extension (real Edge), gui, library, franchise, trakt, local, player (subtitle sync + player window), exe. Offline fakes; a few live checks
   (AniList/aniplus reachability) skip when offline.
 - Build: `python build.py` → `dist\Video Capture\` (~333 MB, PyInstaller, bundles ffmpeg + extension).
 - **Installed copy**: `%LOCALAPPDATA%\Programs\Video Capture\VideoCapture.exe`; Desktop + Start-menu
@@ -89,6 +114,9 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
   copy and exits (several copies used to run at once and overwrite each other's `library.json`).
 
 ## Known limits / to-do ideas
+- Player ideas not done yet: seek-bar preview thumbnails, volume boost/normalise (needs an audio filter),
+  next-episode for On this PC files (gui.play_file passes `on_next` only for AniList episodes), a neural VAD
+  (e.g. Silero ONNX - ask before adding packages) if the loudness-based sync misjudges music-heavy scenes.
 - Netflix + real VLC tracking need a real-world test; Netflix DOM/state selectors may change.
 - Player watcher counts paused time; could add Windows media-session (SMTC, needs `winrt` package —
   ask before installing) for exact positions in apps that support it.

@@ -1,0 +1,275 @@
+"""Built-in player + automatic subtitle sync. Offline: a generated test video whose audio has 'speech' bursts
+exactly where the right subtitle lines are; the subtitle files are shifted / wrong speed / cut on purpose.
+Runs off-screen (QT_QPA_PLATFORM=offscreen) in tests/_work/player."""
+import os
+import subprocess
+import sys
+import time
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from helpers import WORK, check, find_tool, finish, fresh_dir  # noqa: E402
+
+D = fresh_dir("player")
+os.environ["VC_DATA_DIR"] = str(D / "data")
+
+import numpy as np  # noqa: E402
+
+import player_memory  # noqa: E402
+import subsync as S  # noqa: E402
+
+rng = np.random.default_rng(7)
+
+
+def make_lines(dur: float):
+    cues, t = [], 4.0
+    while t < dur - 8:
+        d = float(rng.uniform(1.0, 3.5))
+        cues.append((round(t, 3), round(t + d, 3), f"line {len(cues) + 1}"))
+        t += d + float(rng.uniform(0.4, 5.0))
+    return cues
+
+
+def make_audio(cues, dur: float):
+    """Noise floor + music that comes and goes + voice-like bursts (4 Hz syllables) under every line."""
+    n = int(dur * S.RATE)
+    tt = np.arange(n) / S.RATE
+    x = rng.normal(0, 300, n) + 1500 * np.sin(2 * np.pi * 440 * tt) * (np.sin(2 * np.pi * tt / 50) > 0.4)
+    for s, e, _ in cues:
+        i, j = int(s * S.RATE), min(n, int(e * S.RATE))
+        k = np.arange(j - i) / S.RATE
+        x[i:j] += rng.normal(0, 1, j - i) * 3000 * (0.6 + 0.4 * np.sin(2 * np.pi * 4 * k))
+    return np.clip(x, -32000, 32000).astype(np.int16)
+
+
+def max_err(got, truth):
+    return max(abs(g[0] - t[0]) for g, t in zip(got, truth))
+
+
+print("\n--- subtitle files")
+truth = make_lines(600)
+srt = D / "t.srt"
+S.write_srt(truth[:3], srt)
+check("srt written and read back", S.parse_file(srt) == [(s, e, t) for s, e, t in truth[:3]])
+check("synced file name from a file", S.synced_name(D / "Show S01E02.mkv", "Show S01E02.he.srt").name ==
+      "Show S01E02.he.synced.srt")
+check("re-syncing a synced file keeps one name",
+      S.synced_name(D / "Show S01E02.mkv", "Show S01E02.he.synced.srt").name == "Show S01E02.he.synced.srt")
+check("synced file name from an embedded track", S.synced_name(D / "Show S01E02.mkv", "emb:1").name ==
+      "Show S01E02.track2.synced.srt")
+a, b = S.fit_points([(100.0, 102.0)])
+check("manual sync, one line = shift", (a, round(b, 3)) == (1.0, 2.0))
+a, b = S.fit_points([(100.0, 100 * 25 / 23.976 + 1), (1200.0, 1200 * 25 / 23.976 + 1)])
+check("manual sync, two lines = speed + shift", abs(a - 25 / 23.976) < 1e-6 and abs(b - 1) < 1e-6, f"{a} {b}")
+check("show key from release names", player_memory.show_key(D / "Show.Name.S01E02.1080p.mkv") == "show name" and
+      player_memory.show_key(D / "[Grp] Kusuriya - 05 [1080p].mkv") == "kusuriya")
+check("subtitle language tag", player_memory.sub_lang("Show S01E02.he.synced.srt", D / "Show S01E02.mkv") == "he")
+
+print("\n--- automatic sync (synthetic speech, 10 min)")
+speech = S.speech_curve(make_audio(truth, 600))
+cases = [("shifted +2.5 s", lambda t: t - 2.5, None),
+         ("shifted -7.2 s", lambda t: t + 7.2, None),
+         ("25 fps subtitles on a 23.976 fps video (+drift)", lambda t: (t + 1.3) * 23.976 / 25, "25→23.976"),
+         ("23.976 fps subtitles on a 25 fps video", lambda t: t * 25 / 23.976 - 0.8, "23.976→25")]
+for name, wrong, fps in cases:
+    sub = [(wrong(s), wrong(e), x) for s, e, x in truth]
+    t0 = time.time()
+    r = S.align(sub, speech)
+    err = max_err(r["cues"], truth)
+    check(f"{name}: fixed", err < 0.12, f"{r['text']}, max error {err:.3f} s, {time.time() - t0:.1f} s")
+    if fps:
+        check(f"{name}: speed found", fps in r["text"], r["text"])
+    check(f"{name}: sure about it", r["confidence"] > 0.5 and r["after"] > r["before"])
+r = S.align(truth, speech)
+check("already right: nothing moved", max_err(r["cues"], truth) < 0.05 and r["splits"] == 0, r["text"])
+
+# a version with a 30 s scene/ad more: lines after 300 s are 30 s later in the video than in the file
+video_lines = [(s + (30 if s > 300 else 0), e + (30 if s > 300 else 0), x) for s, e, x in truth]
+speech_cut = S.speech_curve(make_audio(video_lines, 640))
+r = S.align([(s + 1.0, e + 1.0, x) for s, e, x in truth], speech_cut)
+check("ad / extra scene in the middle: split fixed", max_err(r["cues"], video_lines) < 0.12 and r["splits"] == 1,
+      f"{r['text']}, max error {max_err(r['cues'], video_lines):.3f}")
+# subtitles with 25 s that the video does not have (a cut scene)
+video_lines2 = [(s - (25 if s > 200 else 0), e - (25 if s > 200 else 0), x) for s, e, x in truth if not 200 < s < 226]
+speech_cut2 = S.speech_curve(make_audio(video_lines2, 600))
+file_lines2 = [(s, e, x) for s, e, x in truth if not 200 < s < 226]
+r = S.align(file_lines2, speech_cut2)
+check("cut scene: split fixed", max_err(r["cues"], video_lines2) < 0.12, r["text"])
+try:
+    S.align(truth, speech[:1000])
+    check("too little audio refused", False)
+except ValueError:
+    check("too little audio refused", True)
+
+print("\n--- real video file (ffmpeg): audio, embedded text track")
+ffmpeg = find_tool("ffmpeg")
+DUR = 240
+lines = make_lines(DUR)
+wav = D / "speech.wav"
+import wave  # noqa: E402
+with wave.open(str(wav), "wb") as w:
+    w.setnchannels(1)
+    w.setsampwidth(2)
+    w.setframerate(S.RATE)
+    w.writeframes(make_audio(lines, DUR).tobytes())
+emb = D / "emb.srt"
+S.write_srt(lines, emb)
+SHOW = D / "Show"
+SHOW.mkdir()
+video = SHOW / "Test Show S01E01.mkv"
+subprocess.run([ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", f"color=c=gray:s=160x90:r=10:d={DUR}",
+                "-i", str(wav), "-i", str(emb), "-map", "0", "-map", "1", "-map", "2", "-c:v", "mpeg4",
+                "-c:a", "aac", "-c:s", "srt", "-metadata:s:s:0", "language=eng", "-shortest", str(video)],
+               check=True)
+ep2 = SHOW / "Test Show S01E02.mkv"
+ep2.write_bytes(video.read_bytes())
+got = S.extract_track(video, 0)
+check("embedded text track read with ffmpeg", len(got) == len(lines) and max_err(got, lines) < 0.01)
+wrong = [((s + 1.5) * 23.976 / 25, (e + 1.5) * 23.976 / 25, x) for s, e, x in lines]
+S.write_srt(wrong, SHOW / "Test Show S01E01.he.srt")
+steps = []
+r = S.sync_file(video, wrong, 0, DUR, lambda f, t: steps.append(f))
+check("whole job on a real file", max_err(r["cues"], lines) < 0.15 and steps and steps[-1] >= 0.99,
+      f"{r['text']}, max error {max_err(r['cues'], lines):.3f}")
+
+print("\n--- player window")
+from PySide6.QtCore import QPoint  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
+app = QApplication.instance() or QApplication(sys.argv)
+from player import PlayerWindow, find_subtitle_files  # noqa: E402
+
+MEM = D / "data" / "player.json"
+settings = {}
+
+
+def pump(until, timeout=30):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        app.processEvents()
+        if until():
+            return True
+        time.sleep(0.03)
+    return False
+
+
+def open_player(path):
+    w = PlayerWindow(str(path), "test", settings=settings, memory_file=MEM)
+    w.show()
+    pump(lambda: w.player.duration() > 0 and len(w.player.subtitleTracks()) > 0, 30)
+    w.player.pause()
+    return w
+
+
+w = open_player(video)
+check("video opens, embedded track listed", len(w.player.subtitleTracks()) == 1, str(w.player.duration()))
+check("subtitle file next to the video chosen", w._sub_choice == "file:Test Show S01E01.he.srt", str(w._sub_choice))
+check("its lines are shown by our renderer", len(w.base_cues) == len(lines))
+w.nudge_delay(0.1)
+w.nudge_delay(0.1)
+check("[ ] buttons move the subtitles", abs(w.delay.value() - 0.2) < 1e-9 and abs(w.sub_delay - 0.2) < 1e-9)
+c = w.base_cues[3]
+check("delay applies to what is shown", w._text_at(w.base_cues, w._starts, c[0] + 0.25 - w.sub_delay) == c[2])
+w.delay.setValue(0)
+
+w.auto_sync()
+ok = pump(lambda: w._sync_stop is None and "synced" in (w._sub_choice or ""), 90)
+synced = SHOW / "Test Show S01E01.he.synced.srt"
+check("auto-sync ran in the background and switched to the synced copy", ok and synced.exists(),
+      w.toast_label.text())
+check("result shown with speed and shift", "23.976" in w.toast_label.text() and "Undo" in
+      [b.text() for b in w.toast_btns if b.isVisible()], w.toast_label.text())
+check("synced lines match the voices", max_err(S.parse_file(synced), lines) < 0.15)
+w.undo_sync()
+check("undo: back to the original file, synced copy removed",
+      w._sub_choice == "file:Test Show S01E01.he.srt" and not synced.exists())
+w.auto_sync()
+pump(lambda: w._sync_stop is None and "synced" in (w._sub_choice or ""), 90)
+w.nudge_delay(0.3)
+w.close()
+pump(lambda: False, 0.3)
+check("synced copy is listed first next time", find_subtitle_files(video)[0].name == synced.name)
+
+w = open_player(video)
+check("reopened: synced subtitles and delay remembered",
+      w._sub_choice == f"file:{synced.name}" and abs(w.sub_delay - 0.3) < 1e-9, f"{w._sub_choice} {w.sub_delay}")
+# embedded track: read with ffmpeg so delay/sync work on it too
+w._apply_choice("emb:0")
+pump(lambda: 0 in w._emb_cues, 30)
+check("embedded track switched to our renderer (delay works)", w.base_cues and max_err(w.base_cues, lines) < 0.01)
+w.set_second(f"file:{synced.name}")
+check("second subtitles (top line)", len(w.cues2) == len(lines))
+# manual sync with two marked lines
+w._apply_choice("file:Test Show S01E01.he.srt")
+w.delay.setValue(0)
+w.player.position = lambda: int(lines[2][0] * 1000 + 300)  # J pressed 0.3 s after the line starts
+w.mark_line(pick=lambda cues, t: cues[2])
+check("manual sync, 1 line: delay set", abs(w.sub_delay - (lines[2][0] - wrong[2][0])) < 0.02, f"{w.sub_delay}")
+w.player.position = lambda: int(lines[-3][0] * 1000 + 300)
+w.mark_line(pick=lambda cues, t: cues[-3])
+check("manual sync, 2 lines: speed + shift, saved", "synced" in w._sub_choice and
+      max_err(w.base_cues, lines) < 0.05, w.toast_label.text())
+del w.player.position
+
+print("\n--- fullscreen: controls float over the video")
+w.toggle_fullscreen()
+pump(lambda: w.isFullScreen(), 5)
+pump(lambda: False, 0.3)
+check("fullscreen: controls out of the layout and hidden", w.layout().indexOf(w.controls) == -1
+      and not w.controls.isVisible())
+check("video uses the whole screen", w.view.height() == w.height())
+now = time.monotonic()
+w._mouse_tick(w.mapToGlobal(QPoint(w.width() // 2, w.height() // 3)), now)
+check("mouse moved in the middle: pointer shown, controls stay hidden", not w._cursor_hidden
+      and not w.controls.isVisible())
+w._mouse_tick(w.mapToGlobal(QPoint(w.width() // 2, w.height() - 10)), now + 0.2)
+check("mouse at the bottom: controls appear over the video",
+      w.controls.isVisible() and w.controls.geometry().bottom() == w.height() - 1)
+check("skip button / subtitles stay above the controls",
+      w.sub.pos().y() + w.sub.boundingRect().height() <= w.controls.geometry().top() + 1)
+w._mouse_tick(w.mapToGlobal(QPoint(w.width() // 2, w.height() - 10)), now + 0.2 + 2.6)
+check("no movement: controls and pointer disappear", not w.controls.isVisible() and w._cursor_hidden)
+w._mouse_tick(w.mapToGlobal(QPoint(w.width() // 2, w.height() - 12)), now + 3.0)
+check("moving again brings them back", w.controls.isVisible() and not w._cursor_hidden)
+w.escape()
+pump(lambda: not w.isFullScreen(), 5)
+check("Esc: back to a window with the controls below the video",
+      w.layout().indexOf(w.controls) >= 0 and w.controls.isVisible() and not w._cursor_hidden)
+
+print("\n--- extras")
+w.sub_size(+4)
+check("subtitle size saved in settings", settings["player_sub_style"]["size"] == 30)
+w._set_style(box=True, color="#ffe14d")
+w._shown = None
+w._update_sub(lines[1][0] + 0.2)
+check("subtitle style used (colour, box)", "ffe14d" in w.sub.toHtml().lower())
+w._set_style(**{"size": 26, "color": "#ffffff", "box": False, "pos": 6})
+w.toggle_help()
+check("keyboard help shows", w.help.isVisible())
+w.toggle_help()
+w.player.position = lambda: 10_000
+w.ab_repeat()
+w.player.position = lambda: 20_000
+w.ab_repeat()
+check("A-B repeat points", w._ab == [10_000, 20_000])
+w.ab_repeat()
+del w.player.position
+w.close()
+pump(lambda: False, 0.3)
+
+print("\n--- next episode of the same show")
+w = open_player(video)
+w.delay.setValue(1.5)
+w.close()
+pump(lambda: False, 0.3)
+w2 = open_player(ep2)
+check("next episode offers the last delay", w2.toast.isVisible() and "+1.50" in w2.toast_label.text(),
+      w2.toast_label.text())
+w2._toast_actions[0]()
+check("one click applies it", abs(w2.sub_delay - 1.5) < 1e-9)
+check("subtitle language of the show remembered (he file preferred)",
+      player_memory.PlayerMemory(MEM).show(ep2).get("sub_lang") == "he")
+nexts = []
+w2.on_next = lambda: nexts.append(1)
+w2.start_countdown(2)
+pump(lambda: nexts, 5)
+check("next-episode countdown plays the next one", nexts == [1])
+finish()
