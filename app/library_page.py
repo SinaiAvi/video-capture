@@ -1052,6 +1052,9 @@ class LibraryPage(QWidget):
     def _play_local(self, path, series, season, episode, title):
         lib = self.w.lib
         mid = lib.map.get(show_key(series, season)) if series else None
+        exact = lib.file_episode(path)   # downloaded from aniplus: its exact AniList episode, whatever the name
+        if exact:
+            mid, episode = exact
         if not os.path.exists(path):
             QMessageBox.warning(self, "Play", f"The file isn't there any more:\n{path}\n\nPress Rescan.")
             return

@@ -11,6 +11,12 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
    (HLS/DASH/files, AES keys) → local server `127.0.0.1:9614` (`capture_server.py`) → `manager.py` queues →
    `downloader.py`/`http_engine.py` (multi-connection) → ffmpeg merge → verify. Naming `naming.py`
    (`"<series> עונה 2 פרק 8"` → `Series/Season 02/Series S02E08.mkv`).
+   - **aniplus download names** use AniList's numbering when the episode page is known
+     (`naming.EXACT = Library.exact_numbers`): "עונה 4 חלק 2 פרק 2" → S04E14 (earlier parts' episodes added);
+     the download dialog re-checks for 20 s after opening (page is read just after the capture) unless the
+     user edited the name. `ד"ר` → `ד״ר` (gershayim). Each finished aniplus download is remembered in
+     `library.json` `file_ids` (file → [AniList id, episode]); On this PC play / watched (any player) use it
+     first, so tracking never depends on the file name.
 2. **Library** page (`library.py` logic, `library_page.py` UI). Filters: On this PC · TV & Movies · Watching ·
    Planned · Completed · Paused · Dropped · All.
    - AniList list grouped by franchise (`franchise.py`, same rules as the phone's `FranchiseResolver.kt`):

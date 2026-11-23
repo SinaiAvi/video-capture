@@ -167,6 +167,8 @@ class MainWindow(QMainWindow):
                            client_id=str(self.m.settings.get("anilist_client_id") or os.environ.get(
                                "ANILIST_CLIENT_ID", "")),
                            trakt_client_id=str(self.m.settings.get("trakt_client_id") or ""))
+        naming.EXACT = self.lib.exact_numbers          # aniplus downloads named with AniList's numbering
+        self.lib.downloaded(self.m.items)               # remember which AniList episode each download is
         self.players = []
         self.colors = theme.DARK if setting(self.m.settings, "theme") == "dark" else theme.LIGHT
         self.tray = TrayIcon("Video Capture")
@@ -395,6 +397,8 @@ class MainWindow(QMainWindow):
             old = None
         if item.get("pageUrl") and item.get("pageTitle"):
             self.lib.note_page(item["pageUrl"], item["pageTitle"])  # learn aniplus episode links
+        if item.get("job_state") == "done":
+            self.lib.downloaded([item])   # remember its exact AniList episode (whatever the file is called)
         if page == "finished" and self.page == "library":
             QTimer.singleShot(0, self.library_page.refresh)
         if page is None:

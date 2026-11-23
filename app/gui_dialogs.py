@@ -175,6 +175,12 @@ class DownloadDialog(QDialog):
         for w in (self.name, self.folder):
             w.textChanged.connect(self._update_final)
         self.organize.toggled.connect(self._update_final)
+        # the aniplus page is read a moment after the capture: then the exact season/episode is known
+        self._page = (title, page)
+        self._renames = 0
+        self._rename_timer = QTimer(self)
+        self._rename_timer.timeout.connect(self._exact_name)
+        self._rename_timer.start(1000)
         self._quality_changed()
         self._show_warnings()
 
@@ -192,6 +198,20 @@ class DownloadDialog(QDialog):
 
     def _out(self) -> Path:
         return jobs.output_path(self.item, self.folder.text(), self.organize.isChecked(), self.name.text())
+
+    def _exact_name(self):
+        """Switch to the exact name (e.g. Part 2 episode 2 -> S04E14) once known, unless the user typed one."""
+        self._renames += 1
+        if self._renames > 20 or self.name.isModified():
+            self._rename_timer.stop()
+            return
+        title, page = self._page
+        name, sub = naming.default_name(title, page), naming.sub_folder(title, page)
+        if name != self.name.text() or sub != self.sub:
+            self.name.setText(name)
+            self.sub = sub
+            self.organize.setText(f"Sort into   {sub}\\" if sub else "Sort into series / season folders")
+            self._update_final()
 
     def _update_final(self):
         out = self._out()

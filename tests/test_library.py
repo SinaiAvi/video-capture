@@ -298,6 +298,27 @@ check("visited episode page: whole series read, season 4 linked by name",
 check("every aniplus season linked to the right AniList entry (Part 2 not confused with season 2)",
       {k: v.get("media_id") for k, v in slib.aniplus.items()} ==
       {"1723": 182205, "495": 101280, "498": 108511, "834": 156822})
+
+print("\n--- downloads: exact numbers and exact AniList episode, whatever the file name")
+line = slib.season_line(182205)
+p2 = next(i for i in line if any(j["season"] == i["season"] and j["order"] < i["order"] for j in line))
+p1 = [j for j in line if j["season"] == p2["season"] and j["order"] < p2["order"]]
+slib.episode_ids["999001"] = [p2["id"], 2]
+ex = slib.exact_numbers("https://aniplus.co/episode/999001")
+check("Part 2 episode 2 -> numbered on from Part 1 (like TV databases)",
+      ex == {"season": p2["season"], "episode": 2 + sum(j["episodes"] for j in p1)}, f"{ex} {p2['label']}")
+import naming  # noqa: E402
+naming.EXACT = slib.exact_numbers
+nm = naming.default_name('ד"ר סטון עונה 4 חלק 2 פרק 2 – AniPlus', "https://aniplus.co/episode/999001")
+check("file name uses the exact numbers and keeps ד״ר",
+      nm == f"ד״ר סטון S{ex['season']:02d}E{ex['episode']:02d}.mkv", nm)
+naming.EXACT = None
+f = SDIR / "renamed by hand.mkv"
+f.write_bytes(b"x")
+slib.downloaded([{"job_state": "done", "job": {"output": str(f)}, "pageUrl": "https://aniplus.co/episode/999001",
+                  "pageTitle": "whatever"}])
+check("download remembers its AniList episode", slib.file_episode(str(f)) == (p2["id"], 2))
+check("... also with the other kind of slashes", slib.file_episode(str(f).replace("\\", "/")) == (p2["id"], 2))
 links = []
 slib.watch_link(182205, 2, lambda u, m: links.append(u))
 check("Watch next opens the exact episode, not the aniplus search", links == ["https://aniplus.co/episode/23270"])

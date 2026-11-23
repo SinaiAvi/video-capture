@@ -19,7 +19,15 @@ EPISODE_PATTERNS = [r"פרק\s*(\d{1,4})", r"\bepisode\s*(\d{1,4})", r"\bS\d{1,2
 SEPARATORS = re.compile(r"\s+[–—|·-]\s+")
 
 
+# Optional exact numbers for a page (set by the app's Library): exact(page_url) -> {"season", "episode"} or None.
+# aniplus says "season 4 part 2 episode 2"; AniList knows part 1 had 12 episodes -> S04E14 (the usual numbering,
+# the same one TV databases, subtitle sites and other players use).
+EXACT = None
+
+
 def safe_filename(name: str) -> str:
+    # Hebrew abbreviations: ד"ר -> ד״ר (gershayim; '"' isn't allowed in Windows file names)
+    name = re.sub(r'(?<=[֐-׿])"(?=[֐-׿])', "״", name)
     name = INVALID_CHARS.sub(" ", name)
     name = re.sub(r"\s+", " ", name).strip().rstrip(". ")
     if name.upper() in RESERVED:
@@ -83,6 +91,13 @@ def parse_title(title: str, page_url: str = "") -> dict:
         series = re.sub(r"\s+", " ", series).strip(" -–—|·:,.")
         series = series or None
         season = season or 1
+        if EXACT and page_url:
+            try:
+                ex = EXACT(page_url)
+            except Exception:  # never let a lookup break naming
+                ex = None
+            if ex:
+                season, episode = ex["season"], ex["episode"]
     return {"title": clean or "video", "series": series, "season": season, "episode": episode}
 
 
