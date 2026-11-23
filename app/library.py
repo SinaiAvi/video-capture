@@ -63,6 +63,12 @@ class Library:
         # AniList media id -> aniplus show: {anime_id, season, episodes: {n: url}, seasons, fetched}
         self.shows: dict[str, dict] = d.get("shows", {})
         self.episode_ids: dict[str, list] = d.get("episode_ids", {})    # aniplus episode id -> [media id, ep]
+        # every aniplus show page read, by aniplus anime id - also the ones not linked to AniList yet
+        # (aniplus often has no anilistId; they are linked by name + season once the list/franchise is known)
+        self.aniplus: dict[str, dict] = d.get("aniplus", {})
+        for mid, sh in self.shows.items():  # older library.json: only linked shows were kept
+            self.aniplus.setdefault(str(sh["anime_id"]), {**sh, "media_id": int(mid)})
+        self.ui: dict = d.get("ui", {})                                 # Library page state (folds, columns)
         self._learning: set = set()
         # Trakt (TV & movies that aren't anime)
         self.trakt_client_id = trakt_client_id
@@ -102,6 +108,7 @@ class Library:
     def save(self):
         data = {"map": self.map, "urls": self.urls, "unmatched": self.unmatched, "pending": self.pending,
                 "resume": self.resume, "shows": self.shows, "episode_ids": self.episode_ids,
+                "aniplus": self.aniplus, "ui": self.ui,
                 "franchise": self.franchise, "trakt_map": self.trakt_map, "trakt_pending": self.trakt_pending,
                 "trakt_shows": self.trakt_shows, "local_folders": self.local_folders,
                 "local_files": self.local_files, "local_progress": self.local_progress, "entries": {str(k): v for k, v in self.entries.items()},
@@ -206,6 +213,7 @@ class Library:
             self.state, self.error = "idle", ""
             self.last_sync = time.time()
             self._auto_match_all()
+            self.relink_shows()
             self.save()
             self.listener.library_changed()
             self.refresh_franchises()
@@ -230,6 +238,7 @@ class Library:
                 log.warning("franchise refresh failed: %s", err)
                 return
             self.franchise = result
+            self.relink_shows()
             self.save()
             self.listener.library_changed()
         self._run(lambda: franchise.crawl(ids, cache, fetch), done)
@@ -329,6 +338,8 @@ class Library:
         known = self.episode_ids.get(m_ep.group(1)) if m_ep else None
         if known and not done:
             return
+        if m_ep and not done and self._read_recently(url):
+            return  # show already read, just not linked to AniList yet (relinked after each sync)
         if url in self._learning and not done:
             return
         self._learning.add(url)
@@ -364,16 +375,119 @@ class Library:
                 done(info)
         self._run(work, finished)
 
+    def _read_recently(self, url: str) -> bool:
+        for sh in self.aniplus.values():
+            if url in sh.get("episodes", {}).values() and time.time() - sh.get("fetched", 0) < 86400:
+                return True
+        return False
+
     def _store_show(self, sh: dict):
-        if not sh.get("anilist_id"):
-            return
-        mid = sh["anilist_id"]
-        self.shows[str(mid)] = {"anime_id": sh["anime_id"], "season": sh.get("season"), "name": sh.get("name"),
-                                "episodes": {str(k): v for k, v in sh["episodes"].items()},
-                                "seasons": {str(k): v for k, v in sh.get("seasons", {}).items()},
-                                "fetched": time.time()}
-        for n, url in sh["episodes"].items():
-            self.episode_ids[url.rsplit("/", 1)[1]] = [mid, n]
+        """Remember an aniplus show page and link it to its AniList entry (if it can be found)."""
+        rec = {"anime_id": sh["anime_id"], "season": sh.get("season"), "name": sh.get("name"),
+               "group": sh.get("group"), "anilist_id": sh.get("anilist_id"), "mal_id": sh.get("mal_id"),
+               "episodes": {str(k): v for k, v in sh["episodes"].items()},
+               "seasons": {str(k): v for k, v in sh.get("seasons", {}).items()},
+               "fetched": time.time()}
+        old = self.aniplus.get(str(sh["anime_id"])) or {}
+        if old.get("media_id") and not rec["anilist_id"]:
+            rec["media_id"] = old["media_id"]  # keep an earlier link
+        self.aniplus[str(sh["anime_id"])] = rec
+        self._link(rec)
+
+    def _link(self, rec: dict) -> int | None:
+        mid = rec.get("media_id") or self._resolve(rec)
+        if not mid:
+            log.info("aniplus show %s (%s, season %s) not linked to AniList yet", rec["anime_id"], rec.get("name"),
+                     rec.get("season"))
+            return None
+        if rec.get("media_id") != mid:
+            log.info("aniplus show %s (%s) -> AniList %s", rec["anime_id"], rec.get("name"), mid)
+        rec["media_id"] = mid
+        self.shows[str(mid)] = {k: rec.get(k) for k in ("anime_id", "season", "name", "episodes", "seasons", "fetched")}
+        for n, url in rec["episodes"].items():
+            self.episode_ids[url.rsplit("/", 1)[1]] = [mid, int(n)]
+        return mid
+
+    def relink_shows(self) -> int:
+        """Link aniplus shows read earlier that weren't linked yet (list or franchise data arrived since)."""
+        n = 0
+        for rec in list(self.aniplus.values()):
+            if not rec.get("media_id") and self._link(rec):
+                n += 1
+        return n
+
+    def _season_numbers(self, groups=None) -> dict[int, int]:
+        """AniList id -> season number in its franchise (list entries and their missing seasons). Only from
+        AniList's relation graph: before it is loaded every entry would look like its own "season 1"."""
+        out = {}
+        for g in groups if groups is not None else self.groups():
+            for it in g["items"] + g["missing"]:
+                if it.get("season") and (self.franchise.get(str(it["id"])) or {}).get("fetched"):
+                    out[it["id"]] = it["season"]
+        return out
+
+    def _resolve(self, rec: dict) -> int | None:
+        """The AniList id of an aniplus show page. In order: aniplus's own anilistId; its MAL id; another
+        season of the same aniplus series that is already linked + the franchise's season numbers;
+        the show's name (romaji, as aniplus lists it) + season number."""
+        if rec.get("anilist_id"):
+            return int(rec["anilist_id"])
+        if rec.get("mal_id"):
+            for mid, e in self.entries.items():
+                if (e.get("media") or {}).get("idMal") == rec["mal_id"]:
+                    return mid
+        groups = self.groups() if self.entries else []
+        seasons = self._season_numbers(groups)
+        season = rec.get("season")
+        if season:  # a linked sibling season: same franchise group, the entry with this season number
+            for other in self.aniplus.values():
+                sib = other.get("media_id")
+                if not sib or other is rec or                         str(rec["anime_id"]) not in {str(a) for a in other.get("seasons", {}).values()}:
+                    continue
+                for g in groups:
+                    members = g["items"] + g["missing"]
+                    if sib not in [i["id"] for i in members]:
+                        continue
+                    hits = [i for i in members if i.get("season") == season]
+                    best = self._best_by_name(rec, [i["id"] for i in hits], seasons, need_season=False)
+                    if best:
+                        return best
+                    if hits:
+                        return min(hits, key=lambda i: i["order"])["id"]  # Part 1 of a split season
+        cands = set(self.entries) | {int(k) for k in self.franchise}
+        return self._best_by_name(rec, cands, seasons)
+
+    def _best_by_name(self, rec: dict, cands, seasons: dict, need_season: bool = True) -> int | None:
+        name, group, season = _norm(rec.get("name")), _norm(rec.get("group")), rec.get("season") or 1
+        if not name:
+            return None
+        scored = []
+        for mid in cands:
+            m = self.media_for(mid)
+            t = m.get("title") or {}
+            names = [_norm(x) for x in (t.get("romaji"), t.get("english"), *(m.get("synonyms") or [])) if x]
+            if not names:
+                continue
+            season_ok = seasons[mid] == season if mid in seasons else _season_score(names, season) >= 5
+            if any(n == name for n in names):
+                score = 100
+            elif need_season and not season_ok:
+                continue
+            elif any(len(n) >= 4 and (n.startswith(name) or name.startswith(n)) for n in names):
+                score = 40
+            elif group and any(n.startswith(group) for n in names):
+                score = 20
+            else:
+                continue
+            score += 5 if mid in self.entries else 0
+            score += 3 if (franchise.part_number({"title": t}) or 1) == 1 else 0
+            scored.append((score, mid))
+        if not scored:
+            return None
+        scored.sort(key=lambda x: -x[0])
+        if len(scored) > 1 and scored[0][0] == scored[1][0] and scored[0][0] < 100:
+            return None  # two equally good guesses: better no link than a wrong one
+        return scored[0][1]
 
     def note_page(self, page_url: str, page_title: str):
         """A page was captured or visited: remember its link (title-based) and learn the series exactly."""
@@ -399,7 +513,10 @@ class Library:
                 return self._mark(int(known[0]), int(known[1]), page_title)
 
             def done(info):
-                if info and info.get("anilist_id") and info.get("episode"):
+                linked = self.episode_ids.get(m.group(1))
+                if linked:
+                    msg = self._mark(int(linked[0]), int(linked[1]), (info or {}).get("name") or page_title)
+                elif info and info.get("anilist_id") and info.get("episode"):
                     msg = self._mark(info["anilist_id"], info["episode"], info.get("name") or page_title)
                 else:
                     msg = self._watched_by_title(page_url, page_title)
@@ -608,6 +725,38 @@ class Library:
         self.listener.library_changed()
         return msg or f"Watched {info['title']} ({player})"
 
+    def local_mark(self, path: str, watched: bool) -> str:
+        """The user marked a file on this PC watched / unwatched by hand. Watched also goes to AniList /
+        Trakt when the show is linked (unwatched never removes anything there)."""
+        if watched:
+            dur = (self.local_progress.get(path) or {}).get("dur") or 0
+            return self.local_watched(path, dur, "marked by you")
+        p = self.local_progress.setdefault(path, {})
+        p.update(watched=False, pos=0, updated=time.time())
+        self.resume.pop(path, None)
+        self.save()
+        self.listener.library_changed()
+        return ""
+
+    def send_local_watched(self, series: str, season) -> int:
+        """After a show on this PC is linked: send the episodes already watched here to AniList / Trakt."""
+        key = show_key(series, season)
+        done = sorted((f for f in self.local_files if f.get("series") and show_key(f["series"], f["season"]) == key
+                       and (self.local_progress.get(f["path"]) or {}).get("watched")), key=lambda f: f["episode"])
+        for f in done:
+            self._watched_by_title(Path(f["path"]).as_uri(), f["title"])
+        return len(done)
+
+    def linked_to(self, series: str, season) -> str:
+        """Where a show's watched episodes go: "AniList: <title>", "Trakt: <title>" or "" (not linked)."""
+        key = show_key(series, season)
+        if key in self.trakt_map:
+            return "Trakt: " + (self.trakt_map[key].get("title") or series)
+        mid = self.map.get(key)
+        if mid:
+            return "AniList: " + (title_of((self.entries.get(mid) or {}).get("media") or {}) or f"#{mid}")
+        return ""
+
     def local_progress_event(self, path: str, pos: float, duration: float, player: str):
         p = self.local_progress.setdefault(path, {})
         if p.get("watched") and pos < (duration or 1) * 0.5:
@@ -653,6 +802,23 @@ class Library:
         """done(url, message): the exact aniplus page for an episode. Re-reads the show page when the
         episode isn't known yet (new weekly episode). Unknown shows open the aniplus search."""
         sh = self.shows.get(str(media_id))
+        if not sh and self.relink_shows():
+            self.save()
+            sh = self.shows.get(str(media_id))
+        guess = None if sh else self._aniplus_guess(media_id)
+        if guess:  # another season of this series was opened: its page names this season's aniplus page
+            def learned_guess(_info):
+                rec = self.aniplus.get(str(guess)) or {}
+                if rec and not rec.get("media_id"):
+                    rec["media_id"] = media_id  # the franchise's season numbers say it is this entry
+                    self._link(rec)
+                    self.save()
+                if str(media_id) in self.shows:
+                    self.watch_link(media_id, episode, done)
+                else:
+                    done(self.episode_url(media_id, episode), "Opened the aniplus search.")
+            self.learn_url(f"{aniplus.BASE}/anime/{guess}", learned_guess)
+            return
         if not sh:
             done(self.episode_url(media_id, episode),
                  "Opened the aniplus search - open the show once, and Watch next goes straight to the "
@@ -671,6 +837,21 @@ class Library:
             else:
                 done(show_url, f"Episode {episode} isn't on aniplus yet - opened the show page.")
         self.learn_url(show_url, learned)
+
+    def _aniplus_guess(self, media_id: int) -> int | None:
+        """aniplus anime id for an AniList entry whose aniplus page wasn't read yet, taken from the season
+        list of another season of the same franchise that was read."""
+        groups = self.groups()
+        season = self._season_numbers(groups).get(media_id)
+        group = next((g for g in groups if media_id in [i["id"] for i in g["items"] + g["missing"]]), None)
+        if not season or not group:
+            return None
+        ids = {i["id"] for i in group["items"] + group["missing"]}
+        for rec in self.aniplus.values():
+            other = rec.get("seasons", {}).get(str(season))
+            if rec.get("media_id") in ids and other and not (self.aniplus.get(str(other)) or {}).get("media_id"):
+                return int(other)
+        return None
 
     def _mark(self, media_id: int, episode: int, label: str) -> str:
         e = self.entries.get(media_id)
@@ -777,6 +958,11 @@ class Library:
             if mid and ep is not None and Path(out_path).exists():
                 out.setdefault(mid, {})[ep] = out_path
         return out
+
+
+def _norm(s) -> str:
+    """Lower case, punctuation as spaces: "Slime Datta Ken: 4th Season" -> "slime datta ken 4th season"."""
+    return re.sub(r"\s+", " ", re.sub(r"[^\w]+", " ", (s or "").lower())).strip()
 
 
 def _season_score(names: list[str], season: int) -> int:

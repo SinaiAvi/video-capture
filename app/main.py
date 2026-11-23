@@ -107,8 +107,24 @@ def _hand_over_link(argv: list[str]) -> bool:
         return False  # not running: this process starts the app and signs in itself
 
 
+def _already_running() -> bool:
+    """Another copy is running (it owns the extension's port): ask it to show its window and exit.
+    Two copies would each save library.json and undo each other's changes."""
+    import urllib.request
+    from capture_server import PORT
+    try:
+        urllib.request.urlopen(urllib.request.Request(
+            f"http://127.0.0.1:{PORT}/show", data=b"{}", headers={"Content-Type": "application/json"}),
+            timeout=3).read()
+        return True
+    except OSError:
+        return False
+
+
 def main():
     if _hand_over_link(sys.argv):
+        return
+    if "--self-test" not in sys.argv and _already_running():
         return
     prepare_data_dir()
     logs.setup(DATA_DIR / "logs")

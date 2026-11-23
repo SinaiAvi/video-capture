@@ -50,7 +50,9 @@ def parse_episode(html: str) -> dict:
 
 
 def parse_show(html: str, anime_id: int) -> dict:
-    """{anime_id, anilist_id, season, name, episodes: {number: url}, seasons: {season: anime_id}}"""
+    """{anime_id, anilist_id, mal_id, season, name, group, episodes: {number: url}, seasons: {season: anime_id}}
+    anilist_id / mal_id are often null on aniplus (e.g. all "Tensei shitara Slime Datta Ken" seasons),
+    so the library also matches by name + season number (library.Library._resolve)."""
     d = page_data(html)
     episodes = {}
     for m in re.finditer(r'\{"episode_id":(\d+),[^{}]*?"anime_id":(\d+)[^{}]*?"episodeNumber":(\d+)', d):
@@ -63,7 +65,9 @@ def parse_show(html: str, anime_id: int) -> dict:
     return {
         "anime_id": anime_id,
         "anilist_id": _int(r'"anilistId":(\d+)', d),
+        "mal_id": _int(r'"malId":(\d+)', d),
         "season": season,
+        "group": (re.search(r'"groupName":"([^"]*)"', d) or [None, None])[1],
         "name": (re.search(r'"englishName":"([^"]*)"', d) or [None, None])[1],
         "episodes": episodes,
         "seasons": seasons,

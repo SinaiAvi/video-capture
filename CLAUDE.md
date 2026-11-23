@@ -15,8 +15,28 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
    Planned · Completed · Paused · Dropped · All.
    - AniList list grouped by franchise (`franchise.py`, same rules as the phone's `FranchiseResolver.kt`):
      seasons in watch order, "Not on your list: … → Mark as watched…", next/announced season → "Add to list".
-   - Watch next → exact aniplus episode page; +1/−1/Set progress/Add show; Play downloaded.
-   - Unmatched shows → "Match…" (AniList results + "Search Trakt"); matches remembered (`map`, `trakt_map`).
+   - Watch next → exact aniplus episode page; +1/−1 (text only, no icon)/Set progress/Add show (switches to
+     the show's status view and selects it); Play downloaded.
+   - **How Watch next finds links**: extension `tabs.onUpdated` → `POST /visited` (also every capture) →
+     `Library.note_page` → `learn_url` reads the public `/episode/<id>` + `/anime/<id>` pages and every other
+     season in the show's `seasons` list → `Library.aniplus` (by aniplus anime id, linked or not) →
+     `_link`/`_resolve` → `shows` (AniList id → episode links) + `episode_ids`. aniplus's `anilistId`/`malId`
+     are often **null** (all Slime seasons): then linked by MAL id, by a linked sibling season + franchise
+     season number, or by romaji name + season (`_best_by_name`; ties → no link). Unlinked shows are relinked
+     after each sync/franchise refresh. Season numbers are trusted only from fetched franchise nodes.
+     `watch_link` also guesses an unread season from a read sibling's `seasons` list; last resort = aniplus
+     search (`search_name`, verified working; the search page renders client-side, so it can't be read by code).
+     At start, aniplus pages of old captures not yet known are re-read (max 5).
+   - Folds remembered in `library.json` `ui.fold` (keys `al|<group id>`, `local|show|<name>`,
+     `local|continue`, `local|movies`, `trakt|next`, `trakt|done`); defaults: Watching open, other AniList
+     groups with >4 rows folded, local shows folded. Expand all / Collapse all. Column widths per view in
+     `ui.columns` (only after the user drags; else fit to text; header right-click → "Fit columns"). Every cell
+     has its full text as a tooltip.
+   - Toolbar per view (`VIEW_ACTIONS`): On this PC = Play/Resume (a show → its next unwatched ep), Play from
+     start, Mark watched (→ AniList/Trakt if linked), Mark unwatched, Open folder, Link show… (MatchDialog,
+     searches the parsed name; then `send_local_watched`). Double-click/Enter (`itemActivated`) plays.
+     Trakt view = "Up next" / "Up to date" groups, Open on Trakt.
+   - Unmatched shows → "Link…" (AniList results + "Search Trakt"); links remembered (`map`, `trakt_map`).
 3. **Watched detection, automatic**
    - aniplus in the browser: `extension/hook.js` (MAIN world) reports a video ≥5 min played to 85% →
      `relay.js` → `background.js` → `POST /watched` → `Library.watched()`. aniplus episode pages carry
@@ -65,7 +85,8 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
   shortcuts point there. Update = stop `VideoCapture` process (closing only hides to tray!), then
   `robocopy "dist\Video Capture" "%LOCALAPPDATA%\Programs\Video Capture" /MIR`, start the exe.
 - Extension: loaded unpacked in the browser (user reloads it after changes; current version **1.4.0**).
-- Gotcha: closing the window minimizes to tray; multiple copies → "Port 9614 is busy".
+- Gotcha: closing the window minimizes to tray. Starting the exe again now sends `POST /show` to the running
+  copy and exits (several copies used to run at once and overwrite each other's `library.json`).
 
 ## Known limits / to-do ideas
 - Netflix + real VLC tracking need a real-world test; Netflix DOM/state selectors may change.

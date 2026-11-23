@@ -209,6 +209,86 @@ lib.token = "expired"
 lib.sync()
 check("expired token signs out", wait(lib, lambda: not lib.signed_in) and "expired" in lib.error)
 
+print("\n--- aniplus pages without anilistId (e.g. all Slime seasons): linked by name + season")
+SLIME = {  # aniplus show -> (season, name, episodes {n: episode id})
+    495: (1, "Tensei shitara Slime Datta Ken", {1: 7001, 2: 7002}),
+    498: (2, "Tensei shitara Slime Datta Ken 2nd Season", {1: 7101}),
+    834: (3, "Tensei shitara Slime Datta Ken 3rd Season", {1: 7201}),
+    1723: (4, "Tensei shitara Slime Datta Ken 4th Season", {1: 23157, 2: 23270, 3: 23300}),
+}
+
+
+def slime_show(anime_id):
+    season, name, eps = SLIME[anime_id]
+    return {"anime_id": anime_id, "anilist_id": None, "mal_id": None, "season": season, "name": name,
+            "group": "Tensei shitara Slime Datta Ken",
+            "episodes": {n: f"https://aniplus.co/episode/{e}" for n, e in eps.items()},
+            "seasons": {s: a for a, (s, _n, _e) in SLIME.items()}}
+
+
+def slime_episode(url):
+    eid = int(url.rsplit("/", 1)[1])
+    for a, (_s, name, eps) in SLIME.items():
+        for n, e in eps.items():
+            if e == eid:
+                return {"episode_id": eid, "anime_id": a, "episode": n, "anilist_id": None, "mal_id": None,
+                        "name": name}
+    raise OSError("not found")
+
+
+def sm(mid, romaji, english, eps, year):
+    return {"id": mid, "title": {"romaji": romaji, "english": english}, "synonyms": [], "episodes": eps,
+            "format": "TV", "seasonYear": year}
+
+
+SDIR = DATA / "slime"
+SDIR.mkdir()
+slib = Library(SDIR, listener=Listener(), api_factory=FakeAniList)
+smedia = {101280: sm(101280, "Tensei Shitara Slime Datta Ken", "That Time I Got Reincarnated as a Slime", 24, 2018),
+          108511: sm(108511, "Tensei Shitara Slime Datta Ken 2nd Season", "Slime Season 2", 12, 2021),
+          116742: sm(116742, "Tensei Shitara Slime Datta Ken 2nd Season Part 2", "Slime Season 2 Part 2", 12, 2021),
+          156822: sm(156822, "Tensei Shitara Slime Datta Ken 3rd Season", "Slime Season 3", 24, 2024),
+          182205: sm(182205, "Tensei Shitara Slime Datta Ken 4th Season Part 1 & 2",
+                     "That Time I Got Reincarnated as a Slime Season 4", 24, 2026)}
+for mid, m in smedia.items():
+    slib.entries[mid] = {"id": mid, "mediaId": mid, "status": "CURRENT" if mid == 182205 else "COMPLETED",
+                         "progress": 1 if mid == 182205 else m["episodes"], "media": m}
+order = sorted(smedia)
+order = [101280, 108511, 116742, 156822, 182205]
+slib.franchise = {str(mid): {"id": mid, "format": "TV", "status": "FINISHED", "episodes": smedia[mid]["episodes"],
+                             "title": smedia[mid]["title"], "startDate": {"year": smedia[mid]["seasonYear"],
+                                                                          "month": i + 1},
+                             "relations": ([["PREQUEL", order[i - 1], "TV"]] if i else []) +
+                                          ([["SEQUEL", order[i + 1], "TV"]] if i + 1 < len(order) else []),
+                             "fetched": time.time()} for i, mid in enumerate(order)}
+library.aniplus.show_info, library.aniplus.episode_info = slime_show, slime_episode
+slib.note_page("https://aniplus.co/episode/23157", "")
+check("visited episode page: whole series read, season 4 linked by name",
+      wait(slib, lambda: slib.shows.get("182205", {}).get("anime_id") == 1723))
+check("every aniplus season linked to the right AniList entry (Part 2 not confused with season 2)",
+      {k: v.get("media_id") for k, v in slib.aniplus.items()} ==
+      {"1723": 182205, "495": 101280, "498": 108511, "834": 156822})
+links = []
+slib.watch_link(182205, 2, lambda u, m: links.append(u))
+check("Watch next opens the exact episode, not the aniplus search", links == ["https://aniplus.co/episode/23270"])
+slib.watched("https://aniplus.co/episode/23270", "x")
+check("watched episode marked even though aniplus has no anilistId",
+      wait(slib, lambda: slib.entries[182205]["progress"] == 2))
+# read before the list was known -> linked later (after the next sync)
+s2 = SDIR / "later"
+s2.mkdir()
+lib_later = Library(s2, listener=Listener(), api_factory=FakeAniList)
+lib_later._store_show(slime_show(1723))
+check("not linked while the list is unknown", not lib_later.shows and lib_later.aniplus["1723"].get("media_id") is None)
+lib_later.entries = {k: dict(v) for k, v in slib.entries.items()}
+lib_later.relink_shows()
+check("linked once the list is there", lib_later.shows.get("182205", {}).get("anime_id") == 1723)
+check("aniplus links survive a restart", Library(s2, api_factory=FakeAniList).aniplus["1723"]["media_id"] == 182205
+      if lib_later.save() is None else False)
+check("two equally good guesses: no link (better than a wrong one)",
+      slib._best_by_name({"anime_id": 9, "name": "Tensei", "season": 9}, list(smedia), {}) is None)
+library.aniplus.show_info, library.aniplus.episode_info = fake_show_info, fake_episode_info
+
 print("\n--- real AniList (needs internet; skipped when offline)")
 try:
     live = anilist.AniList().search("Frieren", 3)
@@ -226,6 +306,9 @@ try:
     check("real aniplus show page readable (Frieren S2 = AniList 182255, episodes, seasons)",
           real["anilist_id"] == 182255 and len(real["episodes"]) >= 10 and real["seasons"].get(1) == 395,
           f"{len(real['episodes'])} episodes")
+    s4 = real_site.parse_show(real_site.fetch("https://aniplus.co/anime/1723"), 1723)
+    check("real Slime S4 page: no anilistId, but name, group and season 4 (what the name match uses)",
+          s4["season"] == 4 and "Slime" in (s4["group"] or "") and s4["seasons"].get(1) == 495, str(s4["name"]))
 except OSError:
     print("  SKIP  offline")
 
@@ -257,6 +340,7 @@ check("other sites' visits refused", post("/visited", {"pageUrl": "https://bank.
                                           "chrome-extension://abc") == 400)
 evs = [srv.events.get_nowait() for _ in range(srv.events.qsize())]
 check("events queued for the window", [e["type"] for e in evs] == ["watched", "anilist-auth", "visited"])
+check("a second app copy can ask this one to show its window", post("/show", {}) == 200)
 srv.stop()
 check("token read from the sign-in link",
       anilist.token_from_redirect("animetracker://anilist-auth#access_token=abc.def&token_type=Bearer") == "abc.def")
@@ -279,6 +363,7 @@ print("\n--- Library page")
 from PySide6.QtWidgets import QApplication  # noqa: E402
 app = QApplication.instance() or QApplication(sys.argv)
 import gui  # noqa: E402
+import library_page  # noqa: E402
 gdir = WORK / "library_gui"
 shutil.rmtree(gdir, ignore_errors=True)
 gdir.mkdir()
@@ -314,6 +399,47 @@ check("+1 button", w.lib.entries[mid]["progress"] == before + 1)
 shots = WORK / "shots"
 shots.mkdir(exist_ok=True)
 w.grab().save(str(shots / "library.png"))
+
+print("\n--- Library page: folds, columns, toolbar")
+from PySide6.QtCore import Qt  # noqa: E402
+check("−1 / +1 show the sign once (text, no icon)",
+      all(page.action_buttons[k].toolButtonStyle() == Qt.ToolButtonTextOnly and page.action_buttons[k].icon().isNull()
+          for k in ("minus", "plus")))
+page.set_filter("ALL")
+top = page.tree.topLevelItem(0)
+key = top.data(0, library_page.GROUP_ROLE)
+top.setExpanded(False)
+page.refresh()
+again = next(r for r in page._all_rows() if r.data(0, library_page.GROUP_ROLE) == key)
+check("folded group stays folded after a refresh", not again.isExpanded())
+page.fold_all(True)
+check("Expand all opens every group", all(page.tree.topLevelItem(i).isExpanded()
+                                          for i in range(page.tree.topLevelItemCount())))
+page.fold_all(False)
+check("Collapse all folds every group", not any(page.tree.topLevelItem(i).isExpanded()
+                                                for i in range(page.tree.topLevelItemCount())))
+page.tree.header().resizeSection(4, 333)  # like a user dragging the column edge
+page._save_later.timeout.emit()
+saved = Library(w.lib.data_dir, api_factory=FakeAniList).ui
+check("folds and column widths saved in library.json",
+      saved.get("fold", {}).get(key) is False and saved.get("columns", {}).get("anilist", [0, 0, 0, 0])[3] == 333,
+      str(saved))
+w.lib.ui["fold"].pop(key)
+w.lib.ui.pop("columns")
+page.refresh()
+check("unsized columns fit their header text", all(page.tree.columnWidth(i) >= 80 for i in range(1, 5)))
+row = next(r for r in page._all_rows() if r.data(0, library_page.MID_ROLE))
+check("every cell has its full text as a tooltip", all(row.toolTip(c) for c in range(5) if row.text(c)))
+page.add_to_list(CATALOG[5])
+check("Add show: switches to Planned and selects the new show",
+      page.filter == "PLANNING" and page.current_id() == 5)
+for theme_name in ("dark", "light"):
+    w.m.settings["theme"] = theme_name
+    w.apply_theme()
+    page.set_filter("ALL")
+    page.fold_all(True)
+    app.processEvents()
+    w.grab().save(str(shots / f"library_{theme_name}.png"))
 w.show_page("finished")
 w.show_page("captured")
 check("other pages still work", w.page == "captured")

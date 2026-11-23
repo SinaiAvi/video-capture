@@ -2,6 +2,7 @@
 progress bars, tray icon and notifications. All logic lives in manager.Manager."""
 
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -173,6 +174,16 @@ class MainWindow(QMainWindow):
         self._build()
         self.apply_theme()
         self.m.start()
+        # catch up on aniplus pages of earlier captures/downloads whose show isn't known yet (e.g. pages
+        # read by an older version that dropped shows without an AniList id on aniplus)
+        unknown = []
+        for it in reversed(self.m.items):
+            url = it.get("pageUrl") or ""
+            m = re.match(r"^https://(?:www\.)?aniplus\.co/episode/(\d+)", url)
+            if m and m.group(1) not in self.lib.episode_ids and url not in unknown:
+                unknown.append(url)
+        for url in unknown[:5]:
+            self.lib.learn_url(url)
         self._update_counts()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
@@ -583,7 +594,9 @@ class MainWindow(QMainWindow):
             except _q.Empty:
                 return
             log.info("event from local server: %s", ev["type"])
-            if ev["type"] == "anilist-auth":
+            if ev["type"] == "show":  # the user started the app again: show this copy
+                self.show_window()
+            elif ev["type"] == "anilist-auth":
                 token = anilist.token_from_redirect(ev["url"])
                 log.info("AniList sign-in link received (token %s)", "found" if token else "MISSING")
                 if token:

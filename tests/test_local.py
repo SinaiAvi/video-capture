@@ -138,6 +138,62 @@ app.processEvents()
 tops = [win.library_page.tree.topLevelItem(i).text(0) for i in range(win.library_page.tree.topLevelItemCount())]
 check("continue watching, shows and movies listed", tops == ["Continue watching", "Smallville", "Movies (1)"], tops)
 check("folder bar shown", not win.library_page.folder_bar.isHidden())
+
+print("\n--- On this PC: playing and marking")
+import library_page as LP  # noqa: E402
+page = win.library_page
+played = []
+win.play_file = lambda path, mid=None, ep=None, url="", title="": played.append((path, mid, ep, title))
+vis = {k for k, b in page.action_buttons.items() if not b.isHidden()}
+check("local toolbar: Play, Play from start, Mark watched/unwatched, Open folder, Link show",
+      vis == LP.VIEW_ACTIONS["local"], str(vis))
+show = next(page.tree.topLevelItem(i) for i in range(page.tree.topLevelItemCount())
+            if page.tree.topLevelItem(i).text(0) == "Smallville")
+check("show groups start folded", not show.isExpanded())
+show.setSelected(True)
+page._update_actions()
+check("show selected: Play targets its next unwatched episode",
+      page.action_buttons["lplay"].isEnabled() and page.action_buttons["lplay"].text() == "Play S01E01",
+      page.action_buttons["lplay"].text())
+page.do("lplay")
+check("Play on a show plays that episode", played and played[-1][0] == e1, str(played[-1:]))
+show = next(r for r in page._all_rows() if r.data(0, LP.GROUP_ROLE) == "local|show|Smallville")
+show.setExpanded(True)
+ep1 = show.child(0)
+page.tree.clearSelection()
+ep1.setSelected(True)
+page.tree.itemActivated.emit(ep1, 0)  # double-click / Enter
+check("double-click / Enter on a video plays it", played[-1][0] == e1)
+page.do("lstart")
+check("Play from start forgets the position", played[-1][0] == e1 and not win.lib.resume.get(e1))
+win.lib.trakt_token, win.lib.trakt_user = {"access_token": "t", "created_at": time.time(), "expires_in": 9e9}, {"name": "t"}
+win.lib.trakt_factory = FakeTrakt
+win.lib.trakt_map[show_key("Smallville", 1)] = {"kind": "show", "trakt": 78, "imdb": None, "title": "Smallville"}
+page.tree.clearSelection()
+sel = next(r for r in page._all_rows() if (r.data(0, LP.ACTION_ROLE) or [None, None])[1] == e1)
+sel.setSelected(True)
+page.do("lwatched")
+t0 = time.time()
+while time.time() - t0 < 3 and (78, 1, 1) not in FakeTrakt.marks:
+    win.lib.poll()
+    time.sleep(0.02)
+check("Mark watched: file watched + sent to the linked Trakt show",
+      win.lib.progress_of(e1).get("watched") and (78, 1, 1) in FakeTrakt.marks)
+sel = next(r for r in page._all_rows() if (r.data(0, LP.ACTION_ROLE) or [None, None])[1] == e1)
+check("show stays open after the refresh and the video stays selected", sel.parent().isExpanded() and sel.isSelected())
+check("Mark unwatched offered for a watched video", page.action_buttons["lunwatched"].isEnabled())
+page.do("lunwatched")
+check("Mark unwatched", not win.lib.progress_of(e1).get("watched"))
+check("show linked: shown in the list", win.lib.linked_to("Smallville", 1) == "Trakt: Smallville")
+win.lib.local_progress[e2] = {"watched": True, "pos": 2400, "dur": 2400}
+win.lib.trakt_map.pop(show_key("Smallville", 1))
+win.lib.trakt_map[show_key("Smallville", 1)] = {"kind": "show", "trakt": 79, "imdb": None, "title": "Smallville"}
+check("linking a show sends episodes already watched on this PC",
+      win.lib.send_local_watched("Smallville", 1) == 1 and {"kind": "show", "trakt": 79, "season": 1, "episode": 2}
+      in win.lib.trakt_pending + [m for m in [{"kind": "show", "trakt": t, "season": s, "episode": e}
+                                               for t, s, e in FakeTrakt.marks]])
+check("folded/open state remembered for the next start",
+      win.lib.ui.get("fold", {}).get("local|show|Smallville") is True)
 win.watcher.windows = lambda: []  # the real windows are not part of the test
 win.close()
 finish()

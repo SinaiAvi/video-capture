@@ -15,12 +15,40 @@ from PySide6.QtWidgets import (QApplication, QAbstractItemView, QButtonGroup, QD
 import anilist
 import theme
 from anilist import STATUS_LABEL, title_of
+from library import show_key
 
 MID_ROLE = Qt.UserRole
 GROUP_ROLE = Qt.UserRole + 1
 ACTION_ROLE = Qt.UserRole + 2
-FILTERS = [("LOCAL", "On this PC"), ("TRAKT", "TV & Movies"), ("CURRENT", "Watching"), ("PLANNING", "Planned"), ("COMPLETED", "Completed"), ("PAUSED", "Paused"),
+OPEN_ROLE = Qt.UserRole + 3   # a group's default fold state (until the user opens/folds it)
+FILTERS = [("LOCAL", "On this PC"), ("TRAKT", "TV && Movies"), ("CURRENT", "Watching"), ("PLANNING", "Planned"), ("COMPLETED", "Completed"), ("PAUSED", "Paused"),
            ("DROPPED", "Dropped"), ("ALL", "All")]
+# column titles per view (same 5 columns, different meaning)
+HEADERS = {"anilist": ["Title", "Progress", "Status", "Downloaded", "Next"],
+           "local": ["Title", "Watched", "Player · linked to", "Size", "Next"],
+           "trakt": ["Title", "Episodes", "Status", "Last watched", "Next up"]}
+# toolbar buttons: key, text, icon ("" = text only), tooltip
+ACTIONS = [
+    ("next", "Watch next", "globe", "Open the next episode on aniplus (or play it if downloaded)"),
+    ("play", "Play downloaded", "play", "Play the next downloaded episode in the built-in player"),
+    ("minus", "−1", "", "One episode less"),
+    ("plus", "+1", "", "One more episode watched"),
+    ("set", "Set progress…", "edit", "Type the last episode you watched, or change the status"),
+    ("lplay", "Play", "play", "Play the selected video in the built-in player (continues where you stopped). "
+                              "For a show: its next unwatched episode."),
+    ("lstart", "Play from start", "prev", "Play the selected video from the beginning"),
+    ("lwatched", "Mark watched", "check", "Mark as watched (also on AniList / Trakt when the show is linked)"),
+    ("lunwatched", "Mark unwatched", "clear", "Forget that this video was watched"),
+    ("lfolder", "Open folder", "folder", "Show the file in Explorer"),
+    ("lmatch", "Link show…", "link", "Link this show to AniList (anime) or Trakt (TV) once, so what you watch "
+                                    "here is marked there too"),
+    ("topen", "Open on Trakt", "globe", "Open the show on trakt.tv"),
+    ("add", "Add show…", "add", "Search AniList and add a show to your list"),
+]
+VIEW_ACTIONS = {"anilist": {"next", "play", "minus", "plus", "set", "add"},
+                "local": {"lplay", "lstart", "lwatched", "lunwatched", "lfolder", "lmatch"},
+                "trakt": {"topen"}}
+BIG_GROUP = 4  # AniList groups with more rows than this start folded (except in Watching)
 
 
 class LibraryPage(QWidget):
@@ -118,48 +146,62 @@ class LibraryPage(QWidget):
         actions = QHBoxLayout()
         actions.setSpacing(2)
         self.action_buttons = {}
-        for key, label, ic, tip in [
-            ("next", "Watch next", "globe", "Open the next episode on aniplus (or play it if downloaded)"),
-            ("play", "Play downloaded", "play", "Play the next downloaded episode in the built-in player"),
-            ("minus", "−1", "minus", "One episode less"),
-            ("plus", "+1", "add", "One more episode watched"),
-            ("set", "Set progress…", "edit", "Type the last episode you watched, or change the status"),
-            ("add", "Add show…", "add", "Search AniList and add a show to your list"),
-        ]:
+        for key, label, ic, tip in ACTIONS:
             b = QToolButton()
             b.setObjectName("action")
             b.setText(label)
             b.setToolTip(tip)
-            b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+            # −1 / +1 are clear as text alone (an extra minus/plus icon showed the sign twice)
+            b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon if ic else Qt.ToolButtonTextOnly)
             b.setCursor(Qt.PointingHandCursor)
             b.clicked.connect(lambda _=False, k=key: self.do(k))
             b.icon_name = ic
             actions.addWidget(b)
             self.action_buttons[key] = b
         actions.addStretch()
+        self.fold_buttons = {}
+        for key, label, ic, tip in (("expand", "Expand all", "down", "Open every group"),
+                                    ("collapse", "Collapse all", "up", "Fold every group to one line")):
+            b = QToolButton()
+            b.setObjectName("action")
+            b.setText(label)
+            b.setToolTip(tip)
+            b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda _=False, k=key: self.fold_all(k == "expand"))
+            b.icon_name = ic
+            actions.addWidget(b)
+            self.fold_buttons[key] = b
         v.addLayout(actions)
 
         self.tree = QTreeWidget()
         self.tree.setColumnCount(5)
-        self.tree.setHeaderLabels(["Title", "Progress", "Status", "Downloaded", "Next"])
+        self.tree.setHeaderLabels(HEADERS["anilist"])
         self.tree.setRootIsDecorated(True)
         self.tree.setIndentation(16)
         self.tree.setUniformRowHeights(True)
         self.tree.setAllColumnsShowFocus(True)
         self.tree.setSelectionMode(QAbstractItemView.SingleSelection)
         self.tree.setSortingEnabled(False)
+        self.tree.setExpandsOnDoubleClick(False)  # handled in _activated (also for Enter)
+        self.tree.setTextElideMode(Qt.ElideMiddle)
         hdr = self.tree.header()
+        hdr.setStretchLastSection(False)
         hdr.setSectionResizeMode(QHeaderView.Interactive)
-        for i, wdt in enumerate([360, 90, 100, 120, 200]):
-            self.tree.setColumnWidth(i, wdt)
-        hdr.setSectionResizeMode(0, QHeaderView.Stretch)
-        self.tree.itemDoubleClicked.connect(self._double_click)
-        self.collapsed: set = set()  # groups the user folded (all start open)
-        self.opened: set = set()     # "On this PC" shows the user opened (they start folded)
-        self.tree.itemCollapsed.connect(lambda it: (self.collapsed.add(it.data(0, GROUP_ROLE)),
-                                                    self.opened.discard(it.data(0, GROUP_ROLE))))
-        self.tree.itemExpanded.connect(lambda it: (self.collapsed.discard(it.data(0, GROUP_ROLE)),
-                                                   self.opened.add(it.data(0, GROUP_ROLE))))
+        hdr.setSectionResizeMode(0, QHeaderView.Stretch)  # the title takes the room the others leave
+        hdr.setMinimumSectionSize(60)
+        hdr.sectionResized.connect(self._column_resized)
+        hdr.setContextMenuPolicy(Qt.CustomContextMenu)
+        hdr.customContextMenuRequested.connect(self._header_menu)
+        self._sizing = False      # True while the page sets widths itself (not a user drag)
+        self._filling = False     # True while the tree is rebuilt (folds then aren't user choices)
+        self._view = None
+        self.tree.itemActivated.connect(self._activated)  # double-click or Enter
+        self.tree.itemCollapsed.connect(lambda it: self._folded(it, False))
+        self.tree.itemExpanded.connect(lambda it: self._folded(it, True))
+        self._save_later = QTimer(self)
+        self._save_later.setSingleShot(True)
+        self._save_later.timeout.connect(lambda: self.w.lib.save())
         self.tree.itemSelectionChanged.connect(self._update_actions)
         self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._menu)
@@ -179,8 +221,9 @@ class LibraryPage(QWidget):
     # ------------------------------------------------------------------ look
     def recolor(self):
         c = self.w.colors
-        for b in self.action_buttons.values():
-            b.setIcon(theme.icon(b.icon_name, c["text"], 18))
+        for b in list(self.action_buttons.values()) + list(self.fold_buttons.values()):
+            if b.icon_name:
+                b.setIcon(theme.icon(b.icon_name, c["text"], 18))
         self.setStyleSheet(f"""
             QFrame#card {{ background: {c['surface']}; border: 1px solid {c['border']}; border-radius: 10px; }}
             QPushButton#chip {{ background: {c['surface2']}; border: 1px solid {c['border']}; border-radius: 14px;
@@ -196,22 +239,134 @@ class LibraryPage(QWidget):
         order, plus smart rows for seasons that aren't on the list."""
         self._update_account()
         self._update_unmatched()
-        lib = self.w.lib
-        selected = self.current_id()
-        downloaded = lib.downloaded(self.w.m.items)
         text = self.search.text().strip().lower()
+        view = {"LOCAL": "local", "TRAKT": "trakt"}.get(self.filter, "anilist")
+        keep = self._row_key(self.tree.selectedItems()[0]) if self.tree.selectedItems() else None
+        scroll = self.tree.verticalScrollBar().value()
+        self._filling = True
+        try:
+            self.tree.clear()
+            self._set_view(view)
+            self.folder_bar.setVisible(view == "local")
+            if view == "trakt":
+                self._fill_trakt(text)
+            elif view == "local":
+                self._fill_local(text)
+            else:
+                self._fill_anilist(text)
+            self._finish_rows(text, keep)
+        finally:
+            self._filling = False
+        self._fit_columns()
+        self.tree.verticalScrollBar().setValue(scroll)
+        self._update_actions()
+
+    # ------------------------------------------------------------------ folds, columns, selection
+    def _row_key(self, row):
+        if row is None:
+            return None
+        if row.data(0, MID_ROLE):
+            return ("m", row.data(0, MID_ROLE))
+        if row.data(0, GROUP_ROLE):
+            return ("g", row.data(0, GROUP_ROLE))
+        a = row.data(0, ACTION_ROLE)
+        return ("a", a[0], a[1]) if a and a[0] in ("play", "trakt") else None
+
+    def _all_rows(self):
+        for i in range(self.tree.topLevelItemCount()):
+            top = self.tree.topLevelItem(i)
+            yield top
+            for j in range(top.childCount()):
+                yield top.child(j)
+
+    def _finish_rows(self, text: str, keep):
+        """Folds (the user's choice, remembered in library.json, else the group's default), full-text
+        tooltips for every cell, and the selection from before the refresh."""
+        folds = self.w.lib.ui.get("fold", {})
+        for i in range(self.tree.topLevelItemCount()):
+            top = self.tree.topLevelItem(i)
+            key = top.data(0, GROUP_ROLE)
+            if top.childCount():
+                state = folds.get(key) if key else None
+                top.setExpanded(bool(text) or (state if state is not None else bool(top.data(0, OPEN_ROLE))))
+        selected = None
+        for row in self._all_rows():
+            for col in range(5):
+                if row.text(col) and not row.toolTip(col):
+                    row.setToolTip(col, row.text(col))
+            if keep and selected is None and self._row_key(row) == keep:
+                selected = row
+        if selected and selected.parent() and not selected.parent().isExpanded():
+            selected = selected.parent()  # selecting inside a folded group would open it again
+        if selected:
+            selected.setSelected(True)
+            self.tree.setCurrentItem(selected)
+
+    def _folded(self, row, expanded: bool):
+        if self._filling:
+            return
+        key = row.data(0, GROUP_ROLE)
+        if key:
+            self.w.lib.ui.setdefault("fold", {})[key] = expanded
+            self._save_later.start(800)
+
+    def fold_all(self, expand: bool):
+        for i in range(self.tree.topLevelItemCount()):
+            top = self.tree.topLevelItem(i)
+            if top.childCount():
+                top.setExpanded(expand)  # each change is remembered (_folded)
+
+    def _set_view(self, view: str):
+        if view == self._view:
+            return
+        self._view = view
+        self.tree.setHeaderLabels(HEADERS[view])
+        self._apply_saved_columns()
+
+    def _apply_saved_columns(self):
+        saved = self.w.lib.ui.get("columns", {}).get(self._view)
+        if saved:
+            self._sizing = True
+            for i, wdt in enumerate(saved[:4], start=1):
+                self.tree.setColumnWidth(i, max(60, int(wdt)))
+            self._sizing = False
+
+    def _fit_columns(self):
+        """Columns the user hasn't sized fit their text (header included), within reason; the title
+        column gets the rest. Cut-off text still shows in full as a tooltip."""
+        if self.w.lib.ui.get("columns", {}).get(self._view):
+            return
+        self._sizing = True
+        fm = self.tree.header().fontMetrics()
+        for i in range(1, 5):
+            self.tree.resizeColumnToContents(i)
+            head = fm.horizontalAdvance(self.tree.headerItem().text(i)) + 28
+            self.tree.setColumnWidth(i, min(300, max(80, head, self.tree.columnWidth(i) + 12)))
+        self._sizing = False
+
+    def _column_resized(self, index: int, _old: int, _new: int):
+        if self._sizing or self._filling or index == 0 or not self._view:
+            return
+        self.w.lib.ui.setdefault("columns", {})[self._view] = [self.tree.columnWidth(i) for i in range(1, 5)]
+        self._save_later.start(800)
+
+    def _header_menu(self, pos):
+        menu = QMenu(self)
+        menu.addAction("Fit columns to their text", self.reset_columns)
+        menu.exec(self.tree.header().mapToGlobal(pos))
+
+    def reset_columns(self):
+        self.w.lib.ui.get("columns", {}).pop(self._view, None)
+        self._fit_columns()
+        self._save_later.start(800)
+
+    # ------------------------------------------------------------------ AniList view
+    def _fill_anilist(self, text: str):
+        lib = self.w.lib
         c = self.w.colors
-        self.tree.clear()
+        downloaded = lib.downloaded(self.w.m.items)
+        selected = None
         groups = []
-        self.folder_bar.setVisible(self.filter == "LOCAL")
-        if self.filter == "TRAKT":
-            self._fill_trakt(text)
-            self._update_actions()
-            return
-        if self.filter == "LOCAL":
-            self._fill_local(text)
-            self._update_actions()
-            return
         for g in lib.groups():
             entries = [(it, lib.entries.get(it["id"]) or {}) for it in g["items"]]
             match = [(it, e) for it, e in entries if self._status_ok(e.get("status"))]
@@ -226,7 +381,7 @@ class LibraryPage(QWidget):
         groups.sort(key=lambda x: (x[0], x[1]))
         for _, _, g, match in groups:
             parent = QTreeWidgetItem([g["title"], f"{len(g['items'])} on list", "", "", ""])
-            parent.setData(0, GROUP_ROLE, g["id"])
+            parent.setData(0, GROUP_ROLE, f"al|{g['id']}")
             f = parent.font(0)
             f.setBold(True)
             parent.setFont(0, f)
@@ -258,13 +413,14 @@ class LibraryPage(QWidget):
                     row.setForeground(0, QColor(c["muted"]))
                     row.setForeground(4, QColor(c["accent"]))
                     parent.addChild(row)
-            parent.setExpanded(bool(text) or g["id"] not in self.collapsed)
+            # small groups start open; big ones (many seasons/movies) start folded, except in Watching
+            parent.setData(0, OPEN_ROLE, self.filter == "CURRENT" or parent.childCount() <= BIG_GROUP)
         if not lib.signed_in and not lib.entries:
             self.empty.setText("Sign in with AniList to see your list here - the same list as on your phone.")
         elif not groups:
-            self.empty.setText("Nothing here." if lib.entries else "Your AniList list is empty.")
+            self.empty.setText(f"Nothing matches '{text}' here." if text else
+                               "Nothing here." if lib.entries else "Your AniList list is empty.")
         self.empty.setVisible(not groups)
-        self._update_actions()
 
     def _status_ok(self, st) -> bool:
         return self.filter == "ALL" or st == self.filter or (self.filter == "CURRENT" and st == "REPEATING")
@@ -345,7 +501,8 @@ class LibraryPage(QWidget):
         self.unmatched_box.setVisible(bool(items))
         if not items:
             return
-        title = QLabel("<b>Match these aniplus shows to AniList</b> (once - after that, watched episodes are "
+        where = "AniList or Trakt" if self.w.lib.trakt_signed_in else "AniList"
+        title = QLabel(f"<b>Link these shows to {where}</b> (once - after that, episodes you watch are "
                        "marked automatically)")
         title.setWordWrap(True)
         lay.addWidget(title)
@@ -358,13 +515,14 @@ class LibraryPage(QWidget):
                 h.addWidget(QLabel(f"{u['series']}  ·  movie"), 1)
             else:
                 h.addWidget(QLabel(f"{u['series']}  ·  season {u['season']}  ·  watched ep {eps}"), 1)
-            b = QPushButton("Match…")
+            b = QPushButton("Link…")
             b.setCursor(Qt.PointingHandCursor)
             b.clicked.connect(lambda _=False, uu=u: self.match_dialog(uu["series"], uu["season"], uu.get("kind", "episode")))
             h.addWidget(b)
             lay.addWidget(row)
 
-    def _double_click(self, row, _col=0):
+    def _activated(self, row, _col=0):
+        """Double-click or Enter on a row."""
         action = row.data(0, ACTION_ROLE)
         lib = self.w.lib
         if action and action[0] == "earlier":
@@ -384,26 +542,89 @@ class LibraryPage(QWidget):
             self.w.status(f"Added {title_of(m)} to your list (Planned)")
         elif row.data(0, MID_ROLE):
             self.do("next")
-        else:
+        elif row.childCount():
             row.setExpanded(not row.isExpanded())
+
+    _double_click = _activated  # older name
 
     def current_id(self) -> int | None:
         rows = self.tree.selectedItems()
         return rows[0].data(0, MID_ROLE) if rows else None
 
+    def current_local(self) -> dict | None:
+        """The selected row in "On this PC": {"file": file dict} for a video, {"show": name, "files": [...]}
+        for a show group (its episodes in order)."""
+        rows = self.tree.selectedItems()
+        if not rows or self.filter != "LOCAL":
+            return None
+        row = rows[0]
+        a = row.data(0, ACTION_ROLE)
+        by_path = {f["path"]: f for f in self.w.lib.local_files}
+        if a and a[0] == "play" and a[1] in by_path:
+            return {"file": by_path[a[1]]}
+        key = row.data(0, GROUP_ROLE) or ""
+        if key.startswith("local|show|"):
+            name = key[len("local|show|"):]
+            files = sorted((f for f in self.w.lib.local_files if f["series"] == name),
+                           key=lambda f: (f["season"], f["episode"]))
+            return {"show": name, "files": files} if files else None
+        return None
+
+    def _local_target(self) -> dict | None:
+        """The video Play acts on: the selected one, or a show's next unwatched (or started) episode."""
+        sel = self.current_local()
+        if not sel:
+            return None
+        if "file" in sel:
+            return sel["file"]
+        prog = self.w.lib.progress_of
+        return next((f for f in sel["files"] if not prog(f["path"]).get("watched")), sel["files"][0])
+
     def _update_actions(self):
-        has = self.current_id() is not None
+        view = self._view or "anilist"
         for k, b in self.action_buttons.items():
-            b.setEnabled(k == "add" or has)
+            b.setVisible(k in VIEW_ACTIONS[view])
+        has = self.current_id() is not None
+        for k in ("next", "play", "minus", "plus", "set"):
+            self.action_buttons[k].setEnabled(has)
+        self.action_buttons["add"].setEnabled(True)
         if has:
             mid = self.current_id()
             dl = self.w.lib.downloaded(self.w.m.items).get(mid, {})
             self.action_buttons["play"].setEnabled(bool(dl))
+        sel = self.current_local()
+        target = self._local_target()
+        for k in ("lplay", "lstart", "lfolder", "lmatch"):
+            self.action_buttons[k].setEnabled(bool(sel))
+        pr = self.w.lib.progress_of(target["path"]) if target else {}
+        resume = target and (pr.get("pos") or 0) > 60 and not pr.get("watched")
+        self.action_buttons["lplay"].setText(
+            ("Resume" if resume else "Play") + (f" S{target['season']:02d}E{target['episode']:02d}"
+                                               if sel and "show" in sel and target.get("episode") else ""))
+        watched = bool(sel and "file" in sel and pr.get("watched"))
+        self.action_buttons["lwatched"].setEnabled(bool(sel and "file" in sel and not watched))
+        self.action_buttons["lunwatched"].setEnabled(watched)
+        self.action_buttons["lmatch"].setEnabled(bool(sel and self._local_series(sel)))
+        rows = self.tree.selectedItems()
+        a = rows[0].data(0, ACTION_ROLE) if rows else None
+        self.action_buttons["topen"].setEnabled(bool(a and a[0] == "trakt"))
 
     def set_filter(self, key: str):
         self.filter = key
         self.filter_buttons[key].setChecked(True)
         self.refresh()
+
+    def select_media(self, media_id: int):
+        for row in self._all_rows():
+            if row.data(0, MID_ROLE) == media_id:
+                if row.parent():
+                    row.parent().setExpanded(True)
+                self.tree.clearSelection()
+                row.setSelected(True)
+                self.tree.setCurrentItem(row)
+                self.tree.scrollToItem(row)
+                return True
+        return False
 
     # ------------------------------------------------------------------ actions
     def sign_in(self):
@@ -437,7 +658,16 @@ class LibraryPage(QWidget):
         if key == "add":
             d = MatchDialog(self, lib, "", None, title="Add a show to your list")
             if d.exec() and d.chosen:
-                lib.set_progress(d.chosen["id"], 0, "PLANNING", d.chosen)
+                self.add_to_list(d.chosen)
+            return
+        if key.startswith("l"):
+            self.do_local(key)
+            return
+        if key == "topen":
+            rows = self.tree.selectedItems()
+            a = rows[0].data(0, ACTION_ROLE) if rows else None
+            if a and a[0] == "trakt":
+                webbrowser.open(f"https://trakt.tv/shows/{a[1]}")
             return
         mid = self.current_id()
         if mid is None:
@@ -467,20 +697,78 @@ class LibraryPage(QWidget):
                                              "reach the end.")
                 lib.watch_link(mid, nxt, opened)
 
-    def _menu(self, pos):
-        if self.current_id() is None:
+    def add_to_list(self, media: dict):
+        """Add a show (Planned) and show it: the Planned view, the new row selected."""
+        lib = self.w.lib
+        on_list = media["id"] in lib.entries
+        if not on_list:
+            lib.set_progress(media["id"], 0, "PLANNING", media)
+        e = lib.entries.get(media["id"]) or {}
+        status = e.get("status") or "PLANNING"
+        self.set_filter(status if status in dict(FILTERS) else "ALL")
+        if not self.select_media(media["id"]):
+            self.set_filter("ALL")
+            self.select_media(media["id"])
+        where = STATUS_LABEL.get(status, status)
+        self.w.status((f"{title_of(media)} is already on your list ({where})" if on_list else
+                       f"Added {title_of(media)} to your list ({where})") + " - Watch next opens its next episode.")
+
+    def _local_series(self, sel: dict):
+        """(series, season) of the selected local video/show, or None for a movie."""
+        f = sel.get("file") or (sel.get("files") or [None])[0]
+        return (f["series"], f["season"]) if f and f.get("series") else None
+
+    def do_local(self, key: str):
+        lib = self.w.lib
+        sel = self.current_local()
+        if not sel:
+            self.w.status("Select a video (or a show) first.")
             return
+        f = self._local_target()
+        if key == "lplay":
+            self._play_local(f["path"], f["series"], f["season"], f["episode"], f["title"])
+        elif key == "lstart":
+            lib.resume.pop(f["path"], None)
+            p = lib.local_progress.get(f["path"])
+            if p:
+                p["pos"] = 0
+            self._play_local(f["path"], f["series"], f["season"], f["episode"], f["title"])
+        elif key == "lwatched":
+            msg = lib.local_mark(f["path"], True)
+            self.w.status(msg or f"Marked {f['title']} as watched")
+        elif key == "lunwatched":
+            lib.local_mark(f["path"], False)
+            self.w.status(f"{f['title']} is unwatched again (AniList/Trakt aren't changed)")
+        elif key == "lfolder":
+            import subprocess
+            subprocess.Popen(["explorer", "/select,", os.path.normpath(f["path"])])
+        elif key == "lmatch":
+            ser = self._local_series(sel)
+            if ser:
+                self.match_dialog(ser[0], ser[1])
+        self.refresh()
+
+    def _menu(self, pos):
+        row = self.tree.itemAt(pos)
+        if row is not None and not row.isSelected():
+            self.tree.clearSelection()
+            row.setSelected(True)
         menu = QMenu(self)
-        for key in ("next", "play", "plus", "minus", "set"):
+        view = self._view or "anilist"
+        keys = [k for k, *_ in ACTIONS if k in VIEW_ACTIONS[view] and k != "add"]
+        for key in keys:
             b = self.action_buttons[key]
             if b.isEnabled():
                 menu.addAction(b.icon(), b.text(), lambda k=key: self.do(k))
         mid = self.current_id()
-        m = (self.w.lib.entries.get(mid) or {}).get("media") or {}
-        menu.addSeparator()
-        menu.addAction("Open on AniList", lambda: webbrowser.open(f"https://anilist.co/anime/{mid}"))
-        if m:
-            menu.addAction("Search on aniplus", lambda: webbrowser.open(self.w.lib.episode_url(mid, 10 ** 6)))
+        if view == "anilist" and mid is not None:
+            m = (self.w.lib.entries.get(mid) or {}).get("media") or {}
+            menu.addSeparator()
+            menu.addAction("Open on AniList", lambda: webbrowser.open(f"https://anilist.co/anime/{mid}"))
+            if m:
+                menu.addAction("Search on aniplus", lambda: webbrowser.open(self.w.lib.episode_url(mid, 10 ** 6)))
+        if menu.isEmpty():
+            return
         menu.exec(self.tree.viewport().mapToGlobal(pos))
 
     def match_dialog(self, series: str, season, kind: str = "episode"):
@@ -488,10 +776,13 @@ class LibraryPage(QWidget):
         if d.exec() and d.chosen:
             if d.chosen.get("_trakt"):
                 self.w.lib.match_trakt(series, season, d.chosen)
-                self.w.status(f"Matched '{series}' to {d.chosen['title']} on Trakt")
+                self.w.status(f"Linked '{series}' to {d.chosen['title']} on Trakt")
             else:
                 self.w.lib.match(series, season, d.chosen)
-                self.w.status(f"Matched '{series}' season {season} to {title_of(d.chosen)}")
+                self.w.status(f"Linked '{series}' season {season} to {title_of(d.chosen)} on AniList")
+            sent = self.w.lib.send_local_watched(series, season)
+            if sent:
+                self.w.status(f"Linked '{series}' - {sent} episode(s) already watched on this PC were sent too")
 
     # ------------------------------------------------------------------ Trakt
     def trakt_button(self):
@@ -521,14 +812,13 @@ class LibraryPage(QWidget):
             lib.set_folders([x for x in lib.local_folders if x != f])
 
     def _fill_local(self, text: str):
-        import os
-        from library import show_key
         lib = self.w.lib
         c = self.w.colors
-        self.tree.clear()
         folders = lib.local_folders
         self.folder_label.setText("Folders: " + ("  ·  ".join(folders) if folders else
-                                                   "none yet - add the folders where your TV shows and movies are."))
+                                                   "none yet - add the folders where your TV shows and movies are.")
+                                  + ("<br><span style='color:%s'>Double-click a video (or select it and press Play) "
+                                     "to watch it in the built-in player.</span>" % c["muted"] if folders else ""))
         files = [f for f in lib.local_files if not text or text in f["title"].lower() or text in f["name"].lower()]
 
         def prog_text(path):
@@ -544,9 +834,11 @@ class LibraryPage(QWidget):
                                    _size(f["size"]), "Resume" if (pr.get("pos") or 0) > 60 and not pr.get("watched")
                                    else ("" if pr.get("watched") else "Play")])
             row.setData(0, ACTION_ROLE, ("play", f["path"], f["series"], f["season"], f["episode"], f["title"]))
-            row.setToolTip(0, f["path"])
+            row.setToolTip(0, f"{f['path']}\nDouble-click to play")
             if pr.get("watched"):
                 row.setForeground(1, QColor(c["success"]))
+            elif row.text(4):
+                row.setForeground(4, QColor(c["accent"]))
             return row
 
         by_path = {f["path"]: f for f in files}
@@ -554,10 +846,11 @@ class LibraryPage(QWidget):
         if cont:
             g = QTreeWidgetItem(["Continue watching", "", "", "", ""])
             g.setFont(0, _bold(g.font(0)))
+            g.setData(0, GROUP_ROLE, "local|continue")
+            g.setData(0, OPEN_ROLE, True)
             for f in cont[:10]:
                 g.addChild(file_row(f, f["title"]))
             self.tree.addTopLevelItem(g)
-            g.setExpanded(True)
         shows: dict[str, list] = {}
         movies = []
         for f in files:
@@ -567,33 +860,47 @@ class LibraryPage(QWidget):
             g = QTreeWidgetItem([name, f"{sum(1 for f in eps if lib.progress_of(f['path']).get('watched'))} / "
                                        f"{len(eps)} watched", "", "", ""])
             g.setFont(0, _bold(g.font(0)))
-            g.setData(0, GROUP_ROLE, "local|" + name)
-            where = ("AniList" if lib.map.get(show_key(name, eps[0]["season"])) else
-                     "Trakt" if lib.trakt_map.get(show_key(name, eps[0]["season"])) else "")
-            g.setText(2, f"→ {where}" if where else "")
+            g.setData(0, GROUP_ROLE, "local|show|" + name)
+            g.setData(0, OPEN_ROLE, False)  # shows start folded: one line each
+            linked = lib.linked_to(name, eps[0]["season"])
+            if linked:
+                g.setText(2, f"→ {linked}")
+            else:
+                g.setText(2, "not linked · Link show…")
+                g.setForeground(2, QColor(c["muted"]))
+                g.setToolTip(2, "Select the show and press 'Link show…' so episodes you watch here are marked on "
+                                "AniList or Trakt")
             nxt = next((f for f in eps if not lib.progress_of(f["path"]).get("watched")), None)
             if nxt:
                 g.setText(4, f"Next: S{nxt['season']:02d}E{nxt['episode']:02d}")
             for f in eps:
                 g.addChild(file_row(f, f"S{f['season']:02d}E{f['episode']:02d}  ·  {f['name']}"))
             self.tree.addTopLevelItem(g)
-            g.setExpanded("local|" + name in self.opened or bool(text))
         if movies:
             g = QTreeWidgetItem([f"Movies ({len(movies)})", "", "", "", ""])
             g.setFont(0, _bold(g.font(0)))
+            g.setData(0, GROUP_ROLE, "local|movies")
+            g.setData(0, OPEN_ROLE, len(movies) <= 10)
             for f in sorted(movies, key=lambda f: f["title"].lower()):
                 g.addChild(file_row(f, f"{f['title']}" + (f" ({f['year']})" if f.get("year") else "")))
             self.tree.addTopLevelItem(g)
-            g.setExpanded(True)
-        empty = not files
-        self.empty.setText("Add a folder to see your own TV shows and movies here. Videos you play in VLC or other "
-                           "players are followed too." if not folders else "No videos found in these folders.")
-        self.empty.setVisible(empty)
+        if not folders:
+            self.empty.setText("Add a folder to see your own TV shows and movies here. Videos you play in VLC or "
+                               "other players are followed too.")
+        elif text:
+            self.empty.setText(f"No videos named '{text}' in your folders. (To add a show to your AniList list, "
+                               "use Add show… in the other views.)")
+        else:
+            self.empty.setText("No videos found in these folders.")
+        self.empty.setVisible(not files)
 
     def _play_local(self, path, series, season, episode, title):
-        from library import show_key
         lib = self.w.lib
         mid = lib.map.get(show_key(series, season)) if series else None
+        if not os.path.exists(path):
+            QMessageBox.warning(self, "Play", f"The file isn't there any more:\n{path}\n\nPress Rescan.")
+            return
+        self.w.status(f"Playing {title}…")
         if mid:
             self.w.play_file(path, mid, episode)
         else:
@@ -602,29 +909,40 @@ class LibraryPage(QWidget):
     def _fill_trakt(self, text: str):
         lib = self.w.lib
         c = self.w.colors
-        self.tree.clear()
         if not lib.trakt_signed_in:
             self.empty.setText("Connect Trakt (above) to see the TV shows you're watching that aren't anime.")
             self.empty.setVisible(True)
             return
+        up_next = QTreeWidgetItem(["Up next", "", "", "", ""])
+        done = QTreeWidgetItem(["Up to date", "", "", "", ""])
+        for g, key, open_ in ((up_next, "trakt|next", True), (done, "trakt|done", False)):
+            g.setFont(0, _bold(g.font(0)))
+            g.setData(0, GROUP_ROLE, key)
+            g.setData(0, OPEN_ROLE, open_)
         rows = 0
         for sh in lib.trakt_shows:
             if text and text not in (sh.get("title") or "").lower():
                 continue
             nxt = sh.get("next")
-            nxt_text = f"S{nxt['season']:02d}E{nxt['number']:02d}" + (f" · {nxt['title']}" if nxt.get("title") else "") \
-                if nxt and nxt.get("season") is not None else "Up to date"
+            has_next = bool(nxt and nxt.get("season") is not None)
+            nxt_text = (f"S{nxt['season']:02d}E{nxt['number']:02d}" + (f" · {nxt['title']}" if nxt.get("title") else "")
+                        if has_next else "Up to date")
             row = QTreeWidgetItem([f"{sh['title']} ({sh.get('year') or '?'})",
                                    f"{sh.get('completed') or 0} / {sh.get('aired') or '?'}",
                                    {"returning series": "Airing", "ended": "Ended", "canceled": "Canceled"}.get(
-                                       sh.get("status") or "", sh.get("status") or ""), "", nxt_text])
+                                       sh.get("status") or "", sh.get("status") or ""),
+                                   (sh.get("last_watched_at") or "")[:10], nxt_text])
             row.setData(0, ACTION_ROLE, ("trakt", sh.get("slug")))
             row.setToolTip(0, "Double-click to open on Trakt")
-            if not nxt:
+            if not has_next:
                 row.setForeground(4, QColor(c["muted"]))
-            self.tree.addTopLevelItem(row)
+            (up_next if has_next else done).addChild(row)
             rows += 1
-        self.empty.setText("No shows watched on Trakt yet." if not rows else "")
+        for g in (up_next, done):
+            if g.childCount():
+                g.setText(1, f"{g.childCount()} show" + ("s" if g.childCount() != 1 else ""))
+                self.tree.addTopLevelItem(g)
+        self.empty.setText("No shows watched on Trakt yet." if not text else f"No Trakt show matches '{text}'.")
         self.empty.setVisible(not rows)
 
 
@@ -679,6 +997,9 @@ class MatchDialog(QDialog):
             guesses = titles_he.english_guesses(series)
             if guesses:
                 self.query.setText(guesses[0] + ("" if (season or 1) == 1 else f" season {season}"))
+                self.run_search()
+            elif not movie and series.isascii():  # an English/romaji name (e.g. from a file name): search it
+                self.query.setText(series + ("" if (season or 1) == 1 else f" season {season}"))
                 self.run_search()
             elif not self.list.count():
                 self.note.setText("Type the English or Japanese name and press Search.")

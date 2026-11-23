@@ -57,6 +57,8 @@ def _clean_event(path: str, item) -> dict | None:
     /anilist-auth: {url} - the AniList sign-in link, handed over by a second copy of the app."""
     if not isinstance(item, dict):
         return None
+    if path == "/show":  # a second copy of the app was started: bring this window up instead
+        return {"type": "show"}
     if path == "/anilist-auth":
         url = item.get("url")
         return {"type": "anilist-auth", "url": url} if isinstance(url, str) and url.startswith("animetracker://")             and len(url) < 4096 else None
@@ -99,7 +101,7 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not _origin_ok(self.headers.get("Origin")):
             return self._reply(403, {"error": "forbidden"})
-        if self.path not in ("/capture", "/watched", "/anilist-auth", "/visited"):
+        if self.path not in ("/capture", "/watched", "/anilist-auth", "/visited", "/show"):
             return self._reply(404, {"error": "not found"})
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -111,7 +113,7 @@ class _Handler(BaseHTTPRequestHandler):
             item = json.loads(self.rfile.read(length))
         except (json.JSONDecodeError, UnicodeDecodeError):
             return self._reply(400, {"error": "bad json"})
-        if self.path in ("/watched", "/anilist-auth", "/visited"):
+        if self.path in ("/watched", "/anilist-auth", "/visited", "/show"):
             event = _clean_event(self.path, item)
             if not event:
                 return self._reply(400, {"error": "bad item"})
