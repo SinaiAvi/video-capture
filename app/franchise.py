@@ -80,6 +80,18 @@ def crawl(list_ids, cache: dict, fetch, now: float | None = None) -> dict:
                 if rel in MAIN_RELATIONS and other not in seen:
                     nxt.add(other)
         want = nxt
+    # movies next to the main line (side stories / parent links), one hop only: suggested, never crawled from
+    movies = set()
+    for i in seen:
+        node = cache.get(str(i))
+        for rel, other, fmt in (node or {}).get("relations", []):
+            if rel in GROUP_RELATIONS and fmt == "MOVIE":
+                movies.add(other)
+    missing = [i for i in movies if str(i) not in cache or now - cache[str(i)].get("fetched", 0) > REFRESH_SECONDS]
+    missing = missing[:max(0, MAX_NODES - len(cache))]
+    if missing:
+        for i, node in fetch(missing).items():
+            cache[str(i)] = node
     return cache
 
 
@@ -159,7 +171,8 @@ def number_seasons(seasons: list[dict]) -> dict[int, tuple[int, int | None]]:
 def group(list_ids, cache: dict) -> list[dict]:
     """Franchise groups for the user's list, in no particular order.
     [{id, title, root, items: [{id, label, on_list, order, format, year}], missing: [...same...]}]
-    items = list entries in watch order; missing = main-line seasons (TV) not on the list."""
+    items = list entries in watch order; missing = main-line seasons (TV) not on the list;
+    movies = movies of the franchise (fetched one hop from the main line) not on the list."""
     on_list = {int(i) for i in list_ids}
     uf = _UF()
     for key, node in cache.items():
@@ -206,8 +219,10 @@ def group(list_ids, cache: dict) -> list[dict]:
 
         items = sorted((item(nodes[i]) for i in members), key=lambda x: x["order"])
         missing = [item(n) for n in seasons if n["id"] not in on_list]
+        movies = sorted((item(n) for i, n in nodes.items() if i not in on_list and n.get("format") == "MOVIE"),
+                        key=lambda x: x["order"])
         groups.append({"id": first["id"], "title": base_name(first), "root": first["id"],
-                       "items": items, "missing": missing})
+                       "items": items, "missing": missing, "movies": movies})
     return groups
 
 

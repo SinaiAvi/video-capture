@@ -87,6 +87,7 @@ class Library:
         self._scanning = False
         self.franchise: dict[str, dict] = d.get("franchise", {})       # AniList relation graph cache
         self._franchise_busy = False
+        self._franchise_again = False
         self.entries: dict[int, dict] = {int(k): v for k, v in d.get("entries", {}).items()}  # cached list
         loaded = self.tokens.load()
         self.token, self.user = loaded if loaded else (None, None)
@@ -229,8 +230,12 @@ class Library:
     # ------------------------------------------------------------------ franchises (seasons, movies, sequels)
     def refresh_franchises(self, force: bool = False):
         """Read AniList's relation graph for the list (only what is missing or older than a week)."""
-        if self._franchise_busy or not self.entries:
+        if not self.entries:
             return
+        if self._franchise_busy:
+            self._franchise_again = True   # e.g. a show added while reading: read again when done
+            return
+        self._franchise_again = False
         ids = list(self.entries)
         cache = {k: dict(v) for k, v in self.franchise.items()}
         for v in cache.values():
@@ -248,6 +253,8 @@ class Library:
             self.relink_shows()
             self.save()
             self.listener.library_changed()
+            if self._franchise_again:
+                self.refresh_franchises()
         self._run(lambda: franchise.crawl(ids, cache, fetch), done)
 
     def groups(self) -> list[dict]:
@@ -272,6 +279,7 @@ class Library:
             done_last = last and (self.entries.get(last["id"]) or {}).get("status") == "COMPLETED"
             nxt = g["next_missing"][0] if g["next_missing"] else None
             g["new_season"] = bool(done_last and nxt and nxt.get("status") in ("RELEASING", "FINISHED"))
+            g["movies"] = g.get("movies", [])
         return out
 
     def media_for(self, media_id: int) -> dict:
@@ -357,6 +365,16 @@ class Library:
         self.set_progress(nxt["id"], (e or {}).get("progress") or 0, "CURRENT", self.media_for(nxt["id"]))
         return f" Moved on: {nxt['label']} is now in Watching."
 
+    def also_in_franchise(self, media_id: int) -> list[dict] | None:
+        """Other seasons and movies of this show's franchise that aren't on the list (for "Also add?").
+        None while its relations haven't been read yet."""
+        if str(media_id) not in self.franchise:
+            return None
+        g = next((g for g in self.groups() if any(i["id"] == media_id for i in g["items"])), None)
+        if not g:
+            return []
+        return sorted(g["missing"] + g["movies"], key=lambda m: m["order"])
+
     def mark_completed(self, media_ids: list[int]):
         """"I watched these" - e.g. all earlier seasons in one click."""
         for mid in media_ids:
@@ -371,6 +389,9 @@ class Library:
                 return
             e = {"id": None, "mediaId": media_id, "status": None, "progress": 0, "media": media}
             self.entries[media_id] = e
+            new = True
+        else:
+            new = False
         total = (e.get("media") or {}).get("episodes")
         progress = max(0, min(progress, total)) if total else max(0, progress)
         if status is None:
@@ -386,6 +407,8 @@ class Library:
         self.pending[str(media_id)] = {"status": status, "progress": progress}
         self.save()
         self.listener.library_changed()
+        if new:
+            self.refresh_franchises()   # its seasons and movies, so it is grouped and suggestions show now
         if not self.signed_in:
             return
         api, want = self._api(), dict(self.pending[str(media_id)])

@@ -448,6 +448,16 @@ class LibraryPage(QWidget):
                     row.setForeground(0, QColor(c["muted"]))
                     row.setForeground(4, QColor(c["accent"]))
                     parent.addChild(row)
+            if self.filter in ("ALL", "PLANNING", "COMPLETED") and g.get("movies"):
+                for m in g["movies"][:4]:
+                    name = m["title"].get("english") or m["title"].get("romaji") or ""
+                    row = QTreeWidgetItem([f"{m['label']}  ·  {name}", "", "Not on your list", "", "Add to list"])
+                    row.setData(0, ACTION_ROLE, ("add", m["id"]))
+                    row.setToolTip(0, "A movie of this show - double-click to add it to your list (Planned)")
+                    row.setForeground(0, QColor(c["muted"]))
+                    row.setForeground(2, QColor(c["muted"]))
+                    row.setForeground(4, QColor(c["accent"]))
+                    parent.addChild(row)
             # small groups start open; big ones (many seasons/movies) start folded, except in Watching
             parent.setData(0, OPEN_ROLE, self.filter == "CURRENT" or parent.childCount() <= BIG_GROUP)
         if not lib.signed_in and not lib.entries:
@@ -813,6 +823,31 @@ class LibraryPage(QWidget):
         where = STATUS_LABEL.get(status, status)
         self.w.status((f"{title_of(media)} is already on your list ({where})" if on_list else
                        f"Added {title_of(media)} to your list ({where})") + " - Watch next opens its next episode.")
+        self._suggest_for = (media["id"], time.time())
+        QTimer.singleShot(0, self._maybe_suggest)
+
+    def _maybe_suggest(self):
+        """After Add show: once the show's relations are read, offer its other seasons and movies."""
+        pending = getattr(self, "_suggest_for", None)
+        if not pending:
+            return
+        mid, since = pending
+        if time.time() - since > 60:
+            self._suggest_for = None
+            return
+        others = self.w.lib.also_in_franchise(mid)
+        if others is None:
+            QTimer.singleShot(1000, self._maybe_suggest)   # still reading AniList
+            return
+        self._suggest_for = None
+        if not others:
+            return
+        d = AlsoAddDialog(self, title_of(self.w.lib.media_for(mid)), others)
+        if d.exec():
+            for m in d.chosen():
+                self.w.lib.set_progress(m["id"], 0, "PLANNING", self.w.lib.media_for(m["id"]))
+            if d.chosen():
+                self.w.status(f"Added {len(d.chosen())} more to your list (Planned)")
 
     def _local_series(self, sel: dict):
         """(series, season) of the selected local video/show, or None for a movie."""
@@ -1064,6 +1099,34 @@ class LibraryPage(QWidget):
                 self.tree.addTopLevelItem(g)
         self.empty.setText("No shows watched on Trakt yet." if not text else f"No Trakt show matches '{text}'.")
         self.empty.setVisible(not rows)
+
+
+class AlsoAddDialog(QDialog):
+    """"Black Clover also has: Season 2, Movie (2023) ..." - tick what to add (Planned)."""
+
+    def __init__(self, parent, show: str, others: list[dict]):
+        super().__init__(parent)
+        from PySide6.QtWidgets import QCheckBox, QLabel, QVBoxLayout
+        self.setWindowTitle("Also add?")
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel(f"<b>{show}</b> also has these, not on your list yet. Add them too (Planned)?"))
+        self.boxes = []
+        for m in others:
+            name = m["title"].get("english") or m["title"].get("romaji") or ""
+            when = "" if m.get("status") in ("FINISHED", "RELEASING", None) else "  (not out yet)"
+            cb = QCheckBox(f"{m['label']}  ·  {name}{when}")
+            cb.setChecked(False)
+            lay.addWidget(cb)
+            self.boxes.append((cb, m))
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("Add")
+        bb.button(QDialogButtonBox.Cancel).setText("No thanks")
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def chosen(self) -> list[dict]:
+        return [m for cb, m in self.boxes if cb.isChecked()]
 
 
 class MatchDialog(QDialog):

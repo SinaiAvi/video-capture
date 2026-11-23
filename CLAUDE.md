@@ -36,6 +36,11 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
      "Part 1 & 2" from the title) when a season has several entries, none when it has one; the page shows
      "Season N" with the parts below it. **The phone's FranchiseResolver.kt still uses the old labels.**
    - Group rows act on the season you're on (`TARGET_ROLE`); folded, they show its progress/status/next.
+   - Movies: `franchise.crawl` also reads MOVIE nodes one hop from the main line (never crawls from them);
+     groups get `movies` (not on the list) → "Movie (year) · title — Add to list" rows. Add show… reads the
+     new show's relations at once (`set_progress` on a new entry → `refresh_franchises`, re-run if busy) and
+     then offers its other seasons + movies (`AlsoAddDialog`, nothing pre-ticked). Remove from list =
+     right-click / Del (`Library.remove`, pending `{"delete": True}` retried by sync). **Phone: no movies yet.**
    - New aniplus season a year later: `watch_link` re-reads a linked sibling season's page (fresh `seasons`
      list) before falling back to the search; the sibling rule works both ways.
    - Folds remembered in `library.json` `ui.fold` (keys `al|<group id>`, `local|show|<name>`,

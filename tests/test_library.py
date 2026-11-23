@@ -503,6 +503,31 @@ check("every cell has its full text as a tooltip", all(row.toolTip(c) for c in r
 page.add_to_list(CATALOG[5])
 check("Add show: switches to Planned and selects the new show",
       page.filter == "PLANNING" and page.current_id() == 5)
+# a movie of Black Clover (not on the list): shown under the show, and offered after Add show
+w.lib.franchise["1"]["relations"] = [["SEQUEL", 2, "TV"], ["SIDE_STORY", 6, "MOVIE"]]
+w.lib.franchise["6"] = {"id": 6, "format": "MOVIE", "status": "FINISHED", "episodes": 1,
+                        "title": {"english": "Black Clover: The Movie"}, "startDate": {"year": 2023},
+                        "relations": [["PARENT", 1, "TV"]], "fetched": time.time()}
+w.lib.entries.pop(5, None)
+page.set_filter("ALL")
+check("movie not on the list shown under its show",
+      any(r.text(0).startswith("Movie (2023)") and r.text(4) == "Add to list" for r in page._all_rows()))
+w.lib.entries.pop(2)
+offered = []
+
+
+def fake_exec(d):
+    offered.extend(m["id"] for _, m in d.boxes)
+    for cb, _ in d.boxes:
+        cb.setChecked(True)
+    return 1
+
+
+library_page.AlsoAddDialog.exec = fake_exec
+page.add_to_list(CATALOG[2])
+page._maybe_suggest()
+check("Add show offers the show's movie too, and adds it", offered == [6] and w.lib.entries.get(6, {}).get("status")
+      == "PLANNING", str(offered))
 print("\n--- Library page: split seasons, moving on, not out yet")
 import webbrowser  # noqa: E402
 opened = []

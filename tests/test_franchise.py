@@ -39,7 +39,8 @@ print("\n--- crawl")
 cache = {}
 franchise.crawl([6, 8, 50, 55], cache, fetch)
 check("follows the whole prequel/sequel line beyond the list", {"1", "2", "3", "4", "5", "6", "7"} <= set(cache))
-check("does not crawl crossovers / side stories", "99" not in cache and "51" not in cache and "52" not in cache)
+check("does not crawl crossovers", "99" not in cache and "98" not in cache)
+check("reads the movies next to the main line (one hop, to suggest them)", "51" in cache and "70" in cache)
 check("few requests (batched per step)", len(calls) <= 8, f"{len(calls)} requests")
 n = len(calls)
 franchise.crawl([6, 8, 50, 55], cache, fetch)
@@ -57,7 +58,10 @@ check("missing seasons listed with correct numbers",
       miss == ["Season 1", "Season 2", "Season 3 · Part 1", "Season 3 · Part 2", "Season 4 · Part 2"], miss)
 check("movie in the middle is not a season", all(m["id"] != 3 for m in rock["missing"]))
 check("announced season keeps its status", rock["missing"][-1]["status"] == "NOT_YET_RELEASED")
+check("movies not on the list are suggested", [m["id"] for m in rock["movies"]] == [3]
+      and rock["movies"][0]["label"] == "Movie (2022)", rock["movies"])
 pir = gs["Pirates"]
+check("listed movie isn't suggested again", 55 not in [m["id"] for m in pir["movies"]] and len(pir["movies"]) == 19)
 check("side-story movie on the list joins the main show", {it["id"] for it in pir["items"]} == {50, 55}
       and [it["label"] for it in pir["items"]] == ["TV series", "Movie (2004)"])
 check("side stories are never suggested as missing seasons", pir["missing"] == [])
