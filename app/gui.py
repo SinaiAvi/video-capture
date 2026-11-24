@@ -50,6 +50,7 @@ ACTIONS = {  # page -> toolbar actions
     "downloads": ["pause", "resume", "folder", "details", "remove", "clear"],
     "finished": ["play", "folder", "details", "remove", "clear"],
     "library": [],  # the Library page has its own buttons
+    "home": [],
 }
 ACTION_INFO = {  # key -> (label, icon, tooltip)
     "download": ("Download", "download", "Open the download window for the selected video"),
@@ -237,6 +238,11 @@ class MainWindow(QMainWindow):
         sv.addSpacing(18)
         self.nav: dict[str, NavButton] = {}
         group = QButtonGroup(self)
+        hb = NavButton("Home", "home", self.colors)
+        hb.clicked.connect(lambda _=False: self.show_page("home"))
+        group.addButton(hb)
+        sv.addWidget(hb)
+        self.nav["home"] = hb
         lb = NavButton("Library", "library", self.colors)
         lb.clicked.connect(lambda _=False: self.show_page("library"))
         group.addButton(lb)
@@ -326,6 +332,9 @@ class MainWindow(QMainWindow):
             self.trees[key], self.page_stacks[key] = tree, st
         self.library_page = LibraryPage(self)
         self.stack.addWidget(self.library_page)  # index len(PAGES)
+        from home_page import HomePage
+        self.home_page = HomePage(self)
+        self.stack.addWidget(self.home_page)  # index len(PAGES) + 1
         cv.addWidget(self.stack)
         self.footer = QLabel()
         self.footer.setObjectName("muted")
@@ -333,9 +342,9 @@ class MainWindow(QMainWindow):
         h.addWidget(content, 1)
 
         QShortcut(QKeySequence.Delete, self, activated=lambda: self.do_action("remove"))
-        self.page = "captured"
-        self.nav["captured"].setChecked(True)
-        self.show_page("captured")
+        self.page = "home"
+        self.nav["home"].setChecked(True)
+        self.show_page("home")
 
     def apply_theme(self):
         self.colors = theme.DARK if setting(self.m.settings, "theme") == "dark" else theme.LIGHT
@@ -349,6 +358,9 @@ class MainWindow(QMainWindow):
             tree.viewport().update()
         if hasattr(self, "library_page"):
             self.library_page.recolor()
+        if hasattr(self, "home_page"):
+            self.home_page.recolor()
+            self.home_page.refresh()
 
     def _build_actions(self):
         while self.action_bar.count():
@@ -374,6 +386,13 @@ class MainWindow(QMainWindow):
     def show_page(self, key: str):
         self.page = key
         self.nav[key].setChecked(True)
+        if key == "home":
+            self.stack.setCurrentIndex(len(PAGES) + 1)
+            self.page_title.setText("Home")
+            self._build_actions()
+            self.home_page.refresh()
+            self._update_header()
+            return
         if key == "library":
             self.stack.setCurrentIndex(len(PAGES))
             self.page_title.setText("Library")
@@ -638,6 +657,8 @@ class MainWindow(QMainWindow):
     def library_changed(self):
         if hasattr(self, "library_page"):
             self.library_page.refresh()
+        if hasattr(self, "home_page"):
+            self.home_page.refresh()
         if hasattr(self, "trees"):
             self._update_counts()
 

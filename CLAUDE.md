@@ -17,7 +17,12 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
      user edited the name. `ד"ר` → `ד״ר` (gershayim). Each finished aniplus download is remembered in
      `library.json` `file_ids` (file → [AniList id, episode]); On this PC play / watched (any player) use it
      first, so tracking never depends on the file name.
-2. **Library** page (`library.py` logic, `library_page.py` UI). Filters: On this PC · TV & Movies · Watching ·
+2. **Home** page (`home_page.py`, start page, sidebar "Home"): rails of cover cards — **Up next** (Watching
+   shows with unseen aired episodes first + "N new" badge, then the rest, then On this PC videos stopped halfway),
+   **This week** calendar (7 day columns; AniList `airingSchedules` for list ids, refreshed every 30 min),
+   **Downloaded, not watched yet**, **New & coming seasons** (groups' next season out / announced), **Planned**.
+   Click = show page, right-click = Show page / Watch next / Play downloaded. Test: `tests/test_home.py`.
+3. **Library** page (`library.py` logic, `library_page.py` UI). Filters: On this PC · TV & Movies · Watching ·
    Planned · Completed · Paused · Dropped · All.
    - AniList list grouped by franchise (`franchise.py`, same rules as the phone's `FranchiseResolver.kt`):
      seasons in watch order, "Not on your list: … → Mark as watched…", next/announced season → "Add to list".
