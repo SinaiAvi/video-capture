@@ -129,7 +129,14 @@ jobs_now = list(auto.jobs.values())
 for j in jobs_now:
     auto.done({"id": j["id"], "pageUrl": j["url"], "tried": [{"name": "שרת 1", "captured": False}]})
 ep = jobs_now[0]["ep"]
-check("no server played: noted, retried later", not auto.jobs and auto.failures.get(f"7:{ep}", [0])[0] == 1, w.msgs[-1])
+vis = [j for j in auto.jobs.values() if j["visible"]]
+check("a stalled minimized page is tried again at once in a small window (Chrome may freeze hidden pages)",
+      len(vis) == len(jobs_now) and not auto.failures, str(auto.jobs))
+check("... offered as a visible (small, unfocused) window", len(vis) == len(jobs_now) and Server.offered[-1]["visible"])
+for j in vis:
+    auto.done({"id": j["id"], "pageUrl": j["url"], "tried": [{"name": "שרת 1", "captured": False}]})
+check("no server played even then: noted, retried later", not auto.jobs and auto.failures.get(f"7:{ep}", [0])[0] == 1,
+      w.msgs[-1])
 check("not retried right away", (7, ep) not in auto.candidates())
 auto.failures[f"7:{ep}"] = [3, time.time()]
 check("gives up for the day after 3 tries", (7, ep) not in auto.candidates())
@@ -137,11 +144,15 @@ check("gives up for the day after 3 tries", (7, ep) not in auto.candidates())
 print("\n--- episodes asked for by hand: a line, 3 at a time")
 lib.set_auto(7, False)
 auto.failures.clear()
+auto.waiting.clear()
+for jj in list(auto.jobs.values()):
+    auto._finish(jj)
 rs = [auto.try_now(f"https://aniplus.co/episode/{n}", f"Spy {n}") for n in range(111, 116)]
 again = auto.try_now("https://aniplus.co/episode/112", "Spy 2")
 check("3 in the browser at once, the rest wait, no doubles",
       len(auto.jobs) == 3 and len(auto.waiting) == 2 and "already" in again, f"{rs} {again}")
 first = auto.current
+first["visible"] = True   # (as if already retried in a small window: a real failure)
 auto.done({"id": first["id"], "pageUrl": first["url"], "tried": []})
 auto.tick()
 check("a free place is taken by the next one in line, even outside the schedule",

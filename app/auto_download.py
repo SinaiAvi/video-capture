@@ -108,7 +108,9 @@ class AutoDownloader:
                 url, label, visible, *tries = self.waiting.pop(0)
                 job = self._start_url(url, label, visible)
                 if job:
-                    job["manual"] = tries[0] if tries else 0
+                    job["manual"] = tries[0] if tries else 0   # None = an episode of an auto show (not by hand)
+                    if job["manual"] is None:
+                        job.pop("manual")
                 continue
             if not self.lib.auto_shows or not in_schedule(self.w.m.settings):
                 return
@@ -258,6 +260,16 @@ class AutoDownloader:
 
     def _fail(self, job: dict, why: str):
         self._finish(job)
+        # Chrome can stop hidden pages (Energy Saver on battery, memory saver): the player then never starts.
+        # A minimized page that got no buttons / no key is tried again AT ONCE in a small unfocused window
+        # (visible to Chrome, so it runs; still muted, never takes the focus) - not counted as a try.
+        stalled = any(k in why for k in ("decryption key", "no server buttons", "timed out", "no free server"))
+        if stalled and not job.get("visible"):
+            log.info("auto-download: %s - %s; trying again in a small window", job["label"], why)
+            again = self.start(job["mid"], job["ep"], job["url"], job["label"], visible=True)
+            if "manual" in job:
+                again["manual"] = job["manual"]
+            return
         if job.get("manual") is not None and job["manual"] < 2:   # from the line: back to its end
             self.waiting.append((job["url"], job["label"], job.get("visible", False), job["manual"] + 1))
             why += " - will try again at the end of the line"

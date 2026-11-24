@@ -268,7 +268,10 @@ async function checkAuto() {
 
 async function openAuto(job) {
   // own window, minimized (out of the way), tab muted: nothing is ever heard, nothing takes the focus
-  const win = await chrome.windows.create({ url: job.url, focused: false, state: job.visible ? "normal" : "minimized" });
+  // retry of a stalled page: small and unfocused (Chrome runs it; it never takes the focus)
+  const win = await chrome.windows.create(job.visible
+    ? { url: job.url, focused: false, state: "normal", width: 520, height: 420, left: 0, top: 0 }
+    : { url: job.url, focused: false, state: "minimized" });
   const tab = win.tabs && win.tabs[0];
   if (!tab) return;
   chrome.tabs.update(tab.id, { muted: true }).catch(() => {});
