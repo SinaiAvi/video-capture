@@ -145,8 +145,8 @@ class AutoDownloader:
     # ------------------------------------------------------------------ result
     def done(self, ev: dict):
         cur = self.current
-        if not cur or (ev.get("id") and ev["id"] != cur["id"]):
-            return
+        if not cur or (ev.get("id") != cur["id"] and not _same_page(ev.get("pageUrl"), cur["url"])):
+            return   # (same page with another id = the browser finished it for the app before a restart)
         tried = ev.get("tried") or []
         since = (cur["start"] - 10) * 1000   # only this visit's captures: older links have expired
         items = [it for it in self.w.m.items if _same_page(it.get("pageUrl"), cur["url"]) and not it.get("hidden")
