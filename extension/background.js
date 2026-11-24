@@ -304,19 +304,12 @@ async function finishAuto(tabId, result) {
   await chrome.storage.local.set({ autoWindows: autoWindows.filter((id) => id !== job.windowId) });
 }
 
-// ads: a tab opened by the auto window's page is closed at once
+// ads: ONLY a tab that an auto page itself opened is closed (never any other tab of the user's or of other
+// extensions - a new tab can land in a minimized auto window when that was the last active one)
 chrome.tabs.onCreated.addListener(async (tab) => {
+  if (!tab.openerTabId) return;
   const t = await getAutoTabs();
-  const wins = new Set(Object.values(t).map((j) => j.windowId));
-  const openers = new Set(Object.keys(t).map(Number));
-  if ((tab.openerTabId && openers.has(tab.openerTabId)) || (wins.has(tab.windowId) && !openers.has(tab.id))) {
-    setTimeout(() => chrome.tabs.remove(tab.id).catch(() => {}), 300);
-  }
-});
-chrome.windows.onCreated.addListener(async (w) => {   // ad popup windows while an auto page is open
-  const t = await getAutoTabs();
-  if (!Object.keys(t).length || w.type !== "popup") return;
-  setTimeout(() => chrome.windows.remove(w.id).catch(() => {}), 300);
+  if (t[tab.openerTabId]) setTimeout(() => chrome.tabs.remove(tab.id).catch(() => {}), 300);
 });
 chrome.runtime.onStartup.addListener(() => enqueue(flushUnsent));
 
