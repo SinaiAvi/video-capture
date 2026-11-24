@@ -196,7 +196,10 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
    size/name from `Library.downloaded()`, + `busy` = downloading / in Chrome / in line with exact ids),
    `GET /api/status` (auto-download paused, Chrome last seen, in Chrome, line, history), `POST /api/download
    {id, episodes[] | season:true, title}` (skips on-PC / busy / `not_out`, resolves `watch_link` → `auto.try_now`),
-   `GET|HEAD /api/file/<id>/<ep>` (streams the file, HTTP ranges → the phone can seek). Handlers run on server
+   `GET|HEAD /api/file/<id>/<ep>` (streams the file, HTTP ranges → the phone can seek). `GET /api/position/<id>/<ep>` /
+   `POST /api/position {id, ep, pos, dur, final}`: resume shared with the phone (latest stop wins, written to
+   `local_progress` + `resume` under EVERY spelling of the path - the On this PC scan stores `C:/x\y`, downloads
+   `C:\x\y`; saved to disk only on `final`/watched). Handlers run on server
    threads; data is read on the UI thread via `_Ui.run` (queued signal + wait). Nothing on the PC polls - the
    phone asks (idle cost: a few MB). gui.py: `self.phone = PhoneLink(self)`, `phone.apply()` after
    `m.start()`, `phone.stop()` on close. Windows Firewall asks on first switch-on (allow private networks).

@@ -26,9 +26,24 @@ PORT = 19615
 class Lib:
     episode_ids = {"9002": [7, 2], "9005": [7, 5]}
     asked = []
+    local_progress, resume, saved = {}, {}, 0
 
     def downloaded(self, items):
         return {7: {2: str(VIDEO)}, 8: {1: str(DIR / "gone.mp4")}}
+
+    def progress_of(self, path):
+        p = dict(self.local_progress.get(path) or {})
+        if self.resume.get(path, 0) > p.get("pos", 0):
+            p["pos"] = self.resume[path]
+        return p
+
+    def save(self):
+        self.saved += 1
+
+    class listener:
+        @staticmethod
+        def library_changed():
+            pass
 
     def media_for(self, mid):
         return {7: {"id": 7, "title": {"english": "Rock"}, "episodes": 6}}.get(mid, {})
@@ -183,6 +198,38 @@ check("no code -> no file", call("/api/file/7/2")["code"] == 401)
 check("parse_range edge cases", phone_link.parse_range(None, 10) is None and phone_link.parse_range("bytes=2-", 10)
       == (2, 9) and phone_link.parse_range("bytes=0-99", 10) == (0, 9) and phone_link.parse_range("bytes=x", 10)
       == (-1, -1) and phone_link.parse_range("bytes=-0", 10) == (-1, -1))
+
+print("\n--- resume position shared with the phone")
+V = str(VIDEO)
+w.lib.local_progress[V] = {"pos": 480.0, "dur": 1400.0, "updated": 1000, "player": "VLC"}
+w.lib.resume[V] = 480.0
+r = js(call("/api/position/7/2", tok))
+check("PC's stop (8 min) is given to the phone", r["pos"] == 480.0 and r["dur"] == 1400.0 and r["updated"] == 1000, str(r))
+r = call("/api/position", tok, "POST", {"id": 7, "ep": 2, "pos": 11.0, "dur": 1400.0})
+check("phone's later stop at 0:11 wins even though it is earlier in the video", r["code"] == 200
+      and w.lib.progress_of(V)["pos"] == 11.0 and w.lib.local_progress[V]["player"] == "phone",
+      str(w.lib.progress_of(V)))
+check("not saved to disk on every update", w.lib.saved == 0)
+call("/api/position", tok, "POST", {"id": 7, "ep": 2, "pos": 300.0, "dur": 1400.0, "final": True})
+check("final update saved; PC resumes at 5:00", w.lib.saved == 1 and w.lib.resume[V] == 300.0)
+r = js(call("/api/position/7/2", tok))
+check("...and the phone reads it back", r["pos"] == 300.0 and r["updated"] > 1000)
+call("/api/position", tok, "POST", {"id": 7, "ep": 2, "pos": 1250.0, "dur": 1400.0, "final": True})
+check("played to 85%+ on the phone: watched on the PC, no resume", w.lib.local_progress[V]["watched"]
+      and V not in w.lib.resume)
+check("position of an episode not on the PC -> 400",
+      call("/api/position", tok, "POST", {"id": 7, "ep": 9, "pos": 5})["code"] == 400)
+check("unknown episode -> position 0", js(call("/api/position/7/9", tok))["pos"] == 0)
+# the On this PC scan remembers the same file as 'C:/x\y' while downloads say 'C:\x\y'
+other = V.replace("\\", "/", 1)
+w.lib.local_progress.clear(); w.lib.resume.clear()
+w.lib.local_progress[other] = {"pos": 534.0, "dur": 1430.0, "updated": 2000, "player": "Video Capture player"}
+w.lib.resume[other] = 534.0
+r = js(call("/api/position/7/2", tok))
+check("PC stop found under another spelling of the path", r["pos"] == 534.0 and r["updated"] == 2000, str(r))
+call("/api/position", tok, "POST", {"id": 7, "ep": 2, "pos": 60.0, "dur": 1430.0, "final": True})
+check("phone stop written under every spelling", w.lib.resume.get(other) == 60.0 and w.lib.resume.get(V) == 60.0,
+      str(w.lib.resume))
 
 print("\n--- new code, lock-out")
 old = tok

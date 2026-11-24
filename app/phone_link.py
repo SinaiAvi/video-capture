@@ -12,6 +12,8 @@ forwarding). Off until switched on in Settings → Phone. Every request needs th
     POST /api/download              {"id": <AniList id>, "episodes": [3, 4]} or {"id": .., "season": true}
                                     -> into the auto-download line (best free server, no window)
     GET  /api/file/<id>/<episode>   the downloaded file (HTTP range requests -> the phone can seek)
+    GET  /api/position/<id>/<ep>    where that file was stopped (PC player, VLC & co., or the phone): pos, dur, updated
+    POST /api/position              {"id", "ep", "pos", "dur", "final"} from the phone's player -> resume on the PC
 
 Resources: an idle ThreadingHTTPServer (a few MB, no CPU); nothing on the PC polls - the phone asks.
 Requests are answered from the UI thread's data (`_Ui.run`), files are streamed from the server thread.
@@ -340,6 +342,63 @@ class PhoneLink:
         return {"ok": True, "asked": todo, "onPc": on_pc, "waiting": waiting, "notOut": not_out,
                 "message": msg[0].upper() + msg[1:]}
 
+    def _same_file_keys(self, f: str) -> list[str]:
+        """Every spelling of this file's path the PC keeps positions under (the On this PC scan writes
+        forward slashes + backslashes, downloads only backslashes): all of them, `f` first."""
+        norm = lambda x: os.path.normcase(os.path.normpath(x))  # noqa: E731
+        lib, want = self.w.lib, norm(f)
+        keys = [f]
+        pool = list(lib.local_progress) + list(lib.resume) + [x.get("path") for x in getattr(lib, "local_files", [])
+                                                               if isinstance(x, dict) and x.get("path")]
+        for k in pool:
+            if k not in keys and norm(k) == want:
+                keys.append(k)
+        return keys
+
+    def position(self, mid: int, ep: int) -> dict:
+        """Where the episode's file was stopped last, on any device (the later one wins)."""
+        f = self.file_for(mid, ep)
+        if not f:
+            return {"pos": 0, "dur": 0, "updated": 0, "watched": False}
+        lib = self.w.lib
+        keys = self._same_file_keys(f)
+        f = max(keys, key=lambda k: ((lib.local_progress.get(k) or {}).get("updated") or 0, k in lib.resume))
+        p = lib.local_progress.get(f) or {}
+        pos = lib.progress_of(f).get("pos") or 0
+        return {"pos": round(float(pos), 1), "dur": round(float(p.get("dur") or 0), 1),
+                "updated": round(float(p.get("updated") or 0)), "watched": bool(p.get("watched"))}
+
+    def set_position(self, body: dict) -> dict:
+        """The phone played this episode's file up to `pos`: the PC resumes there too (Continue watching)."""
+        try:
+            mid, ep = int(body.get("id")), int(body.get("ep"))
+            pos, dur = float(body.get("pos") or 0), float(body.get("dur") or 0)
+        except (TypeError, ValueError):
+            return {"ok": False, "message": "bad position"}
+        f = self.file_for(mid, ep)
+        if not f:
+            return {"ok": False, "message": "that episode isn't on the PC"}
+        lib = self.w.lib
+        watched = bool(dur) and pos >= dur * 0.85
+        for k in self._same_file_keys(f):   # every spelling of the path: the PC player finds it whichever it uses
+            p = lib.local_progress.setdefault(k, {})
+            if p.get("watched") and not watched and pos < (dur or 1) * 0.5:
+                p["watched"] = False   # watching it again
+            p.update(pos=pos, dur=dur or p.get("dur") or 0, updated=time.time(), player="phone")
+            if watched:
+                p["watched"] = True     # (the phone marks AniList itself)
+            if 5 < pos and not watched and (not dur or pos < dur * 0.95):
+                lib.resume[k] = round(pos, 1)   # the latest stop wins, also when it is earlier than the PC's
+            else:
+                lib.resume.pop(k, None)
+        if body.get("final") or watched:
+            lib.save()
+            try:
+                lib.listener.library_changed()
+            except Exception:   # noqa: BLE001
+                pass
+        return {"ok": True}
+
     def file_for(self, mid: int, ep: int) -> str | None:
         return self.w.lib.downloaded(self.w.m.items).get(mid, {}).get(ep)
 
@@ -419,6 +478,11 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/status":
             r = self._ui(self.link.status)
             return r is not None and self._json(200, r)
+        m = re.fullmatch(r"/api/position/(\d+)/(\d+)", path)
+        if m:
+            mid, ep = int(m.group(1)), int(m.group(2))
+            r = self._ui(lambda: self.link.position(mid, ep))
+            return r is not None and self._json(200, r)
         m = re.fullmatch(r"/api/file/(\d+)/(\d+)", path)
         if m:
             mid, ep = int(m.group(1)), int(m.group(2))
@@ -444,6 +508,9 @@ class _Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length))
         except (json.JSONDecodeError, UnicodeDecodeError):
             return self._json(400, {"error": "bad json"})
+        if path == "/api/position" and isinstance(body, dict):
+            r = self._ui(lambda: self.link.set_position(body))
+            return r is not None and self._json(200 if r.get("ok") else 400, r)
         if path == "/api/download" and isinstance(body, dict):
             r = self._ui(lambda: self.link.download(body))
             return r is not None and self._json(200 if r.get("ok") else 400, r)
