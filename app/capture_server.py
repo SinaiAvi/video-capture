@@ -84,6 +84,14 @@ def _clean_event(path: str, item) -> dict | None:
             "position": num(item.get("position")), "duration": num(item.get("duration"))}
 
 
+def _ext_version() -> str:
+    try:
+        from paths import extension_dir
+        return json.loads((extension_dir() / "manifest.json").read_text(encoding="utf-8")).get("version", "")
+    except (OSError, ValueError, ImportError):
+        return ""
+
+
 class _Handler(BaseHTTPRequestHandler):
     server_version = "VideoCapture/1.0"
 
@@ -103,6 +111,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._reply(403, {"error": "forbidden"})
         if self.path == "/ping":
             return self._reply(200, {"app": "video-capture", "version": 1})
+        if self.path == "/ext-version":   # the extension copy shipped with the app (the browser reloads if newer)
+            return self._reply(200, {"version": _ext_version()})
         if self.path == "/auto-next":   # an episode page the app wants opened for auto-download (taken once)
             job, self.server.auto_job = self.server.auto_job, None
             return self._reply(200, {"job": job})

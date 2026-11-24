@@ -113,4 +113,15 @@ check("no server played: noted, retried later", auto.current is None and auto.fa
 check("not retried right away", (7, cur["ep"]) not in auto.candidates())
 auto.failures[f"7:{cur['ep']}"] = [3, time.time()]
 check("gives up for the day after 3 tries", (7, cur["ep"]) not in auto.candidates())
+print("\n--- episodes asked for by hand wait in line")
+auto.failures.clear()
+auto.current = None
+r1 = auto.try_now("https://aniplus.co/episode/111", "Spy 1")
+r2 = auto.try_now("https://aniplus.co/episode/112", "Spy 2")
+r3 = auto.try_now("https://aniplus.co/episode/112", "Spy 2")
+check("first starts, the rest wait in line, no doubles", auto.current and auto.current["url"].endswith("/111")
+      and len(auto.waiting) == 1 and "already" in r3, f"{r1!r} {r2!r} {r3!r}")
+auto.done({"id": auto.current["id"], "pageUrl": auto.current["url"], "tried": []})
+auto.tick()
+check("then the next one in line, even outside the schedule", auto.current and auto.current["url"].endswith("/112"))
 finish()

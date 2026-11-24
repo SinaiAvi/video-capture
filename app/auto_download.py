@@ -16,6 +16,8 @@ import re
 import threading
 import time
 
+from PySide6.QtCore import QTimer
+
 import jobs
 import servers
 from config import get as setting, in_schedule
@@ -34,6 +36,7 @@ class AutoDownloader:
         self._resolving = False
         self.failures: dict[str, list] = {}   # "mid:ep" -> [count, last time]
         self.last_result = ""
+        self.waiting: list[tuple[str, str]] = []   # (episode page, label) asked for by hand: done one by one, now
 
     # ------------------------------------------------------------------ what to fetch
     @property
@@ -77,7 +80,13 @@ class AutoDownloader:
     def tick(self):
         if self.current and time.time() - self.current["start"] > JOB_TIMEOUT:
             self._fail("the browser didn't report back (is Chrome open with the Video Capture extension?)")
-        if self.current or self._resolving or not self.lib.auto_shows:
+        if self.current or self._resolving:
+            return
+        if self.waiting:   # asked for by hand (a whole season...): now, whatever the schedule
+            url, label = self.waiting.pop(0)
+            self._start_url(url, label)
+            return
+        if not self.lib.auto_shows:
             return
         if not in_schedule(self.w.m.settings):
             return
@@ -96,16 +105,23 @@ class AutoDownloader:
         self.lib.watch_link(mid, ep, got)
 
     def try_now(self, url: str, label: str = "") -> str:
-        """Download this aniplus episode page now (best free server, no window), whatever the schedule."""
-        if self.current:
-            return f"Auto-download is busy with {self.current['label']} - try again in a few minutes."
+        """Download this aniplus episode page soon (best free server, no window), whatever the schedule.
+        Several requests wait in line and are done one after the other."""
+        if any(_same_page(u, url) for u, _ in self.waiting) or (self.current and _same_page(self.current["url"], url)):
+            return "That episode is already in the auto-download line."
+        if self.current or self._resolving:
+            self.waiting.append((url, label))
+            return f"Added to the auto-download line ({len(self.waiting)} waiting)."
+        self._start_url(url, label)
+        return ""
+
+    def _start_url(self, url: str, label: str = ""):
         m = re.search(r"/episode/(\d+)", url or "")
         known = self.lib.episode_ids.get(m.group(1)) if m else None
         if known:
             self.start(int(known[0]), int(known[1]), url)
         else:
             self.start(None, None, url, label or "this episode")
-        return ""
 
     def start(self, mid, ep, url: str, label: str = ""):
         from anilist import title_of
@@ -164,11 +180,13 @@ class AutoDownloader:
             self.w.status(self.last_result)
             self.w.notify("Auto-download", f"{cur['label']} is downloading ({label})", False)
             self.current = None
+            QTimer.singleShot(2000, self.tick)   # next one in line
 
         threading.Thread(target=lambda: self.bus.call.emit(chosen, work()), daemon=True).start()
 
     def _fail(self, why: str):
         cur, self.current = self.current, None
+        QTimer.singleShot(2000, self.tick)
         if cur:
             self._note_fail(cur["mid"], cur["ep"], why, cur["label"])
             self.w.notify("Auto-download", f"{cur['label']}: {why}", True)

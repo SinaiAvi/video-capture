@@ -628,19 +628,35 @@ class ShowWindow(QWidget):
         auto = getattr(self.w, "auto", None)
         if auto is not None and n not in self._downloaded(mid):
             menu.addAction("Download automatically (best free server)", lambda: self._auto_one(mid, n))
+        if auto is not None:
+            menu.addAction("Download the whole season automatically", lambda: self._auto_season(mid))
         dl = self._downloaded(mid)
         if n in dl:
             menu.addAction("Play downloaded file", lambda: self.w.play_file(dl[n], mid, n))
         menu.exec(self.episodes.viewport().mapToGlobal(pos))
 
-    def _auto_one(self, mid: int, n: int):
+    def _auto_season(self, mid: int):
+        """Every episode that is out and not on this PC yet, into the auto-download line."""
+        dl = self._downloaded(mid)
+        count = self.episodes.topLevelItemCount()
+        eps = [n for n in range(1, count + 1) if n not in dl and not self.lib.not_out(mid, n)]
+        if not eps:
+            self.w.status("Every episode that is out is already on this PC.")
+            return
+        for n in eps:
+            self._auto_one(mid, n, quiet=True)
+        self.w.status(f"{len(eps)} episodes in the auto-download line - Chrome tries the free servers for each, "
+                      "in a minimized muted window, and the best one downloads by itself.")
+
+    def _auto_one(self, mid: int, n: int, quiet: bool = False):
         def got(url, message):
             if "/episode/" not in (url or ""):
                 self.w.status("No exact aniplus page for that episode yet - open the show on aniplus once.")
                 return
-            msg = self.w.auto.try_now(url)
-            self.w.status(msg or f"Opening episode {n} in Chrome to try the free servers - the best one "
-                                 "downloads by itself.")
+            msg = self.w.auto.try_now(url, f"{self.title.text()} episode {n}")
+            if not quiet:
+                self.w.status(msg or f"Opening episode {n} in Chrome to try the free servers - the best one "
+                                     "downloads by itself.")
         self.lib.watch_link(mid, n, got)
 
     # ------------------------------------------------------------------ about

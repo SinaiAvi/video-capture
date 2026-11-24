@@ -219,8 +219,22 @@ async function flushWatched() {
 // Retry regularly, so captures made while the app was closed arrive once it starts.
 chrome.alarms.create("flush", { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener((a) => {
-  if (a.name === "flush") { enqueue(flushUnsent); enqueue(flushWatched); checkAuto(); }
+  if (a.name === "flush") { enqueue(flushUnsent); enqueue(flushWatched); checkAuto(); checkUpdate(); }
 });
+
+// Loaded unpacked from the app's folder: when the app has a newer copy, reload to use it (no manual reload).
+async function checkUpdate() {
+  if (Object.keys(await getAutoTabs()).length) return;   // never in the middle of an auto-download
+  try {
+    const r = await fetch(APP_URL + "/ext-version");
+    if (!r.ok) return;
+    const { version } = await r.json();
+    const cur = chrome.runtime.getManifest().version;
+    const newer = (a, b) => { const x = a.split(".").map(Number), y = b.split(".").map(Number);
+      for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); } return false; };
+    if (version && newer(version, cur)) chrome.runtime.reload();
+  } catch (e) { /* app not running */ }
+}
 
 // ---- auto-download: the app asks for an episode page to be opened and its free servers tried (auto.js).
 // The page opens in its own small window (players don't start in background tabs); ad tabs it opens are closed.
@@ -243,9 +257,11 @@ async function checkAuto() {
     if (r.ok) job = (await r.json()).job;
   } catch (e) { return; }   // app not running
   if (!job || !/^https:\/\/(www\.)?aniplus\.co\/episode\/\d+/.test(job.url || "")) return;
-  const win = await chrome.windows.create({ url: job.url, focused: false, state: "normal", width: 1000, height: 760 });
+  // own window, minimized (out of the way), tab muted: nothing is ever heard, nothing takes the focus
+  const win = await chrome.windows.create({ url: job.url, focused: false, state: job.visible ? "normal" : "minimized" });
   const tab = win.tabs && win.tabs[0];
   if (!tab) return;
+  chrome.tabs.update(tab.id, { muted: true }).catch(() => {});
   const t = await getAutoTabs();
   t[tab.id] = { id: job.id, url: job.url, windowId: win.id, start: Date.now() };
   await setAutoTabs(t);

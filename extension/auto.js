@@ -11,7 +11,7 @@
 
   function tryPlay() {
     for (const v of document.querySelectorAll("video")) {
-      try { v.muted = true; v.play().catch(() => {}); } catch (e) { /* ignore */ }
+      try { v.muted = true; v.volume = 0; v.play().catch(() => {}); } catch (e) { /* ignore */ }
     }
     const sel = [".vjs-big-play-button", ".jw-icon-display", ".plyr__control--overlaid", ".play-button",
                  "[aria-label*='play' i]", "[class*='big-play' i]", "[class*='play-btn' i]", "[class*='playbtn' i]"];
