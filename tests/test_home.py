@@ -37,7 +37,13 @@ lib.entries = {
     3: {"status": "CURRENT", "progress": 5, "updatedAt": 1, "media": med(3, "Up To Date", 12, "RELEASING",
                                                                        {"episode": 6, "airingAt": now + 86400})},
     4: {"status": "PLANNING", "progress": 0, "updatedAt": 1, "media": med(4, "A Movie", 1, fmt="MOVIE")},
+    5: {"status": "CURRENT", "progress": 0, "updatedAt": 99, "media": med(5, "Old Show Part 2", 12)},
 }
+lib.franchise = {"2": {"id": 2, "format": "TV", "status": "FINISHED", "episodes": 12, "title": {"english": "Old Show"},
+                       "startDate": {"year": 2020}, "relations": [["SEQUEL", 5, "TV"]], "fetched": time.time()},
+                 "5": {"id": 5, "format": "TV", "status": "FINISHED", "episodes": 12,
+                       "title": {"english": "Old Show Part 2"}, "startDate": {"year": 2021},
+                       "relations": [["PREQUEL", 2, "TV"]], "fetched": time.time()}}
 calls = []
 
 
@@ -77,7 +83,8 @@ check("Up next: shows with new episodes first, with a badge", "2 new" in joined 
       joined[:300])
 check("Up next: a finished show you're partway through is there too", "8 new" in joined and "Old Show" in joined)
 check("caught-up airing show isn't in Up next (it's in the calendar)", "Next: episode 6" not in joined)
-check("calendar asked for shows on the list (not completed ones)", calls and calls[0] == [1, 2, 3, 4], str(calls))
+check("calendar asked for shows on the list (not completed ones)", calls and calls[0] == [1, 2, 3, 4, 5], str(calls))
 check("calendar shows the episodes on their days", "Tomorrow" in joined and joined.count("Ep 6") == 2, joined[-400:])
 check("planned movie says Movie", "Movie" in joined)
+check("Part 2 waits in Up next until Part 1 is finished", "Old Show Part 2" not in joined)
 finish()

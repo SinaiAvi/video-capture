@@ -954,16 +954,28 @@ class Library:
 
     def local_mark(self, path: str, watched: bool) -> str:
         """The user marked a file on this PC watched / unwatched by hand. Watched also goes to AniList /
-        Trakt when the show is linked (unwatched never removes anything there)."""
+        Trakt when the show is linked; unwatched takes AniList back one episode if it was the last one counted."""
         if watched:
             dur = (self.local_progress.get(path) or {}).get("dur") or 0
             return self.local_watched(path, dur, "marked by you")
         p = self.local_progress.setdefault(path, {})
         p.update(watched=False, pos=0, updated=time.time())
         self.resume.pop(path, None)
+        msg = ""
+        t = self.file_target(path)
+        if t:   # counted on AniList: take it back if it is the last one counted
+            mid, ep = t
+            e = self.entries.get(mid) or {}
+            name = title_of(e.get("media") or self.media_for(mid)) or f"#{mid}"
+            if (e.get("progress") or 0) == ep:
+                self.set_progress(mid, ep - 1, None, e.get("media"))
+                msg = f"{name}: back to episode {ep - 1} on AniList"
+            elif (e.get("progress") or 0) > ep:
+                msg = (f"{name} is at episode {e['progress']} on AniList - unchanged (use Set progress… "
+                       "to go back further)")
         self.save()
         self.listener.library_changed()
-        return ""
+        return msg
 
     def send_local_watched(self, series: str, season) -> int:
         """After a show on this PC is linked: send the episodes already watched here to AniList / Trakt."""
@@ -1207,6 +1219,32 @@ class Library:
                 out.setdefault(mid, {})[ep] = out_path
                 if known and self.file_ids.get(_fkey(out_path)) != [mid, ep]:
                     self.file_ids[_fkey(out_path)] = [mid, ep]   # exact: from the aniplus page, not the name
+        for mid, eps in self.local_episodes().items():   # + video folders on this PC (Downloads may be cleared)
+            for ep, path in eps.items():
+                out.setdefault(mid, {}).setdefault(ep, path)
+        return out
+
+    def file_target(self, path: str, series=None, season=None, episode=None) -> tuple[int, int] | None:
+        """(AniList id, episode) of a video file: exact for aniplus downloads, else by its linked show name
+        (split seasons counted on: S04E14 -> Part 2 episode 2)."""
+        ex = self.file_episode(path)
+        if ex:
+            return ex
+        if series is None:
+            info = local_library.parse_release(Path(path).name)
+            series, season, episode = info.get("series"), info.get("season"), info.get("episode")
+        mid = self.map.get(show_key(series, season)) if series and episode is not None else None
+        return self.in_season(mid, episode) if mid else None
+
+    def local_episodes(self) -> dict[int, dict[int, str]]:
+        """media id -> {episode: file} for videos in the folders on this PC that belong to linked shows."""
+        out: dict[int, dict[int, str]] = {}
+        for f in self.local_files:
+            if f.get("episode") is None or not f.get("series"):
+                continue
+            t = self.file_target(f["path"], f["series"], f["season"], f["episode"])
+            if t and os.path.exists(f["path"]):
+                out.setdefault(t[0], {}).setdefault(t[1], f["path"])
         return out
 
     def file_episode(self, path: str) -> tuple[int, int] | None:

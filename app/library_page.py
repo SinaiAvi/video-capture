@@ -886,8 +886,8 @@ class LibraryPage(QWidget):
             msg = lib.local_mark(f["path"], True)
             self.w.status(msg or f"Marked {f['title']} as watched")
         elif key == "lunwatched":
-            lib.local_mark(f["path"], False)
-            self.w.status(f"{f['title']} is unwatched again (AniList/Trakt aren't changed)")
+            msg = lib.local_mark(f["path"], False)
+            self.w.status(f"{f['title']} is unwatched again" + (f" - {msg}" if msg else ""))
         elif key == "lfolder":
             import subprocess
             subprocess.Popen(["explorer", "/select,", os.path.normpath(f["path"])])

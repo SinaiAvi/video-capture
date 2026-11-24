@@ -353,6 +353,23 @@ check("a Hebrew name aniplus used is linked (kept in library.json, not the Downl
 check("an English release name is linked to the right season of the franchise",
       slib.map.get(show_key("Tensei Shitara Slime Datta Ken", 3)) == 156822, str(got))
 check("unknown names are left for Link show…", show_key("Some Unknown Show", 1) not in slib.map)
+
+print("\n--- files on this PC count as downloaded; unwatched counts back")
+slib.map[show_key("Split Show", p2["season"])] = p1[0]["id"]          # linked to the season's first part
+n14 = sum(j["episodes"] for j in p1) + 2
+vid = SDIR / f"Split Show S{p2['season']:02d}E{n14:02d}.mkv"
+vid.write_bytes(b"x")
+slib.local_files = [{"path": str(vid), "series": "Split Show", "season": p2["season"], "episode": n14, "title": "v"}]
+check("a file in a video folder shows as that part's downloaded episode",
+      slib.downloaded([]).get(p2["id"], {}).get(2) == str(vid), str(slib.downloaded([])))
+saved_entry = dict(slib.entries[p2["id"]])
+slib.entries[p2["id"]].update(status="CURRENT", progress=1)
+slib.local_mark(str(vid), True)
+check("marked watched by hand -> Part 2 episode 2", slib.entries[p2["id"]]["progress"] == 2)
+msg = slib.local_mark(str(vid), False)
+check("marked unwatched -> counted back to episode 1", slib.entries[p2["id"]]["progress"] == 1, msg)
+wait(slib, lambda: not slib.pending)
+slib.entries[p2["id"]] = saved_entry
 slib.map = before
 slib.local_files = []
 

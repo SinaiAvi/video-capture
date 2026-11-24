@@ -277,8 +277,21 @@ class HomePage(QWidget):
 
     # ------------------------------------------------------------------ rails
     def _watching(self) -> list[tuple[int, dict]]:
-        rows = [(mid, e) for mid, e in self.lib.entries.items() if e.get("status") in ("CURRENT", "REPEATING")]
+        rows = [(mid, e) for mid, e in self.lib.entries.items() if e.get("status") in ("CURRENT", "REPEATING")
+                and not self._earlier_unfinished(mid)]
         return sorted(rows, key=lambda x: -(x[1].get("updatedAt") or 0))
+
+    def _earlier_unfinished(self, mid: int) -> bool:
+        """Cour 3 waits until Cour 2 is done: an earlier season/part on the list isn't completed yet."""
+        line = self.lib.season_line(mid)
+        ids = [i["id"] for i in line]
+        if mid not in ids:
+            return False
+        for i in ids[:ids.index(mid)]:
+            st = (self.lib.entries.get(i) or {}).get("status")
+            if st in ("CURRENT", "REPEATING", "PAUSED", "PLANNING"):
+                return True
+        return False
 
     def _new_episodes(self) -> list:
         out = []
