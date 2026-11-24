@@ -59,7 +59,7 @@ class Library:
         self.urls: dict[str, dict[str, str]] = d.get("urls", {})        # show key -> {episode: aniplus url}
         self.unmatched: dict[str, dict] = d.get("unmatched", {})        # show key -> {series, season, episodes, ...}
         self.pending: dict[str, dict] = d.get("pending", {})            # media id -> {status, progress}
-        self.resume: dict[str, float] = d.get("resume", {})             # file path -> seconds
+        self.resume: dict[str, float] = d.get("resume", {})             # file path (ppath) -> seconds
         self.file_ids: dict[str, list] = d.get("file_ids", {})          # downloaded file -> [AniList id, episode]
         self.auto_shows: set[int] = {int(x) for x in d.get("auto_dl", [])}  # shows whose new episodes download alone
         self._exact_cache: dict[str, dict | None] = {}
@@ -86,7 +86,11 @@ class Library:
         # videos on this PC (library folders) and how far each file was watched (any player)
         self.local_folders: list = d.get("local_folders", [])
         self.local_files: list = d.get("local_files", [])
-        self.local_progress: dict = d.get("local_progress", {})       # path -> {pos, dur, watched, updated, player}
+        for f in self.local_files:
+            if isinstance(f, dict) and f.get("path"):
+                f["path"] = ppath(f["path"])
+        self.local_progress: dict = d.get("local_progress", {})       # ppath -> {pos, dur, watched, updated, player}
+        self.local_progress, self.resume = _merge_paths(self.local_progress, self.resume)
         self._scanning = False
         self.franchise: dict[str, dict] = d.get("franchise", {})       # AniList relation graph cache
         self._franchise_busy = False
@@ -931,6 +935,7 @@ class Library:
 
     def progress_of(self, path: str) -> dict:
         """{pos, dur, watched} for a file, combining the built-in player and other players."""
+        path = ppath(path)
         p = dict(self.local_progress.get(path) or {})
         if self.resume.get(path, 0) > p.get("pos", 0):
             p["pos"] = self.resume[path]
@@ -938,6 +943,7 @@ class Library:
 
     def local_watched(self, path: str, duration: float, player: str) -> str:
         """A file on this PC was watched (any player): remember it and update AniList / Trakt."""
+        path = ppath(path)
         p = self.local_progress.setdefault(path, {})
         if p.get("watched"):
             return ""
@@ -956,6 +962,7 @@ class Library:
     def local_mark(self, path: str, watched: bool) -> str:
         """The user marked a file on this PC watched / unwatched by hand. Watched also goes to AniList /
         Trakt when the show is linked; unwatched takes AniList back one episode if it was the last one counted."""
+        path = ppath(path)
         if watched:
             dur = (self.local_progress.get(path) or {}).get("dur") or 0
             return self.local_watched(path, dur, "marked by you")
@@ -998,6 +1005,7 @@ class Library:
         return ""
 
     def local_progress_event(self, path: str, pos: float, duration: float, player: str):
+        path = ppath(path)
         p = self.local_progress.setdefault(path, {})
         if p.get("watched") and pos < (duration or 1) * 0.5:
             p["watched"] = False  # watching it again
@@ -1279,6 +1287,36 @@ class Library:
         if known:   # unknown pages may be learned later: only remember answers for known ones
             self._exact_cache[page_url] = out
         return out
+
+
+def ppath(path: str) -> str:
+    """One spelling per file for positions/progress: 'C:/Users/x\\Videos\\a.mkv' (folder scan) and
+    'c:\\Users\\x\\Videos\\a.mkv' (downloads) are the same file -> 'C:\\Users\\x\\Videos\\a.mkv'."""
+    if not path:
+        return path
+    p = os.path.normpath(path)
+    return p[0].upper() + p[1:] if len(p) > 1 and p[1] == ":" else p
+
+
+def _merge_paths(progress: dict, resume: dict) -> tuple[dict, dict]:
+    """Old library.json files keep one file under several spellings: merge them (the newest stop wins)."""
+    prog: dict = {}
+    for k, v in progress.items():
+        n = ppath(k)
+        old = prog.get(n)
+        if old is None or (v.get("updated") or 0) >= (old.get("updated") or 0):
+            merged = dict(v)
+            if old and old.get("watched") and not v.get("watched") and (v.get("updated") or 0) == (old.get("updated") or 0):
+                merged["watched"] = True
+            prog[n] = merged
+    res: dict = {}
+    newest: dict = {}
+    for k, v in resume.items():
+        n = ppath(k)
+        t = (progress.get(k) or {}).get("updated") or 0
+        if n not in res or t > newest[n] or (t == newest[n] and v > res[n]):
+            res[n], newest[n] = v, t
+    return prog, res
 
 
 def _fkey(path: str) -> str:

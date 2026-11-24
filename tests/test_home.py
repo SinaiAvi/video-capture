@@ -87,4 +87,22 @@ check("calendar asked for shows on the list (not completed ones)", calls and cal
 check("calendar shows the episodes on their days", "Tomorrow" in joined and joined.count("Ep 6") == 2, joined[-400:])
 check("planned movie says Movie", "Movie" in joined)
 check("Part 2 waits in Up next until Part 1 is finished", "Old Show Part 2" not in joined)
+
+print("\n--- a show's next episode stopped halfway on this PC: one card, not two")
+half = str(WORK / "home_half.mkv")
+open(half, "wb").write(b"x")
+lib.continue_watching = lambda: [half]
+lib.file_target = lambda path, *a: (2, 5) if path == half else None
+lib.progress_of = lambda path: {"pos": 534, "dur": 1430} if path == half else {}
+cards = page._new_episodes() + page._continue()
+lines = [c.findChildren(QLabel) for c in cards]
+texts2 = [" ".join(x.text() for x in ls) for ls in lines]
+old = [t for t in texts2 if "Old Show" in t]
+check("Old Show appears once, as Resume with the time left", len(old) == 1 and "Resume" in old[0]
+      and "Episode 5 · 14 min left" in old[0], str(texts2))
+check("no separate 'On this PC' card for that file", not any("home_half" in t for t in texts2), str(texts2))
+played = []
+page.w.play_file = lambda *a: played.append(a)
+next(c for c, t in zip(cards, texts2) if "Old Show" in t).on_click()
+check("clicking it plays the file from the show's card", played == [(half, 2, 5)], str(played))
 finish()

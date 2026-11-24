@@ -712,6 +712,8 @@ class MainWindow(QMainWindow):
     def play_file(self, path: str, media_id: int | None = None, episode: int | None = None,
                   page_url: str = "", page_title: str = ""):
         """Open the built-in player. Near the end the episode is marked watched on AniList."""
+        from library import ppath
+        path = ppath(path)   # one spelling per file: positions saved from any page are found from any page
         try:
             from player import PlayerWindow
         except ImportError:

@@ -196,4 +196,17 @@ check("folded/open state remembered for the next start",
       win.lib.ui.get("fold", {}).get("local|show|Smallville") is True)
 win.watcher.windows = lambda: []  # the real windows are not part of the test
 win.close()
+
+print("\n--- one spelling per file (folder scan 'C:/x\\y' vs downloads 'C:\\x\\y')")
+import library as L  # noqa: E402
+check("ppath: slashes and drive letter", L.ppath("c:/Users/x\\Videos/a.mkv") == "C:\\Users\\x\\Videos\\a.mkv")
+prog, res = L._merge_paths(
+    {"C:/V\\a.mkv": {"pos": 534, "updated": 20, "player": "Video Capture player"},
+     "C:\\V\\a.mkv": {"pos": 11, "updated": 10, "player": "phone"}},
+    {"C:/V\\a.mkv": 534, "C:\\V\\a.mkv": 11})
+check("old duplicates merged, the newest stop wins", list(prog) == ["C:\\V\\a.mkv"] and prog["C:\\V\\a.mkv"]["pos"] == 534
+      and res == {"C:\\V\\a.mkv": 534}, f"{prog} {res}")
+lib.local_progress_event("C:/V\\b.mkv", 300, 1400, "VLC")
+check("position saved from one page is found from the other",
+      lib.progress_of("C:\\V\\b.mkv").get("pos") == 300 and lib.progress_of("c:/V/b.mkv").get("pos") == 300)
 finish()

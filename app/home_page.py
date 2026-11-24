@@ -293,31 +293,70 @@ class HomePage(QWidget):
                 return True
         return False
 
+    def _halfway(self) -> dict:
+        """(AniList id, episode) -> file on this PC stopped halfway (any player, or the phone)."""
+        out = {}
+        for path in self.lib.continue_watching():
+            try:
+                t = self.lib.file_target(path)
+            except Exception:   # noqa: BLE001
+                t = None
+            if t:
+                out.setdefault((int(t[0]), int(t[1])), path)
+        return out
+
+    def _resume_card(self, mid: int, ep: int, halfway: dict):
+        """A Watching show whose next episode is a file stopped halfway: ONE card, "Resume" plays it from there
+        (instead of a show card + an "On this PC" card for the same episode)."""
+        path = halfway.get((mid, ep))
+        if not path:
+            return None
+        p = self.lib.progress_of(path)
+        dur = p.get("dur") or 0
+        left = max(0, int((dur - (p.get("pos") or 0)) // 60))
+        c = self._card(mid, f"Episode {ep} · {left} min left", accent="Resume",
+                       progress=(p.get("pos") or 0) / dur if dur else None)
+        c.on_click = lambda pth=path: self.w.play_file(pth, mid, ep)
+        return c
+
     def _new_episodes(self) -> list:
         out = []
+        halfway = self._halfway()
         for mid, e in self._watching():
             m = self.lib.media_for(mid)
             aired, prog = aired_count(m), e.get("progress") or 0
             if aired and aired > prog:
                 n = aired - prog
-                out.append((n, self._card(mid, f"Episode {prog + 1}" + (f" – {aired}" if n > 1 else "") + " out",
-                                          accent=f"{n} new" if n > 1 else "New",
-                                          progress=prog / (m.get("episodes") or aired or 1))))
+                card = self._resume_card(mid, prog + 1, halfway) or self._card(
+                    mid, f"Episode {prog + 1}" + (f" – {aired}" if n > 1 else "") + " out",
+                    accent=f"{n} new" if n > 1 else "New", progress=prog / (m.get("episodes") or aired or 1))
+                out.append((n, card))
         return [c for _, c in out]
 
     def _continue(self) -> list:
         cards = []
+        halfway = self._halfway()
+        on_cards = set()   # files already shown on their show's card
         for mid, e in self._watching():
             m = self.lib.media_for(mid)
             prog, total = e.get("progress") or 0, m.get("episodes")
             aired = aired_count(m)
+            if (mid, prog + 1) in halfway:
+                on_cards.add(halfway[(mid, prog + 1)])
+                if aired and aired > prog:
+                    continue  # its Resume card is already in front
+                cards.append(self._resume_card(mid, prog + 1, halfway))
+                continue
             if aired is not None and prog >= aired and m.get("status") == "RELEASING":
                 continue  # waiting for the next episode: it's in the calendar
             if aired and aired > prog:
                 continue  # already in front, with its "new" badge
-            cards.append(self._card(mid, f"Next: episode {prog + 1}" + (f" of {total}" if total else ""),
-                                    progress=prog / total if total else None))
+            cards.append(self._card(
+                mid, f"Next: episode {prog + 1}" + (f" of {total}" if total else ""),
+                progress=prog / total if total else None))
         for path in self.lib.continue_watching()[:12]:   # videos on this PC stopped halfway
+            if path in on_cards:
+                continue
             p = self.lib.progress_of(path)
             dur = p.get("dur") or 0
             name = os.path.splitext(os.path.basename(path))[0]

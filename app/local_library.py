@@ -59,7 +59,9 @@ def scan(folders: list[str]) -> list[dict]:
             for f in files:
                 if Path(f).suffix.lower() not in VIDEO_EXT:
                     continue
-                full = os.path.join(root, f)
+                full = os.path.normpath(os.path.join(root, f))   # same spelling as downloads (positions)
+                if len(full) > 1 and full[1] == ":":
+                    full = full[0].upper() + full[1:]
                 try:
                     st = os.stat(full)
                 except OSError:

@@ -92,6 +92,11 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
      the list → that season (`_franchise_match`). 1-2 also send already-watched episodes; 3 doesn't.
      Split seasons: file numbers count on across parts (`Library.in_season`: S04E14 → Part 2 ep 2); `_mark`
      refuses an episode past the entry's end.
+4. **File paths for positions** (`library.ppath`): one spelling per file (normpath, drive letter upper) -
+   `local_progress`, `resume`, `local_files` keys; old duplicates (scan `C:/x\y` vs downloads `C:\x\y`) are merged
+   at load (newest stop wins); `scan`, `progress_of`, `local_*`, `gui.play_file` normalise. Home "Up next": a
+   Watching show whose next episode is a file stopped halfway = ONE "Resume" card (plays the file), no extra
+   "On this PC" card.
 4. **On this PC**: user-chosen folders scanned (`local_library.scan`, release-name parser `parse_release`),
    Continue watching (positions from built-in player + VLC), shows/episodes/movies, play with resume.
 5. **Built-in player** (`player.py`, Qt Multimedia, FFmpeg backend): tracks, subtitle files (srt/vtt/ass,
