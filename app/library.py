@@ -1116,9 +1116,10 @@ class Library:
             log.warning("not marked: %s episode %s, but %s has %s episodes", label, episode, name, total)
             return f"Watched {label} - but {name} has only {total} episodes, so nothing was marked"
         media = (e or {}).get("media")
-        if e is None:
+        if e is None:   # a show not on the list yet: never use a file name as its title
+            name = re.sub(r"\s*(?:S\d+\s*E\d+|עונה|פרק|episode|ep\.?)\b.*$", "", label or "", flags=re.I).strip(" -_.")
             media = self.media_for(media_id) if str(media_id) in self.franchise else \
-                {"id": media_id, "title": {"english": label}, "episodes": None}
+                {"id": media_id, "title": {"english": name or label}, "episodes": None}
         self.set_progress(media_id, episode, None, media)
         name = title_of((self.entries.get(media_id) or {}).get("media") or {}) or label
         msg = f"Marked {name} episode {episode} as watched"

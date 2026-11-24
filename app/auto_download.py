@@ -119,7 +119,23 @@ class AutoDownloader:
             self.current["manual"] = 0
         return ""
 
+    def _has_download(self, url: str) -> bool:
+        import os
+        for it in self.w.m.items:
+            if not _same_page(it.get("pageUrl"), url):
+                continue
+            st = it.get("job_state")
+            if st in ("queued", "downloading", "paused"):
+                return True
+            if st == "done" and os.path.exists((it.get("job") or {}).get("output") or ""):
+                return True
+        return False
+
     def _start_url(self, url: str, label: str = "", visible: bool = False):
+        if self._has_download(url):
+            log.info("auto-download: %s is already on this PC / downloading - skipped", url)
+            QTimer.singleShot(500, self.tick)
+            return
         m = re.search(r"/episode/(\d+)", url or "")
         known = self.lib.episode_ids.get(m.group(1)) if m else None
         if known:
@@ -161,6 +177,11 @@ class AutoDownloader:
             cur["label"] = naming.strip_site(items[0].get("pageTitle") or "", cur["url"]) or cur["label"]
         log.info("auto-download: %s - %d buttons, %d captured, %d streams", cur["label"], ev.get("found") or 0,
                  sum(1 for t in tried if t["captured"]), len(items))
+        if not items and self._has_download(cur["url"]):   # its link went to an earlier, unfinished download
+            log.info("auto-download: %s - already downloading / downloaded", cur["label"])
+            self.current = None
+            QTimer.singleShot(2000, self.tick)
+            return
         if not items:
             why = "timed out" if ev.get("timeout") else \
                 f"no free server played ({len(tried)} tried)" if tried else "no server buttons found"
