@@ -1,17 +1,21 @@
 """Auto-download: new episodes of the shows you switched it on for, with no clicks.
 
 Every minute (inside the download schedule, e.g. at night, when one is set in Settings):
-  1. pick the next episode to fetch: shows marked "auto" (library.json `auto_dl`), the next `auto_ahead`
-     (default 2) episodes after your progress that are out on AniList and not on this PC yet;
-  2. find its exact aniplus page (`Library.watch_link`; search pages are skipped);
-  3. offer it to the browser extension (`/auto-next`): it opens the page in a small window, waits out the
-     loading screen, tries every FREE server button (never the 🔒 donor ones) and reports (`/auto-done`);
-  4. the captured servers are compared (`servers.py`: working, sound, resolution, real bitrate, speed) and the
-     best one is downloaded straight away - no window to confirm.
-One episode at a time; an episode that fails is retried later (at most 3 times a day).
+  1. pick episodes to fetch: shows marked "auto" (library.json `auto_dl`), the next `auto_ahead`
+     (default 2) episodes after your progress that are out on AniList and not on this PC yet - plus any
+     episodes asked for by hand (a whole season from the show page, `POST /auto-try`), now;
+  2. find each one's exact aniplus page (`Library.watch_link`; search pages are skipped);
+  3. offer them to the browser extension (`/auto-next`), up to `auto_parallel` (default 3) at once: each opens
+     in its OWN minimized, muted window/tab; Chrome tags every request with its tab, so each capture belongs to
+     exactly one episode page (no mix-ups); the free server buttons are tried (never the 🔒 donor ones) and
+     each page reports back (`/auto-done`);
+  4. the captured servers OF THAT PAGE are compared (`servers.py`: working, sound, resolution, real bitrate,
+     speed) and the best one is downloaded straight away - no window to confirm.
+An episode that fails is retried later (at most 3 times a day; from the hand line: 2 more times at its end).
 Needs Chrome (with the extension) running while the PC is on.
 """
 
+import os
 import re
 import threading
 import time
@@ -20,7 +24,7 @@ from PySide6.QtCore import QTimer
 
 import jobs
 import servers
-from config import get as setting, in_schedule
+from config import in_schedule
 from logs import log
 
 FAIL_LIMIT = 3
@@ -32,22 +36,36 @@ class AutoDownloader:
         from show_page import _Bus
         self.w = window
         self.bus = _Bus()
-        self.current: dict | None = None
-        self._resolving = False
+        self.jobs: dict[str, dict] = {}          # id -> job being tried in the browser right now
+        self._resolving = 0
         self.failures: dict[str, list] = {}   # "mid:ep" -> [count, last time]
         self.last_result = ""
-        self.waiting: list[tuple] = []   # (episode page, label) asked for by hand: done one by one, now
+        self.waiting: list[tuple] = []        # (episode page, label, visible, tries) asked for by hand
 
-    # ------------------------------------------------------------------ what to fetch
+    # ------------------------------------------------------------------ settings / helpers
     @property
     def lib(self):
         return self.w.lib
 
-    def ahead(self) -> int:
+    @property
+    def current(self) -> dict | None:
+        """The oldest job in the browser (None when idle)."""
+        return min(self.jobs.values(), key=lambda j: j["start"]) if self.jobs else None
+
+    def _int_setting(self, key: str, default: int, top: int) -> int:
         try:
-            return max(1, int(self.w.m.settings.get("auto_ahead") or 2))
+            return max(1, min(top, int(self.w.m.settings.get(key) or default)))
         except (TypeError, ValueError):
-            return 2
+            return default
+
+    def ahead(self) -> int:
+        return self._int_setting("auto_ahead", 2, 24)
+
+    def parallel(self) -> int:
+        return self._int_setting("auto_parallel", 3, 6)
+
+    def _busy_with(self, url: str) -> bool:
+        return any(_same_page(j["url"], url) for j in self.jobs.values())
 
     def candidates(self) -> list[tuple[int, int]]:
         out = []
@@ -65,6 +83,8 @@ class AutoDownloader:
                     break
                 if ep in dl.get(mid, {}) or self.lib.not_out(mid, ep):
                     continue
+                if any(j["mid"] == mid and j["ep"] == ep for j in self.jobs.values()):
+                    continue
                 url = self.lib.episode_url(mid, ep)
                 if any(_same_page(u, url) for u in downloading):
                     continue
@@ -78,49 +98,50 @@ class AutoDownloader:
 
     # ------------------------------------------------------------------ the loop
     def tick(self):
-        if self.current and time.time() - self.current["start"] > JOB_TIMEOUT:
-            self._fail("the browser didn't report back (is Chrome open with the Video Capture extension?)")
-        if self.current or self._resolving:
-            return
-        if self.waiting:   # asked for by hand (a whole season...): now, whatever the schedule
-            url, label, visible, *tries = self.waiting.pop(0)
-            self._start_url(url, label, visible)
-            if self.current:
-                self.current["manual"] = tries[0] if tries else 0
-            return
-        if not self.lib.auto_shows:
-            return
-        if not in_schedule(self.w.m.settings):
-            return
-        cands = self.candidates()
-        if not cands:
-            return
-        mid, ep = cands[0]
-        self._resolving = True
+        for j in list(self.jobs.values()):
+            if time.time() - j["start"] > JOB_TIMEOUT:
+                self._fail(j, "the browser didn't report back (is Chrome open with the Video Capture extension?)")
+        guard = 0
+        while len(self.jobs) + self._resolving < self.parallel() and guard < 50:
+            guard += 1
+            if self.waiting:   # asked for by hand (a whole season...): now, whatever the schedule
+                url, label, visible, *tries = self.waiting.pop(0)
+                job = self._start_url(url, label, visible)
+                if job:
+                    job["manual"] = tries[0] if tries else 0
+                continue
+            if not self.lib.auto_shows or not in_schedule(self.w.m.settings):
+                return
+            cands = [c for c in self.candidates() if c not in getattr(self, "_resolving_eps", set())]
+            if not cands:
+                return
+            self._resolve(*cands[0])
+
+    def _resolve(self, mid: int, ep: int):
+        self._resolving += 1
+        self._resolving_eps = getattr(self, "_resolving_eps", set()) | {(mid, ep)}
 
         def got(url, message):
-            self._resolving = False
+            self._resolving -= 1
+            self._resolving_eps.discard((mid, ep))
             if "/episode/" not in (url or ""):
                 self._note_fail(mid, ep, "no exact aniplus page yet (open the show on aniplus once)")
-                return
-            self.start(mid, ep, url)
+            elif not self._busy_with(url):
+                self.start(mid, ep, url)
+            QTimer.singleShot(500, self.tick)
         self.lib.watch_link(mid, ep, got)
 
     def try_now(self, url: str, label: str = "", visible: bool = False) -> str:
         """Download this aniplus episode page soon (best free server, no window), whatever the schedule.
-        Several requests wait in line and are done one after the other."""
-        if any(_same_page(w[0], url) for w in self.waiting) or (self.current and _same_page(self.current["url"], url)):
+        Several requests wait in line; `auto_parallel` of them are tried at the same time."""
+        if any(_same_page(w[0], url) for w in self.waiting) or self._busy_with(url):
             return "That episode is already in the auto-download line."
-        if self.current or self._resolving:
-            self.waiting.append((url, label, visible))
-            return f"Added to the auto-download line ({len(self.waiting)} waiting)."
-        self._start_url(url, label, visible)
-        if self.current:
-            self.current["manual"] = 0
-        return ""
+        self.waiting.append((url, label, visible, 0))
+        self.tick()
+        n = len(self.waiting)
+        return f"Added to the auto-download line ({n} waiting)." if n else ""
 
     def _has_download(self, url: str) -> bool:
-        import os
         for it in self.w.m.items:
             if not _same_page(it.get("pageUrl"), url):
                 continue
@@ -131,46 +152,50 @@ class AutoDownloader:
                 return True
         return False
 
-    def _start_url(self, url: str, label: str = "", visible: bool = False):
+    def _start_url(self, url: str, label: str = "", visible: bool = False) -> dict | None:
         if self._has_download(url):
             log.info("auto-download: %s is already on this PC / downloading - skipped", url)
-            QTimer.singleShot(500, self.tick)
-            return
+            return None
+        if self._busy_with(url):
+            return None
         m = re.search(r"/episode/(\d+)", url or "")
         known = self.lib.episode_ids.get(m.group(1)) if m else None
         if known:
-            self.start(int(known[0]), int(known[1]), url, visible=visible)
-        else:
-            self.start(None, None, url, label or "this episode", visible)
+            return self.start(int(known[0]), int(known[1]), url, visible=visible)
+        return self.start(None, None, url, label or "this episode", visible)
 
-    def start(self, mid, ep, url: str, label: str = "", visible: bool = False):
+    def start(self, mid, ep, url: str, label: str = "", visible: bool = False) -> dict:
         from anilist import title_of
         if mid and title_of(self.lib.media_for(mid)):
             label = f"{title_of(self.lib.media_for(mid))} episode {ep}"
-        self.current = {"id": f"{mid}-{ep}-{int(time.time())}", "mid": mid, "ep": ep, "url": url,
-                        "start": time.time(), "label": label or url, "visible": visible}
+        import uuid
+        job = {"id": uuid.uuid4().hex[:12], "mid": mid, "ep": ep, "url": url,   # unique, even in the same ms
+               "start": time.time(), "label": label or url, "visible": visible}
+        self.jobs[job["id"]] = job
         if self.w.m.server:
-            self.w.m.server.offer_auto({"id": self.current["id"], "url": url, "visible": visible})
-        log.info("auto-download: offered %s (%s)", self.current["label"], url)
-        self.w.status(f"Auto-download: opening {self.current['label']} in the browser…")
+            self.w.m.server.offer_auto({"id": job["id"], "url": url, "visible": visible})
+        log.info("auto-download: offered %s (%s), %d in the browser", job["label"], url, len(self.jobs))
+        self.w.status(f"Auto-download: opening {job['label']} in the browser…")
+        return job
 
     def owns(self, item: dict) -> bool:
-        """Captures of the page being auto-downloaded: no download window for them."""
-        return bool(self.current) and _same_page(item.get("pageUrl"), self.current["url"])
+        """Captures of a page being auto-downloaded: no download window for them."""
+        return self._busy_with(item.get("pageUrl"))
 
     # ------------------------------------------------------------------ result
     def done(self, ev: dict):
-        cur = self.current
-        if not cur or (ev.get("id") != cur["id"] and not _same_page(ev.get("pageUrl"), cur["url"])):
-            return   # (same page with another id = the browser finished it for the app before a restart)
+        cur = self.jobs.get(ev.get("id")) or next(
+            (j for j in self.jobs.values() if _same_page(ev.get("pageUrl"), j["url"])), None)
+        if not cur:   # (same page with another id = the browser finished it for the app before a restart)
+            return
         tried = ev.get("tried") or []
         since = (cur["start"] - 10) * 1000   # only this visit's captures: older links have expired
+        # ONLY this page's captures: the browser tags each request with its own tab, the tab with its page
         items = [it for it in self.w.m.items if _same_page(it.get("pageUrl"), cur["url"]) and not it.get("hidden")
                  and not it.get("job_state") and (it.get("info") or it.get("status") == "error")
                  and (it.get("time") or 0) >= since]
         for it in items:
-            it.setdefault("server", "")
-            if not it["server"]:
+            if not it.get("server"):
                 it["server"] = "default server"   # loaded with the page, before any button (usually ניסיון)
         if cur["label"].startswith(("#", "http", "this episode")) and items:
             import naming
@@ -179,14 +204,13 @@ class AutoDownloader:
                  sum(1 for t in tried if t["captured"]), len(items))
         if not items and self._has_download(cur["url"]):   # its link went to an earlier, unfinished download
             log.info("auto-download: %s - already downloading / downloaded", cur["label"])
-            self.current = None
-            QTimer.singleShot(2000, self.tick)
+            self._finish(cur)
             return
         if not items:
             why = "aniplus's own page for it is broken (Application error)" if ev.get("broken") else \
                 "timed out" if ev.get("timeout") else \
                 f"no free server played ({len(tried)} tried)" if tried else "no server buttons found"
-            self._fail(why)
+            self._fail(cur, why)
             return
 
         def work():
@@ -196,38 +220,42 @@ class AutoDownloader:
             return servers.rank(items)
 
         def chosen(ranked):
-            if self.current is not cur:
+            if cur["id"] not in self.jobs:
                 return
             best = ranked[0]
             if not servers.score(best)[0]:
-                self._fail("none of the captured servers works")
+                self._fail(cur, "none of the captured servers works")
+                return
+            if not _same_page(best.get("pageUrl"), cur["url"]):   # never another page's stream
+                self._fail(cur, "internal mix-up guard: a stream of another page")
                 return
             info = best["info"]
             uri = servers.media_playlist(best)
             qi = next((k for k, q in enumerate(info.get("qualities") or []) if q.get("uri") == uri), 0)
             job = jobs.make_job(best, self.w.m.settings, qi, start_now=True)
             if not self.w.m.queue_download(best, job):
-                self._fail("it is already downloading")
+                self._fail(cur, "it is already downloading")
                 return
             label = (best.get("server") or "best server") + " · " + servers.label(best, short=True)
             self.last_result = f"Auto-download started: {cur['label']} ({label})"
-            log.info("auto-download: %s", self.last_result)
+            log.info("auto-download: %s -> %s", self.last_result, job["output"])
             self.w.status(self.last_result)
             self.w.notify("Auto-download", f"{cur['label']} is downloading ({label})", False)
-            self.current = None
-            QTimer.singleShot(2000, self.tick)   # next one in line
+            self._finish(cur)
 
         threading.Thread(target=lambda: self.bus.call.emit(chosen, work()), daemon=True).start()
 
-    def _fail(self, why: str):
-        cur, self.current = self.current, None
-        QTimer.singleShot(2000, self.tick)
-        if cur and cur.get("manual") is not None and cur["manual"] < 2:   # from the line: back to its end
-            self.waiting.append((cur["url"], cur["label"], cur.get("visible", False), cur["manual"] + 1))
+    def _finish(self, job: dict):
+        self.jobs.pop(job["id"], None)
+        QTimer.singleShot(1500, self.tick)   # next ones in line
+
+    def _fail(self, job: dict, why: str):
+        self._finish(job)
+        if job.get("manual") is not None and job["manual"] < 2:   # from the line: back to its end
+            self.waiting.append((job["url"], job["label"], job.get("visible", False), job["manual"] + 1))
             why += " - will try again at the end of the line"
-        if cur:
-            self._note_fail(cur["mid"], cur["ep"], why, cur["label"])
-            self.w.notify("Auto-download", f"{cur['label']}: {why}", True)
+        self._note_fail(job["mid"], job["ep"], why, job["label"])
+        self.w.notify("Auto-download", f"{job['label']}: {why}", True)
 
     def _note_fail(self, mid, ep, why: str, label: str = ""):
         n, _ = self.failures.get(f"{mid}:{ep}", [0, 0])
@@ -241,4 +269,4 @@ class AutoDownloader:
 
 def _same_page(a, b) -> bool:
     norm = lambda u: (u or "").split("#")[0].split("?")[0].rstrip("/").replace("://www.", "://")  # noqa: E731
-    return bool(a) and norm(a) == norm(b)
+    return bool(a) and bool(b) and norm(a) == norm(b)

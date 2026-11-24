@@ -219,7 +219,10 @@ async function flushWatched() {
 // Retry regularly, so captures made while the app was closed arrive once it starts.
 chrome.alarms.create("flush", { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener((a) => {
-  if (a.name === "flush") { enqueue(flushUnsent); enqueue(flushWatched); checkAuto(); checkUpdate(); }
+  if (a.name === "flush") {
+    enqueue(flushUnsent); enqueue(flushWatched);
+    (async () => { await checkUpdate(); await checkAuto(); })();   // never update while auto pages are open
+  }
 });
 
 // Loaded unpacked from the app's folder: when the app has a newer copy, reload to use it (no manual reload).
@@ -250,13 +253,20 @@ async function checkAuto() {
   for (const [tabId, job] of Object.entries(tabs)) {   // stuck pages
     if (Date.now() - job.start > AUTO_TIMEOUT) await finishAuto(Number(tabId), { timeout: true, tried: [] });
   }
-  if (Object.keys(await getAutoTabs()).length) return;   // one at a time
-  let job = null;
-  try {
-    const r = await fetch(APP_URL + "/auto-next");
-    if (r.ok) job = (await r.json()).job;
-  } catch (e) { return; }   // app not running
-  if (!job || !/^https:\/\/(www\.)?aniplus\.co\/episode\/\d+/.test(job.url || "")) return;
+  // several at once (the app decides how many it offers); each page in its own window, so every captured
+  // request carries its own tab id = its own episode page - streams can't get mixed between episodes
+  for (let n = 0; n < 6; n++) {
+    let job = null;
+    try {
+      const r = await fetch(APP_URL + "/auto-next");
+      if (r.ok) job = (await r.json()).job;
+    } catch (e) { return; }   // app not running
+    if (!job) return;
+    if (/^https:\/\/(www\.)?aniplus\.co\/episode\/\d+/.test(job.url || "")) await openAuto(job);
+  }
+}
+
+async function openAuto(job) {
   // own window, minimized (out of the way), tab muted: nothing is ever heard, nothing takes the focus
   const win = await chrome.windows.create({ url: job.url, focused: false, state: job.visible ? "normal" : "minimized" });
   const tab = win.tabs && win.tabs[0];
@@ -265,7 +275,17 @@ async function checkAuto() {
   const t = await getAutoTabs();
   t[tab.id] = { id: job.id, url: job.url, windowId: win.id, start: Date.now() };
   await setAutoTabs(t);
+  const { autoWindows = [] } = await chrome.storage.local.get("autoWindows");   // survives a reload
+  await chrome.storage.local.set({ autoWindows: [...autoWindows, win.id] });
 }
+
+// After the extension reloads (update), auto windows it opened before are no longer tracked: close them.
+(async () => {
+  const { autoWindows = [] } = await chrome.storage.local.get("autoWindows");
+  const tracked = new Set(Object.values(await getAutoTabs()).map((j) => j.windowId));
+  for (const id of autoWindows) if (!tracked.has(id)) chrome.windows.remove(id).catch(() => {});
+  await chrome.storage.local.set({ autoWindows: autoWindows.filter((id) => tracked.has(id)) });
+})();
 
 async function finishAuto(tabId, result) {
   const t = await getAutoTabs();
@@ -280,6 +300,8 @@ async function finishAuto(tabId, result) {
                              timeout: !!result.timeout, broken: !!result.broken }) });
   } catch (e) { /* app gone */ }
   setTimeout(() => chrome.windows.remove(job.windowId).catch(() => {}), 2000);
+  const { autoWindows = [] } = await chrome.storage.local.get("autoWindows");
+  await chrome.storage.local.set({ autoWindows: autoWindows.filter((id) => id !== job.windowId) });
 }
 
 // ads: a tab opened by the auto window's page is closed at once

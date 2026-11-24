@@ -113,8 +113,11 @@ class _Handler(BaseHTTPRequestHandler):
             return self._reply(200, {"app": "video-capture", "version": 1})
         if self.path == "/ext-version":   # the extension copy shipped with the app (the browser reloads if newer)
             return self._reply(200, {"version": _ext_version()})
-        if self.path == "/auto-next":   # an episode page the app wants opened for auto-download (taken once)
-            job, self.server.auto_job = self.server.auto_job, None
+        if self.path == "/auto-next":   # episode pages the app wants opened for auto-download (each taken once)
+            try:
+                job = self.server.auto_jobs.pop(0)
+            except IndexError:
+                job = None
             return self._reply(200, {"job": job})
         if self.path == "/hidden":
             # URLs the app decided are not worth showing (single-quality parts of a
@@ -172,12 +175,12 @@ class CaptureServer:
         self.events: "queue.Queue[dict]" = queue.Queue()  # watched episodes, AniList sign-in
         self._httpd.events = self.events
         self._httpd.hidden = frozenset()
-        self._httpd.auto_job = None
+        self._httpd.auto_jobs = []
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
 
-    def offer_auto(self, job: dict | None):
-        """{id, url} for the extension to open (it polls /auto-next every 30 s)."""
-        self._httpd.auto_job = job
+    def offer_auto(self, job: dict):
+        """{id, url} for the extension to open (it polls /auto-next every 30 s; several can wait)."""
+        self._httpd.auto_jobs.append(job)
 
     def set_hidden(self, urls):
         self._httpd.hidden = frozenset(urls)  # swapped atomically; read by handler threads
