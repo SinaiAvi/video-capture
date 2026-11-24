@@ -318,6 +318,21 @@ f.write_bytes(b"x")
 slib.downloaded([{"job_state": "done", "job": {"output": str(f)}, "pageUrl": "https://aniplus.co/episode/999001",
                   "pageTitle": "whatever"}])
 check("download remembers its AniList episode", slib.file_episode(str(f)) == (p2["id"], 2))
+saved_entry = dict(slib.entries[p2["id"]])
+slib.map[show_key("Slime Test", p2["season"])] = p2["id"]   # linked by name to Part 2 (like Dr. Stone)
+slib.entries[p2["id"]].update(status="CURRENT", progress=1)
+n = sum(j["episodes"] for j in p1) + 2
+msg = slib._watched_by_title("file:///x.mkv", f"Slime Test S{p2['season']:02d}E{n:02d}")
+check("VLC/file name 'E14' of a split season marks Part 2 episode 2 (not Part 2 finished)",
+      slib.entries[p2["id"]]["progress"] == 2 and slib.entries[p2["id"]]["status"] == "CURRENT", msg)
+total = sum(j["episodes"] for j in p1) + p2["episodes"]
+msg = slib._watched_by_title("file:///x.mkv", f"Slime Test S{p2['season']:02d}E{total + 5:02d}")
+check("an episode number past the end never finishes a season", slib.entries[p2["id"]]["progress"] == 2
+      and "nothing was marked" in msg, msg)
+wait(slib, lambda: not slib.pending)
+slib.entries[p2["id"]] = saved_entry   # later tests use this list as it was
+slib.map.pop(show_key("Slime Test", p2["season"]))
+
 check("... also with the other kind of slashes", slib.file_episode(str(f).replace("\\", "/")) == (p2["id"], 2))
 links = []
 slib.watch_link(182205, 2, lambda u, m: links.append(u))

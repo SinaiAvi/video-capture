@@ -679,7 +679,26 @@ class Library:
             self.listener.library_changed()
             where = "AniList or Trakt" if self.trakt_signed_in else "AniList"
             return f"Watched {label} - open Library to match it to {where} once"
-        return self._mark(mid, p["episode"], label)
+        mid, ep = self.in_season(mid, p["episode"])
+        return self._mark(mid, ep, label)
+
+    def in_season(self, media_id: int, episode: int) -> tuple[int, int]:
+        """A season split into parts on AniList, numbered on in file names (S04E14): find the part and its own
+        episode number (Part 1 has 12 -> Part 2 episode 2). Seasons that aren't split are left as they are."""
+        line = self.season_line(media_id)
+        me = next((i for i in line if i["id"] == media_id), None)
+        if not me or not me.get("season"):
+            return media_id, episode
+        parts = [i for i in line if i.get("season") == me["season"]]
+        if len(parts) < 2:
+            return media_id, episode
+        n = episode
+        for i in parts:
+            eps = i.get("episodes")
+            if not eps or n <= eps:
+                return i["id"], n
+            n -= eps
+        return media_id, episode
 
     # ------------------------------------------------------------------ Trakt (TV & movies)
     @property
@@ -1009,6 +1028,12 @@ class Library:
         current = (e or {}).get("progress") or 0
         if e is not None and episode <= current:
             return ""  # already counted
+        total = ((e or {}).get("media") or {}).get("episodes") or (self.franchise.get(str(media_id)) or {}).get(
+            "episodes")
+        if total and episode > total:   # never "finish" a season from a number it doesn't have
+            name = title_of(((e or {}).get("media")) or self.media_for(media_id)) or label
+            log.warning("not marked: %s episode %s, but %s has %s episodes", label, episode, name, total)
+            return f"Watched {label} - but {name} has only {total} episodes, so nothing was marked"
         media = (e or {}).get("media")
         if e is None:
             media = self.media_for(media_id) if str(media_id) in self.franchise else \
