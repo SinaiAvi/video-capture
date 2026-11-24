@@ -1,0 +1,594 @@
+"""Phone link: the Anime Tracker phone app talks to THIS PC - no cloud database, nothing paid.
+
+A small JSON API on its own port (9615), reachable from the home Wi-Fi and - away from home - through
+Tailscale (free for personal use: the phone reaches the PC at its 100.x.y.z address, encrypted, no port
+forwarding). Off until switched on in Settings → Phone. Every request needs the pairing code ("token",
+`settings.json` `phone_token`), shown as a QR code in Settings; the phone scans it once.
+
+    GET  /api/hello                 {"app": "video-capture", "api": 1, "name": <PC name>}
+    GET  /api/downloaded            {"shows": {"<AniList id>": {"<episode>": {"size": bytes, "name": file}}},
+                                     "busy": [{"id", "ep", "state": "line"|"chrome"|"downloading", "progress"}]}
+    GET  /api/status                auto-download: paused, Chrome seen, in Chrome now, line, history
+    POST /api/download              {"id": <AniList id>, "episodes": [3, 4]} or {"id": .., "season": true}
+                                    -> into the auto-download line (best free server, no window)
+    GET  /api/file/<id>/<episode>   the downloaded file (HTTP range requests -> the phone can seek)
+
+Resources: an idle ThreadingHTTPServer (a few MB, no CPU); nothing on the PC polls - the phone asks.
+Requests are answered from the UI thread's data (`_Ui.run`), files are streamed from the server thread.
+"""
+
+import hmac
+import ipaddress
+import json
+import mimetypes
+import os
+import re
+import secrets
+import socket
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import quote, urlparse, parse_qs
+
+from PySide6.QtCore import QObject, Qt, Signal
+
+from logs import log
+
+PORT = int(os.environ.get("VC_PHONE_PORT", "9615"))
+TOKEN_CHARS = "abcdefghjkmnpqrstuvwxyz23456789"   # no 0/o, 1/l/i: easy to type from the screen
+MAX_BODY = 64 * 1024
+BAD_LIMIT = 20          # wrong codes from one address within BAD_WINDOW -> locked out for BAD_WINDOW
+BAD_WINDOW = 600
+CHUNK = 256 * 1024
+
+
+def new_token() -> str:
+    return "".join(secrets.choice(TOKEN_CHARS) for _ in range(16))
+
+
+def is_tailscale(ip: str) -> bool:
+    try:
+        return ipaddress.ip_address(ip) in ipaddress.ip_network("100.64.0.0/10")
+    except ValueError:
+        return False
+
+
+def addresses() -> list[str]:
+    """This PC's IPv4 addresses the phone may reach: home network first, then Tailscale (100.x)."""
+    found: set[str] = set()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            found.add(info[4][0])
+    except OSError:
+        pass
+    try:   # the address of the default route (a UDP "connect" sends nothing)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))
+            found.add(s.getsockname()[0])
+    except OSError:
+        pass
+    ips = [ip for ip in found if not ip.startswith(("127.", "169.254.", "0."))]
+
+    def rank(ip):
+        a = ipaddress.ip_address(ip)
+        return (0 if a.is_private and not is_tailscale(ip) and ip.startswith("192.168.") else
+                1 if a.is_private and not is_tailscale(ip) else 2 if is_tailscale(ip) else 3, ip)
+    return sorted(ips, key=rank)
+
+
+def pair_link(token: str, hosts: list[str], port: int = PORT, name: str = "") -> str:
+    """What the QR code holds; the phone opens it (camera app or the in-app scanner)."""
+    return (f"animetracker://pc-link?n={quote(name or socket.gethostname())}&p={port}"
+            f"&h={quote(','.join(hosts), safe=',')}&t={token}")
+
+
+def parse_range(header: str | None, size: int) -> tuple[int, int] | None:
+    """'bytes=a-b' / 'bytes=a-' / 'bytes=-n' -> (first, last) inclusive; None = whole file; (-1, -1) = bad."""
+    if not header:
+        return None
+    m = re.fullmatch(r"\s*bytes=(\d*)-(\d*)\s*", header)
+    if not m or (not m.group(1) and not m.group(2)):
+        return (-1, -1)
+    if not m.group(1):
+        n = int(m.group(2))
+        return (max(0, size - n), size - 1) if n > 0 else (-1, -1)
+    first = int(m.group(1))
+    last = int(m.group(2)) if m.group(2) else size - 1
+    if first >= size or last < first:
+        return (-1, -1)
+    return first, min(last, size - 1)
+
+
+class _Ui(QObject):
+    """Server thread -> UI thread: run(fn) runs fn on the UI thread and returns its result."""
+    _go = Signal(object)
+
+    def __init__(self):
+        super().__init__()
+        self._go.connect(lambda job: job(), Qt.QueuedConnection)
+
+    def run(self, fn, timeout: float = 15):
+        box, done = {}, threading.Event()
+
+        def job():
+            try:
+                box["v"] = fn()
+            except Exception as e:   # noqa: BLE001 - reported to the phone as a 500
+                log.exception("phone link: %s", e)
+                box["e"] = e
+            done.set()
+        self._go.emit(job)
+        if not done.wait(timeout):
+            raise TimeoutError("the app is busy")
+        if "e" in box:
+            raise box["e"]
+        return box["v"]
+
+
+class PhoneLink:
+    """Owned by the main window (`w.lib`, `w.m`, `w.auto`, `w.status`)."""
+
+    def __init__(self, window, port: int = PORT):
+        self.w = window
+        self.port = port
+        self.ui = _Ui()
+        self.httpd = None
+        self.error = ""
+        self.last_seen = 0.0       # when the phone last asked something (Settings shows it)
+        self.last_phone = ""
+        self._bad: dict[str, list[float]] = {}
+        self._pages: dict[str, tuple] = {}   # aniplus episode page id -> (AniList id, episode) asked by the phone
+
+    # ------------------------------------------------------------------ settings
+    @property
+    def settings(self) -> dict:
+        return self.w.m.settings
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.settings.get("phone_link"))
+
+    @property
+    def token(self) -> str:
+        t = self.settings.get("phone_token")
+        if not isinstance(t, str) or len(t) < 12:
+            t = self.settings["phone_token"] = new_token()
+            self.w.m.save_settings()
+        return t
+
+    def new_token(self) -> str:
+        """A new pairing code: the phone has to scan it again (the old one stops working at once)."""
+        self.settings["phone_token"] = new_token()
+        self.w.m.save_settings()
+        return self.settings["phone_token"]
+
+    def set_enabled(self, on: bool):
+        self.settings["phone_link"] = bool(on)
+        self.w.m.save_settings()
+        self.apply()
+
+    def link(self) -> str:
+        return pair_link(self.token, addresses(), self.port)
+
+    # ------------------------------------------------------------------ server
+    def apply(self):
+        """Start or stop the server to match the setting."""
+        if self.enabled and not self.httpd:
+            self.start()
+        elif not self.enabled and self.httpd:
+            self.stop()
+
+    def start(self, host: str = "0.0.0.0"):
+        if self.httpd:
+            return
+        try:
+            httpd = _Server((host, self.port), _Handler)
+        except OSError as e:
+            self.error = f"Port {self.port} is busy ({e.strerror or e})"
+            log.info("phone link: %s", self.error)
+            return
+        httpd.daemon_threads = True
+        httpd.link = self
+        self.httpd, self.error = httpd, ""
+        threading.Thread(target=httpd.serve_forever, daemon=True, name="phone-link").start()
+        log.info("phone link: listening on port %d (%s)", self.port, ", ".join(addresses()))
+
+    def stop(self):
+        if self.httpd:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+            self.httpd = None
+            log.info("phone link: stopped")
+
+    @property
+    def running(self) -> bool:
+        return self.httpd is not None
+
+    # ------------------------------------------------------------------ auth
+    def allowed(self, ip: str, given: str | None) -> bool | None:
+        """True = right code; False = wrong; None = this address is locked out for a while."""
+        now = time.time()
+        bad = [t for t in self._bad.get(ip, []) if now - t < BAD_WINDOW]
+        self._bad[ip] = bad
+        if len(bad) >= BAD_LIMIT:
+            return None
+        if given and hmac.compare_digest(given.encode(), self.token.encode()):
+            return True
+        bad.append(now)
+        return False
+
+    # ------------------------------------------------------------------ answers (UI thread)
+    def hello(self) -> dict:
+        return {"app": "video-capture", "api": 1, "name": socket.gethostname()}
+
+    def _episode_of(self, url: str):
+        m = re.search(r"/episode/(\d+)", url or "")
+        known = (self.w.lib.episode_ids.get(m.group(1)) or self._pages.get(m.group(1))) if m else None
+        return (int(known[0]), int(known[1])) if known else (None, None)
+
+    def downloaded(self) -> dict:
+        shows = {}
+        for mid, eps in self.w.lib.downloaded(self.w.m.items).items():
+            row = {}
+            for ep, path in eps.items():
+                try:
+                    size = os.path.getsize(path)
+                except OSError:
+                    continue
+                row[str(ep)] = {"size": size, "name": Path(path).name}
+            if row:
+                shows[str(mid)] = row
+        return {"shows": shows, "busy": self._busy()}
+
+    def _busy(self) -> list[dict]:
+        out, seen = [], set()
+
+        def add(mid, ep, state, progress=None):
+            if mid and ep is not None and (mid, ep) not in seen:
+                seen.add((mid, ep))
+                out.append({"id": mid, "ep": ep, "state": state, "progress": progress})
+        for it in self.w.m.items:
+            if it.get("job_state") in ("queued", "downloading", "paused"):
+                mid, ep = self._episode_of(it.get("pageUrl"))
+                p = it.get("progress") or {}
+                frac = round(p["done"] / p["total"], 3) if p.get("total") else None
+                add(mid, ep, "downloading", frac)
+        auto = getattr(self.w, "auto", None)
+        if auto is not None:
+            for j in auto.jobs.values():
+                mid, ep = (j.get("mid"), j.get("ep")) if j.get("mid") else self._episode_of(j["url"])
+                add(mid, ep, "chrome")
+            for url, *_ in auto.waiting:
+                add(*self._episode_of(url), "line")
+            for url, mid, ep in getattr(self, "_resolving", []):
+                add(mid, ep, "line")
+        return out
+
+    def status(self) -> dict:
+        auto = getattr(self.w, "auto", None)
+        if auto is None:
+            return {"auto": False}
+        server = getattr(self.w.m, "server", None)
+        seen = getattr(server, "extension_seen", 0) if server else 0
+        return {
+            "auto": True,
+            "paused": auto.paused(),
+            "chromeSeenAgo": round(time.time() - seen) if seen else None,
+            "inChrome": [{"label": j["label"], "id": j.get("mid"), "ep": j.get("ep"),
+                          "since": round(j["start"])} for j in auto.jobs.values()],
+            "line": [dict(zip(("id", "ep"), self._episode_of(w[0])), label=w[1] or w[0]) for w in auto.waiting],
+            "history": [{"time": round(h["time"]), "label": h["label"], "text": h["text"], "ok": h["ok"]}
+                        for h in auto.history[:30]],
+            "busy": self._busy(),
+        }
+
+    def download(self, body: dict) -> dict:
+        """Episodes asked for by the phone -> the auto-download line (skips ones on the PC / not out yet)."""
+        from anilist import title_of
+        try:
+            mid = int(body.get("id"))
+        except (TypeError, ValueError):
+            return {"ok": False, "message": "No AniList id."}
+        lib, auto = self.w.lib, getattr(self.w, "auto", None)
+        if auto is None:
+            return {"ok": False, "message": "Auto-download isn't available in this version."}
+        media = lib.media_for(mid)
+        if body.get("season"):
+            total = media.get("episodes") or ((media.get("nextAiringEpisode") or {}).get("episode") or 1) - 1
+            eps = list(range(1, min(int(total or 0), 500) + 1))
+        else:
+            eps = sorted({int(e) for e in body.get("episodes") or [] if isinstance(e, int) and 0 < e < 5000})
+        if not eps:
+            return {"ok": False, "message": "No episodes to download (the PC doesn't know how many there are)."}
+        have = lib.downloaded(self.w.m.items).get(mid, {})
+        busy = {(b["id"], b["ep"]) for b in self._busy()}
+        on_pc = [e for e in eps if e in have]
+        waiting = [e for e in eps if e not in have and (mid, e) in busy]
+        not_out = [e for e in eps if e not in have and (mid, e) not in busy and lib.not_out(mid, e)]
+        todo = [e for e in eps if e not in on_pc and e not in waiting and e not in not_out]
+        name = (body.get("title") or "")[:200] or title_of(media) if media else (body.get("title") or f"#{mid}")
+        self._resolving = getattr(self, "_resolving", [])
+        for ep in todo:
+            label = f"{name} episode {ep}"
+            entry = ("", mid, ep)
+            self._resolving.append(entry)
+
+            def got(url, message, label=label, entry=entry):
+                if entry in self._resolving:
+                    self._resolving.remove(entry)
+                if "/episode/" not in (url or ""):
+                    auto._record(label, "asked by the phone - no exact aniplus page yet (open the show on "
+                                        "aniplus once)", False)
+                    return
+                m = re.search(r"/episode/(\d+)", url)
+                self._pages[m.group(1)] = (mid, entry[2])
+                auto.try_now(url, label)
+            lib.watch_link(mid, ep, got)
+        parts = []
+        if todo:
+            parts.append(f"{len(todo)} episode{'s' if len(todo) != 1 else ''} into the PC's download line")
+        if on_pc:
+            parts.append(f"{len(on_pc)} already on the PC")
+        if waiting:
+            parts.append(f"{len(waiting)} already in the line")
+        if not_out:
+            parts.append(f"{len(not_out)} not out yet")
+        msg = (", ".join(parts) or "Nothing to do") + "."
+        if todo:
+            self.w.status(f"Phone: {name} - {msg}")
+        return {"ok": True, "asked": todo, "onPc": on_pc, "waiting": waiting, "notOut": not_out,
+                "message": msg[0].upper() + msg[1:]}
+
+    def file_for(self, mid: int, ep: int) -> str | None:
+        return self.w.lib.downloaded(self.w.m.items).get(mid, {}).get(ep)
+
+
+class _Server(ThreadingHTTPServer):
+    allow_reuse_address = False
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+class _Handler(BaseHTTPRequestHandler):
+    server_version = "VideoCapture-Phone/1"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    @property
+    def link(self) -> PhoneLink:
+        return self.server.link
+
+    def _json(self, code: int, body: dict):
+        data = json.dumps(body, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        if code >= 400:
+            self.close_connection = True   # (a refused POST's body was never read)
+            self.send_header("Connection", "close")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def _auth(self) -> bool:
+        given = None
+        h = self.headers.get("Authorization") or ""
+        if h.lower().startswith("bearer "):
+            given = h[7:].strip()
+        if not given:
+            given = (parse_qs(urlparse(self.path).query).get("t") or [None])[0]
+        ok = self.link.allowed(self.client_address[0], given)
+        if ok is None:
+            self._json(429, {"error": "too many wrong codes - wait 10 minutes"})
+            return False
+        if not ok:
+            self._json(401, {"error": "wrong or missing pairing code (scan the QR code in the PC's Settings → Phone)"})
+            return False
+        self.link.last_seen = time.time()
+        self.link.last_phone = self.client_address[0]
+        return True
+
+    def _ui(self, fn):
+        try:
+            return self.link.ui.run(fn)
+        except TimeoutError:
+            self._json(503, {"error": "the PC app is busy, try again"})
+        except Exception as e:   # noqa: BLE001
+            self._json(500, {"error": str(e)[:200]})
+        return None
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        if not self._auth():
+            return
+        path = urlparse(self.path).path
+        if path == "/api/hello":
+            return self._json(200, self.link.hello())
+        if path == "/api/downloaded":
+            r = self._ui(self.link.downloaded)
+            return r is not None and self._json(200, r)
+        if path == "/api/status":
+            r = self._ui(self.link.status)
+            return r is not None and self._json(200, r)
+        m = re.fullmatch(r"/api/file/(\d+)/(\d+)", path)
+        if m:
+            mid, ep = int(m.group(1)), int(m.group(2))
+            f = self._ui(lambda: self.link.file_for(mid, ep) or "")
+            if f is None:
+                return
+            if not f or not os.path.isfile(f):
+                return self._json(404, {"error": "that episode isn't on the PC"})
+            return self._send_file(f)
+        self._json(404, {"error": "not found"})
+
+    def do_POST(self):
+        if not self._auth():
+            return
+        path = urlparse(self.path).path
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0 or length > MAX_BODY:
+            return self._json(400, {"error": "bad length"})
+        try:
+            body = json.loads(self.rfile.read(length))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return self._json(400, {"error": "bad json"})
+        if path == "/api/download" and isinstance(body, dict):
+            r = self._ui(lambda: self.link.download(body))
+            return r is not None and self._json(200 if r.get("ok") else 400, r)
+        self._json(404, {"error": "not found"})
+
+    def _send_file(self, f: str):
+        size = os.path.getsize(f)
+        rng = parse_range(self.headers.get("Range"), size)
+        if rng == (-1, -1):
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{size}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        first, last = rng or (0, size - 1)
+        length = max(0, last - first + 1)
+        ctype = mimetypes.guess_type(f)[0] or ("video/x-matroska" if f.lower().endswith(".mkv") else
+                                                "application/octet-stream")
+        self.send_response(206 if rng else 200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        if rng:
+            self.send_header("Content-Range", f"bytes {first}-{last}/{size}")
+        self.send_header("Content-Disposition", "inline; filename*=UTF-8''" + quote(Path(f).name))
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        try:
+            with open(f, "rb") as fh:
+                fh.seek(first)
+                left = length
+                while left > 0:
+                    chunk = fh.read(min(CHUNK, left))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+        except (ConnectionError, OSError):
+            pass   # the phone seeked / closed the player
+
+
+# ====================================================================== Settings → Phone
+def settings_card(link: PhoneLink):
+    """The "Phone (Anime Tracker)" card in Settings: switch, QR code, addresses, Tailscale steps."""
+    from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
+    from PySide6.QtWidgets import (QApplication, QCheckBox, QFrame, QHBoxLayout, QLabel, QPushButton,
+                                   QVBoxLayout)
+    import qr
+
+    card = QFrame()
+    card.setObjectName("card")
+    lay = QVBoxLayout(card)
+    lay.setContentsMargins(16, 14, 16, 14)
+    lay.setSpacing(8)
+    title = QLabel("Phone (Anime Tracker app)")
+    title.setObjectName("sectionTitle")
+    lay.addWidget(title)
+
+    def muted(text):
+        lab = QLabel(text)
+        lab.setObjectName("muted")
+        lab.setWordWrap(True)
+        lab.setTextFormat(Qt.RichText)
+        lab.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        lab.setOpenExternalLinks(True)
+        return lab
+    lay.addWidget(muted("The phone app shows which episodes are on this PC (⬇), asks this PC to download "
+                        "episodes or whole seasons (auto-download, best free server), plays files from this PC, "
+                        "and tells you when they are ready. No cloud database: this PC is the server - it "
+                        "only answers when the phone asks (a few MB of memory, no CPU while idle)."))
+    on = QCheckBox("Let the Anime Tracker phone app connect to this PC")
+    on.setChecked(link.enabled)
+    lay.addWidget(on)
+    state = muted("")
+    lay.addWidget(state)
+    row = QHBoxLayout()
+    pic = QLabel()
+    pic.setFixedSize(236, 236)
+    pic.setStyleSheet("background: white; border-radius: 6px;")
+    pic.setAlignment(Qt.AlignCenter)
+    row.addWidget(pic)
+    info = QVBoxLayout()
+    details = muted("")
+    info.addWidget(details)
+    btns = QHBoxLayout()
+    copy = QPushButton("Copy pairing link")
+    renew = QPushButton("New code")
+    renew.setToolTip("Makes a new pairing code: phones paired with the old one have to scan again")
+    btns.addWidget(copy)
+    btns.addWidget(renew)
+    btns.addStretch()
+    info.addLayout(btns)
+    info.addStretch()
+    row.addLayout(info, 1)
+    box = QFrame()
+    box.setLayout(row)
+    lay.addWidget(box)
+    lay.addWidget(muted(
+        "<b>Away from home (free, no port forwarding, no cloud):</b> install "
+        "<a href='https://tailscale.com/download'>Tailscale</a> on this PC and on the phone (Play Store), sign "
+        "in to both with the same account (free personal plan). The PC gets an address like "
+        "<b>100.x.y.z</b> - it appears above once Tailscale runs; scan the code again so the phone knows it. "
+        "Keep Tailscale on in the phone's VPN switch. The phone tries the home address first, then Tailscale."
+        "<br><b>Windows Firewall:</b> when Windows asks, allow Video Capture on <b>private</b> networks "
+        "(and public too if the phone can't connect through Tailscale). The pairing code protects every request; "
+        "at home the files travel unencrypted over your Wi-Fi, through Tailscale they are encrypted."))
+
+    def draw():
+        running = link.running
+        if link.enabled and running:
+            seen = (f" · phone last connected {time.strftime('%H:%M', time.localtime(link.last_seen))} "
+                    f"from {link.last_phone}") if link.last_seen else " · the phone hasn't connected yet"
+            state.setText(f"<b>On</b> - listening on port {link.port}{seen}")
+        elif link.enabled:
+            state.setText(f"<b>Not running:</b> {link.error or 'starting…'}")
+        else:
+            state.setText("Off - the phone can't reach this PC.")
+        box.setVisible(link.enabled)
+        if not link.enabled:
+            return
+        ips = addresses()
+        lines = []
+        for ip in ips:
+            kind = "Tailscale (away from home)" if is_tailscale(ip) else "home network"
+            lines.append(f"<b>{ip}</b> - {kind}")
+        if not any(is_tailscale(ip) for ip in ips):
+            lines.append("<i>no Tailscale address (see below)</i>")
+        details.setText("Scan this with the phone's camera (or Anime Tracker → Settings → PC link → Scan).<br>"
+                        "Or type it in:<br>Address: " + "<br>".join(lines) +
+                        f"<br>Port: <b>{link.port}</b><br>Code: <b>{link.token}</b>")
+        m = qr.matrix(link.link())
+        n = len(m) + 8
+        img = QImage(n, n, QImage.Format_RGB32)
+        img.fill(QColor("white"))
+        p = QPainter(img)
+        for y, r in enumerate(m):
+            for x, v in enumerate(r):
+                if v:
+                    p.fillRect(x + 4, y + 4, 1, 1, QColor("black"))
+        p.end()
+        pic.setPixmap(QPixmap.fromImage(img).scaled(228, 228, Qt.KeepAspectRatio, Qt.FastTransformation))
+
+    on.toggled.connect(lambda v: (link.set_enabled(v), draw()))
+    copy.clicked.connect(lambda: QApplication.clipboard().setText(link.link()))
+    renew.clicked.connect(lambda: (link.new_token(), draw()))
+    draw()
+    return card

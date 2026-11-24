@@ -543,6 +543,10 @@ class SettingsDialog(QDialog):
         lay.addLayout(erow)
         root.addWidget(card)
 
+        if getattr(parent, "phone", None) is not None:   # Phone (Anime Tracker app): QR code, Tailscale
+            from phone_link import settings_card
+            root.addWidget(settings_card(parent.phone))
+
         btns = QHBoxLayout()
         btns.addStretch()
         cancel = QPushButton("Cancel")

@@ -175,6 +175,8 @@ class MainWindow(QMainWindow):
         self._auto_timer.timeout.connect(self.auto.tick)
         self._auto_timer.start(60_000)
         QTimer.singleShot(30_000, self.auto.tick)
+        from phone_link import PhoneLink
+        self.phone = PhoneLink(self)                   # the Anime Tracker phone app (Settings → Phone)
         naming.EXACT = self.lib.exact_numbers          # aniplus downloads named with AniList's numbering
         self.lib.downloaded(self.m.items)               # remember which AniList episode each download is
         QTimer.singleShot(3000, self.m.clear_downloaded_captures)   # leftovers of episodes already downloaded
@@ -185,6 +187,7 @@ class MainWindow(QMainWindow):
         self._build()
         self.apply_theme()
         self.m.start()
+        self.phone.apply()
         # catch up on aniplus pages of earlier captures/downloads whose show isn't known yet (e.g. pages
         # read by an older version that dropped shows without an AniList id on aniplus)
         unknown = []
@@ -947,6 +950,7 @@ class MainWindow(QMainWindow):
             if isValid(p):
                 p.close()
         self.lib.save()
+        self.phone.stop()
         self.m.close()
         self.tray.close()
         event.accept()

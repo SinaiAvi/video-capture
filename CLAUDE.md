@@ -182,8 +182,28 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
    **Still to do:** background tab opens the episode, waits out the
    loading screen, tries the free buttons (handles ad tabs + repeated play clicks), ranks, downloads the best
    with NO confirmation; a **schedule** (e.g. at night) so files are ready in the morning; and **"download on
-   PC" from the phone** while away (needs the small cloud DB) - file ready when home. Existing settings have
+   PC" from the phone** while away - now done without any cloud DB, see 7 (phone link). Existing settings have
    a download schedule (`schedule_enabled/from/to`) to build on.
+
+7. **Phone link** (`phone_link.py`, built 2026-11-24): the Anime Tracker phone app talks to THIS PC - no cloud
+   database (the user refuses paid DBs). Own port **9615**, bound to all interfaces, **off by default**:
+   Settings → "Phone (Anime Tracker app)" card (`settings_card`, inserted at the end of `SettingsDialog`)
+   switches it (`settings.json` `phone_link`) and shows the QR code (`qr.py`, own tiny encoder, byte mode
+   v1-10, no package) + addresses + port + pairing code (`phone_token`, 16 chars, "New code" replaces it).
+   QR/pairing link: `animetracker://pc-link?n=<pc>&p=9615&h=<lan ip>,<100.x tailscale ip>&t=<code>`.
+   Every request needs `Authorization: Bearer <code>` (or `?t=`), constant-time compare; 20 wrong codes from one
+   address in 10 min → 429 for 10 min. API: `GET /api/hello`, `GET /api/downloaded` (AniList id → episode →
+   size/name from `Library.downloaded()`, + `busy` = downloading / in Chrome / in line with exact ids),
+   `GET /api/status` (auto-download paused, Chrome last seen, in Chrome, line, history), `POST /api/download
+   {id, episodes[] | season:true, title}` (skips on-PC / busy / `not_out`, resolves `watch_link` → `auto.try_now`),
+   `GET|HEAD /api/file/<id>/<ep>` (streams the file, HTTP ranges → the phone can seek). Handlers run on server
+   threads; data is read on the UI thread via `_Ui.run` (queued signal + wait). Nothing on the PC polls - the
+   phone asks (idle cost: a few MB). gui.py: `self.phone = PhoneLink(self)`, `phone.apply()` after
+   `m.start()`, `phone.stop()` on close. Windows Firewall asks on first switch-on (allow private networks).
+   **Away from home = Tailscale** (free personal plan): install on PC + phone, same account; the PC's
+   100.x address appears in the card; scan again. Phone tries home address first, then Tailscale.
+   Test: `tests/test_phone.py` (also writes the QR fixture for the phone's ZXing test via `VC_QR_FIXTURE`).
+   Not yet tried with the real phone / real Tailscale (emulator e2e against a fake PC passed).
 
 ## Accounts, keys, data (never commit these)
 - Data dir `%LOCALAPPDATA%\VideoCapture\`: `settings.json` (AniList client id, Trakt client id, OpenSubtitles
@@ -205,7 +225,7 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
 ## Build / run / test / install
 - Run from source: `python app\main.py` (needs `PySide6-Essentials` + `PySide6-Addons` 6.12, Python 3.14).
 - Tests: `python tests\run_all.py` (or single `python -X utf8 tests\test_<x>.py`): naming, engine, manager,
-  extension (real Edge), gui, library, franchise, trakt, local, player (subtitle sync + player window), exe. Offline fakes; a few live checks
+  extension (real Edge), gui, library, franchise, trakt, local, player (subtitle sync + player window), phone, exe. Offline fakes; a few live checks
   (AniList/aniplus reachability) skip when offline.
 - Build: `python build.py` → `dist\Video Capture\` (~333 MB, PyInstaller, bundles ffmpeg + extension).
 - **Installed copy**: `%LOCALAPPDATA%\Programs\Video Capture\VideoCapture.exe`; Desktop + Start-menu
@@ -225,8 +245,8 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
   ask before installing) for exact positions in apps that support it.
 - Intro times only when AniSkip/IntroDB have them; could add local detection (audio fingerprint across
   episodes of a season, like Jellyfin's intro skipper).
-- Phone ↔ PC: "Download on PC" from the phone and downloaded marks on the phone need a small cloud DB
-  (not started). Phone still uses old guessy aniplus links.
+- Phone ↔ PC: done through the phone link (section 7, PC = server, Tailscale away from home). Phone still
+  uses old guessy aniplus links for "Watch".
 - Ideas listed earlier: stats, notifications for new episodes, scores/notes, recommendations, smarter
   player ("streamer") features.
 
