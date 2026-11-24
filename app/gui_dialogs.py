@@ -480,6 +480,14 @@ class SettingsDialog(QDialog):
         self.ahead.setRange(1, 12)
         self.ahead.setValue(int(settings.get("auto_ahead") or 2))
         arow.addWidget(self.ahead)
+        arow.addSpacing(18)
+        arow.addWidget(_label("Try this many at once:"))
+        self.auto_par = _no_arrows(QSpinBox())
+        self.auto_par.setRange(1, 6)
+        self.auto_par.setValue(int(settings.get("auto_parallel") or 3))
+        self.auto_par.setToolTip("Episodes opened in Chrome at the same time (each in its own minimized, muted "
+                                 "window - every stream is tied to its own tab, so files never get mixed up)")
+        arow.addWidget(self.auto_par)
         arow.addStretch()
         lay.addLayout(arow)
         root.addWidget(card)
@@ -541,7 +549,7 @@ class SettingsDialog(QDialog):
             schedule_enabled=self.sched.isChecked(), schedule_from=f, schedule_to=t,
             organize=self.organize.isChecked(), minimize_to_tray=self.tray.isChecked(),
             notify=self.notify.isChecked(), theme="dark" if self.theme.currentIndex() == 0 else "light",
-            auto_ahead=int(self.ahead.value()))
+            auto_ahead=int(self.ahead.value()), auto_parallel=int(self.auto_par.value()))
         self.on_save()
         self.accept()
 
