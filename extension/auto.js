@@ -39,6 +39,10 @@
     for (let i = 0; i < 120 && !buttons.length; i++) {   // loading screen first
       await sleep(1000);
       buttons = freeButtons();
+      if (/Application error|server-side exception/.test(((document.body && document.body.innerText) || "").slice(0, 400))) {
+        await ask({ type: "auto-finished", tried: [], found: 0, broken: true });   // aniplus's own page is broken
+        return;
+      }
     }
     const name = (b) => (b.innerText || "").trim().replace(/\s+/g, " ").slice(0, 40);
     buttons.sort((a, b) => (/ניסיון/.test(name(b)) ? 1 : 0) - (/ניסיון/.test(name(a)) ? 1 : 0));

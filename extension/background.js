@@ -277,7 +277,7 @@ async function finishAuto(tabId, result) {
   try {
     await fetch(APP_URL + "/auto-done", { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id: job.id, pageUrl: job.url, tried: result.tried || [], found: result.found || 0,
-                             timeout: !!result.timeout }) });
+                             timeout: !!result.timeout, broken: !!result.broken }) });
   } catch (e) { /* app gone */ }
   setTimeout(() => chrome.windows.remove(job.windowId).catch(() => {}), 2000);
 }
@@ -417,7 +417,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       if (sender.tab) chrome.tabs.sendMessage(sender.tab.id, { type: "vc-play" }).catch(() => {});
       reply({ ok: true });
     } else if (msg.type === "auto-finished") {
-      if (sender.tab) await finishAuto(sender.tab.id, { tried: msg.tried || [], found: msg.found || 0 });
+      if (sender.tab) await finishAuto(sender.tab.id, { tried: msg.tried || [], found: msg.found || 0, broken: !!msg.broken });
       reply({ ok: true });
     } else if (msg.type === "server") {
       if (sender.tab && typeof msg.name === "string") {

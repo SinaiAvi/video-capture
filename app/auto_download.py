@@ -183,7 +183,8 @@ class AutoDownloader:
             QTimer.singleShot(2000, self.tick)
             return
         if not items:
-            why = "timed out" if ev.get("timeout") else \
+            why = "aniplus's own page for it is broken (Application error)" if ev.get("broken") else \
+                "timed out" if ev.get("timeout") else \
                 f"no free server played ({len(tried)} tried)" if tried else "no server buttons found"
             self._fail(why)
             return
