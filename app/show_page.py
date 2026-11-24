@@ -219,11 +219,18 @@ class ShowWindow(QWidget):
         self.add_btn.clicked.connect(self.add_to_list)
         self.status_btn = QPushButton()
         self.status_btn.clicked.connect(self.status_menu)
+        self.auto_btn = QPushButton()
+        self.auto_btn.setCheckable(True)
+        self.auto_btn.setToolTip("Download the next episodes of this show by itself (inside the download schedule, "
+                                 "e.g. at night): it opens the episode in Chrome, tries the free servers and "
+                                 "downloads the best one.")
+        self.auto_btn.clicked.connect(lambda on: self.lib.set_auto(self.mid, on))
         self.trailer_btn = QPushButton("Trailer")
         self.trailer_btn.clicked.connect(self.open_trailer)
         self.anilist_btn = QPushButton("AniList")
         self.anilist_btn.clicked.connect(lambda: webbrowser.open(f"https://anilist.co/anime/{self.mid}"))
-        for b in (self.watch_btn, self.play_btn, self.add_btn, self.status_btn, self.trailer_btn, self.anilist_btn):
+        for b in (self.watch_btn, self.play_btn, self.add_btn, self.status_btn, self.auto_btn, self.trailer_btn,
+                  self.anilist_btn):
             b.setCursor(Qt.PointingHandCursor)
             btns.addWidget(b)
         btns.addStretch()
@@ -397,6 +404,10 @@ class ShowWindow(QWidget):
             self.status_btn.setText(f"{STATUS_LABEL.get(e['status'], e['status'])} · "
                                     f"{e.get('progress') or 0}/{total or '?'}  ▾")
         self.play_btn.setVisible(bool(self._downloaded(self.mid)))
+        auto = self.mid in self.lib.auto_shows
+        self.auto_btn.setVisible(bool(on))
+        self.auto_btn.setChecked(auto)
+        self.auto_btn.setText("⬇ Auto-download: on" if auto else "⬇ Auto-download")
         self.trailer_btn.setVisible(bool((d.get("trailer") or {}).get("site") == "youtube"))
 
     def status_menu(self):
@@ -614,10 +625,23 @@ class ShowWindow(QWidget):
         menu.addAction(f"Mark watched up to episode {n}", lambda: (self.lib.set_progress(
             mid, n, None, self.lib.media_for(mid)), self.refresh()))
         menu.addAction("Open on aniplus", lambda: webbrowser.open(self.lib.episode_url(mid, n)))
+        auto = getattr(self.w, "auto", None)
+        if auto is not None and n not in self._downloaded(mid):
+            menu.addAction("Download automatically (best free server)", lambda: self._auto_one(mid, n))
         dl = self._downloaded(mid)
         if n in dl:
             menu.addAction("Play downloaded file", lambda: self.w.play_file(dl[n], mid, n))
         menu.exec(self.episodes.viewport().mapToGlobal(pos))
+
+    def _auto_one(self, mid: int, n: int):
+        def got(url, message):
+            if "/episode/" not in (url or ""):
+                self.w.status("No exact aniplus page for that episode yet - open the show on aniplus once.")
+                return
+            msg = self.w.auto.try_now(url)
+            self.w.status(msg or f"Opening episode {n} in Chrome to try the free servers - the best one "
+                                 "downloads by itself.")
+        self.lib.watch_link(mid, n, got)
 
     # ------------------------------------------------------------------ about
     def _fill_about(self, d: dict):

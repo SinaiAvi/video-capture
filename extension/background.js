@@ -219,7 +219,66 @@ async function flushWatched() {
 // Retry regularly, so captures made while the app was closed arrive once it starts.
 chrome.alarms.create("flush", { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener((a) => {
-  if (a.name === "flush") { enqueue(flushUnsent); enqueue(flushWatched); }
+  if (a.name === "flush") { enqueue(flushUnsent); enqueue(flushWatched); checkAuto(); }
+});
+
+// ---- auto-download: the app asks for an episode page to be opened and its free servers tried (auto.js).
+// The page opens in its own small window (players don't start in background tabs); ad tabs it opens are closed.
+const AUTO_TIMEOUT = 5 * 60 * 1000;
+async function getAutoTabs() {
+  const { autoTabs = {} } = await chrome.storage.session.get("autoTabs");
+  return autoTabs;
+}
+async function setAutoTabs(t) { await chrome.storage.session.set({ autoTabs: t }); }
+
+async function checkAuto() {
+  const tabs = await getAutoTabs();
+  for (const [tabId, job] of Object.entries(tabs)) {   // stuck pages
+    if (Date.now() - job.start > AUTO_TIMEOUT) await finishAuto(Number(tabId), { timeout: true, tried: [] });
+  }
+  if (Object.keys(await getAutoTabs()).length) return;   // one at a time
+  let job = null;
+  try {
+    const r = await fetch(APP_URL + "/auto-next");
+    if (r.ok) job = (await r.json()).job;
+  } catch (e) { return; }   // app not running
+  if (!job || !/^https:\/\/(www\.)?aniplus\.co\/episode\/\d+/.test(job.url || "")) return;
+  const win = await chrome.windows.create({ url: job.url, focused: false, state: "normal", width: 1000, height: 760 });
+  const tab = win.tabs && win.tabs[0];
+  if (!tab) return;
+  const t = await getAutoTabs();
+  t[tab.id] = { id: job.id, url: job.url, windowId: win.id, start: Date.now() };
+  await setAutoTabs(t);
+}
+
+async function finishAuto(tabId, result) {
+  const t = await getAutoTabs();
+  const job = t[tabId];
+  if (!job) return;
+  delete t[tabId];
+  await setAutoTabs(t);
+  await enqueue(flushUnsent);   // every capture reaches the app before it decides
+  try {
+    await fetch(APP_URL + "/auto-done", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: job.id, pageUrl: job.url, tried: result.tried || [], found: result.found || 0,
+                             timeout: !!result.timeout }) });
+  } catch (e) { /* app gone */ }
+  setTimeout(() => chrome.windows.remove(job.windowId).catch(() => {}), 2000);
+}
+
+// ads: a tab opened by the auto window's page is closed at once
+chrome.tabs.onCreated.addListener(async (tab) => {
+  const t = await getAutoTabs();
+  const wins = new Set(Object.values(t).map((j) => j.windowId));
+  const openers = new Set(Object.keys(t).map(Number));
+  if ((tab.openerTabId && openers.has(tab.openerTabId)) || (wins.has(tab.windowId) && !openers.has(tab.id))) {
+    setTimeout(() => chrome.tabs.remove(tab.id).catch(() => {}), 300);
+  }
+});
+chrome.windows.onCreated.addListener(async (w) => {   // ad popup windows while an auto page is open
+  const t = await getAutoTabs();
+  if (!Object.keys(t).length || w.type !== "popup") return;
+  setTimeout(() => chrome.windows.remove(w.id).catch(() => {}), 300);
 });
 chrome.runtime.onStartup.addListener(() => enqueue(flushUnsent));
 
@@ -332,6 +391,18 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       const ok = item ? await sendToApp(item) : false;
       if (item && ok) { item.sent = true; await setTabItems(msg.tabId, items); }
       reply({ ok });
+    } else if (msg.type === "auto-am-i") {
+      const tab = sender.tab ? (await getAutoTabs())[sender.tab.id] : null;
+      reply({ auto: !!tab });
+    } else if (msg.type === "auto-count") {
+      const items = sender.tab ? await getTabItems(sender.tab.id) : [];
+      reply({ count: items.filter((x) => x.kind !== "key").length });
+    } else if (msg.type === "auto-play") {
+      if (sender.tab) chrome.tabs.sendMessage(sender.tab.id, { type: "vc-play" }).catch(() => {});
+      reply({ ok: true });
+    } else if (msg.type === "auto-finished") {
+      if (sender.tab) await finishAuto(sender.tab.id, { tried: msg.tried || [], found: msg.found || 0 });
+      reply({ ok: true });
     } else if (msg.type === "server") {
       if (sender.tab && typeof msg.name === "string") {
         await chrome.storage.session.set({ ["server_" + sender.tab.id]: { name: msg.name.slice(0, 40), t: Date.now() } });

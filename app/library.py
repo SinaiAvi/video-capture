@@ -61,6 +61,7 @@ class Library:
         self.pending: dict[str, dict] = d.get("pending", {})            # media id -> {status, progress}
         self.resume: dict[str, float] = d.get("resume", {})             # file path -> seconds
         self.file_ids: dict[str, list] = d.get("file_ids", {})          # downloaded file -> [AniList id, episode]
+        self.auto_shows: set[int] = {int(x) for x in d.get("auto_dl", [])}  # shows whose new episodes download alone
         self._exact_cache: dict[str, dict | None] = {}
         # AniList media id -> aniplus show: {anime_id, season, episodes: {n: url}, seasons, fetched}
         self.shows: dict[str, dict] = d.get("shows", {})
@@ -110,7 +111,7 @@ class Library:
 
     def save(self):
         data = {"map": self.map, "urls": self.urls, "unmatched": self.unmatched, "pending": self.pending,
-                "resume": self.resume, "file_ids": self.file_ids, "shows": self.shows, "episode_ids": self.episode_ids,
+                "resume": self.resume, "file_ids": self.file_ids, "auto_dl": sorted(self.auto_shows), "shows": self.shows, "episode_ids": self.episode_ids,
                 "aniplus": self.aniplus, "ui": self.ui,
                 "franchise": self.franchise, "trakt_map": self.trakt_map, "trakt_pending": self.trakt_pending,
                 "trakt_shows": self.trakt_shows, "local_folders": self.local_folders,
@@ -1246,6 +1247,12 @@ class Library:
             if t and os.path.exists(f["path"]):
                 out.setdefault(t[0], {}).setdefault(t[1], f["path"])
         return out
+
+    def set_auto(self, media_id: int, on: bool):
+        """Auto-download new episodes of this show (auto_download.py)."""
+        (self.auto_shows.add if on else self.auto_shows.discard)(int(media_id))
+        self.save()
+        self.listener.library_changed()
 
     def file_episode(self, path: str) -> tuple[int, int] | None:
         """(AniList id, episode) of a file downloaded from an aniplus episode page - whatever its name."""

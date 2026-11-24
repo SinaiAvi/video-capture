@@ -169,7 +169,17 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
      headers → real bitrate + download speed (ties within 3% → faster wins); a playlist/pieces that don't load
      = not working. Server names: `extension/relay.js` notes the clicked aniplus button (not 🔒 ones) →
      `background.js` adds `server` to captures (≤3 min) → shown in the dialog (bidi-isolated).
-   **Planned auto-download (user wishes, not built):** background tab opens the episode, waits out the
+   **Auto-download (built 2026-11-24, `auto_download.py`):** shows switched on (show page "⬇ Auto-download",
+     Library right-click; `library.json` `auto_dl`) get their next `auto_ahead` (Settings, default 2) aired,
+     not-yet-on-PC episodes fetched one at a time, every minute inside the download schedule (if on).
+     App offers `{id,url}` at `GET /auto-next`; `background.js` polls every 30 s, opens it in its own small
+     unfocused window (players don't start in background tabs), closes ad tabs/popups; `extension/auto.js`
+     (top frame) waits for free buttons, tries each (ניסיון first, 🔒 never), nudges players (muted play,
+     big-play buttons, in every frame via `vc-play`) until a capture arrives or 25 s; then `POST /auto-done`.
+     App ranks with `servers.py` (measures real bitrate) and queues the best with `start_now` - no window
+     (`ask_download` skips pages `auto.owns`). Failures retried after 20 min, max 3/day. Show page episode
+     right-click "Download automatically" and `POST /auto-try {pageUrl}` start one now. Test: `test_auto.py`.
+   **Still to do:** background tab opens the episode, waits out the
    loading screen, tries the free buttons (handles ad tabs + repeated play clicks), ranks, downloads the best
    with NO confirmation; a **schedule** (e.g. at night) so files are ready in the morning; and **"download on
    PC" from the phone** while away (needs the small cloud DB) - file ready when home. Existing settings have
@@ -201,7 +211,7 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
 - **Installed copy**: `%LOCALAPPDATA%\Programs\Video Capture\VideoCapture.exe`; Desktop + Start-menu
   shortcuts point there. Update = stop `VideoCapture` process (closing only hides to tray!), then
   `robocopy "dist\Video Capture" "%LOCALAPPDATA%\Programs\Video Capture" /MIR`, start the exe.
-- Extension: loaded unpacked in the browser (user reloads it after changes; current version **1.5.0**).
+- Extension: loaded unpacked in the browser (user reloads it after changes; current version **1.6.0**).
 - Gotcha: closing the window minimizes to tray. Starting the exe again now sends `POST /show` to the running
   copy and exits (several copies used to run at once and overwrite each other's `library.json`).
 

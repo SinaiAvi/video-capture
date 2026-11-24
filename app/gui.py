@@ -168,6 +168,12 @@ class MainWindow(QMainWindow):
                            client_id=str(self.m.settings.get("anilist_client_id") or os.environ.get(
                                "ANILIST_CLIENT_ID", "")),
                            trakt_client_id=str(self.m.settings.get("trakt_client_id") or ""))
+        from auto_download import AutoDownloader
+        self.auto = AutoDownloader(self)               # new episodes of "auto" shows, inside the schedule
+        self._auto_timer = QTimer(self)
+        self._auto_timer.timeout.connect(self.auto.tick)
+        self._auto_timer.start(60_000)
+        QTimer.singleShot(30_000, self.auto.tick)
         naming.EXACT = self.lib.exact_numbers          # aniplus downloads named with AniList's numbering
         self.lib.downloaded(self.m.items)               # remember which AniList episode each download is
         self.players = []
@@ -441,6 +447,8 @@ class MainWindow(QMainWindow):
         self._remove_row(item["id"])
 
     def ask_download(self, item: dict, already: list[dict]):
+        if self.auto.owns(item):   # auto-download is trying this page's servers: it decides, no window
+            return
         page = item.get("pageUrl")
         same = next((x for x in self.open_dialogs() if page and x.item.get("pageUrl") == page), None)
         if same is not None:   # another server of the same episode: one window compares them
@@ -632,6 +640,12 @@ class MainWindow(QMainWindow):
                     self.show_window()
                     self.show_page("library")
                     self.lib.sign_in_with_token(token)
+            elif ev["type"] == "auto-done":
+                self.auto.done(ev)
+            elif ev["type"] == "auto-try":
+                msg = self.auto.try_now(ev["pageUrl"])
+                if msg:
+                    self.status(msg)
             elif ev["type"] == "visited":  # an aniplus show/episode page was opened: learn its links
                 self.lib.note_page(ev["pageUrl"], "")
             elif ev["type"] == "watched":

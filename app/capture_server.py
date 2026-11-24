@@ -66,6 +66,16 @@ def _clean_event(path: str, item) -> dict | None:
     page = item.get("pageUrl")
     if not isinstance(page, str) or not page.startswith(("http://", "https://")):
         return None
+    if path == "/auto-done":   # the extension finished trying the servers of an auto-download page
+        tried = item.get("tried") if isinstance(item.get("tried"), list) else []
+        return {"type": "auto-done", "id": str(item.get("id") or "")[:64], "pageUrl": page[:300],
+                "tried": [{"name": str(t.get("name") or "")[:40], "captured": bool(t.get("captured"))}
+                          for t in tried[:20] if isinstance(t, dict)],
+                "found": int(item.get("found") or 0) if isinstance(item.get("found"), int) else 0,
+                "timeout": bool(item.get("timeout"))}
+    if path == "/auto-try":   # "download this aniplus episode page automatically" (show page menu, tests)
+        ok = re.match(r"^https://(?:www\.)?aniplus\.co/episode/\d+$", page)
+        return {"type": "auto-try", "pageUrl": page} if ok else None
     if path == "/visited":  # only aniplus show/episode pages are of interest
         ok = re.match(r"^https://(?:www\.)?aniplus\.co/(?:anime|episode)/\d+", page)
         return {"type": "visited", "pageUrl": page[:300]} if ok else None
@@ -93,6 +103,9 @@ class _Handler(BaseHTTPRequestHandler):
             return self._reply(403, {"error": "forbidden"})
         if self.path == "/ping":
             return self._reply(200, {"app": "video-capture", "version": 1})
+        if self.path == "/auto-next":   # an episode page the app wants opened for auto-download (taken once)
+            job, self.server.auto_job = self.server.auto_job, None
+            return self._reply(200, {"job": job})
         if self.path == "/hidden":
             # URLs the app decided are not worth showing (single-quality parts of a
             # master playlist, ads) so the extension popup can hide them too.
@@ -102,7 +115,7 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not _origin_ok(self.headers.get("Origin")):
             return self._reply(403, {"error": "forbidden"})
-        if self.path not in ("/capture", "/watched", "/anilist-auth", "/visited", "/show"):
+        if self.path not in ("/capture", "/watched", "/anilist-auth", "/visited", "/show", "/auto-done", "/auto-try"):
             return self._reply(404, {"error": "not found"})
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -114,7 +127,7 @@ class _Handler(BaseHTTPRequestHandler):
             item = json.loads(self.rfile.read(length))
         except (json.JSONDecodeError, UnicodeDecodeError):
             return self._reply(400, {"error": "bad json"})
-        if self.path in ("/watched", "/anilist-auth", "/visited", "/show"):
+        if self.path in ("/watched", "/anilist-auth", "/visited", "/show", "/auto-done", "/auto-try"):
             event = _clean_event(self.path, item)
             if not event:
                 return self._reply(400, {"error": "bad item"})
@@ -149,7 +162,12 @@ class CaptureServer:
         self.events: "queue.Queue[dict]" = queue.Queue()  # watched episodes, AniList sign-in
         self._httpd.events = self.events
         self._httpd.hidden = frozenset()
+        self._httpd.auto_job = None
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+
+    def offer_auto(self, job: dict | None):
+        """{id, url} for the extension to open (it polls /auto-next every 30 s)."""
+        self._httpd.auto_job = job
 
     def set_hidden(self, urls):
         self._httpd.hidden = frozenset(urls)  # swapped atomically; read by handler threads

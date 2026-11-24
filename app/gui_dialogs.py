@@ -468,6 +468,23 @@ class SettingsDialog(QDialog):
         root.addWidget(card)
 
         card, lay = _card()
+        lay.addWidget(_label("Auto-download", "sectionTitle"))
+        lay.addWidget(_label("Shows you switch it on for (show page, or right-click a show in Library): their next "
+                             "episodes are fetched by themselves - Chrome opens the episode, the free servers are "
+                             "tried, the best one is downloaded with no window to confirm. With the schedule above "
+                             "on, this happens only between those hours (e.g. at night), so files are ready in the "
+                             "morning. Chrome must be open and the PC awake.", "muted", True))
+        arow = QHBoxLayout()
+        arow.addWidget(_label("Keep this many next episodes ready:"))
+        self.ahead = _no_arrows(QSpinBox())
+        self.ahead.setRange(1, 12)
+        self.ahead.setValue(int(settings.get("auto_ahead") or 2))
+        arow.addWidget(self.ahead)
+        arow.addStretch()
+        lay.addLayout(arow)
+        root.addWidget(card)
+
+        card, lay = _card()
         lay.addWidget(_label("Files and window", "sectionTitle"))
         self.organize = QCheckBox("Sort episodes into  <series>\\Season NN\\  folders (default for new downloads)")
         self.organize.setChecked(setting(settings, "organize"))
@@ -523,7 +540,8 @@ class SettingsDialog(QDialog):
             speed_limit_mbps=float(self.speed.value()), max_parallel=int(self.parallel.value()),
             schedule_enabled=self.sched.isChecked(), schedule_from=f, schedule_to=t,
             organize=self.organize.isChecked(), minimize_to_tray=self.tray.isChecked(),
-            notify=self.notify.isChecked(), theme="dark" if self.theme.currentIndex() == 0 else "light")
+            notify=self.notify.isChecked(), theme="dark" if self.theme.currentIndex() == 0 else "light",
+            auto_ahead=int(self.ahead.value()))
         self.on_save()
         self.accept()
 

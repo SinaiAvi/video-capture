@@ -917,6 +917,10 @@ class LibraryPage(QWidget):
             if m:
                 menu.addAction("Search on aniplus", lambda: webbrowser.open(self.w.lib.episode_url(mid, 10 ** 6)))
             if mid in self.w.lib.entries:
+                auto = menu.addAction("Auto-download new episodes")
+                auto.setCheckable(True)
+                auto.setChecked(mid in self.w.lib.auto_shows)
+                auto.toggled.connect(lambda on, m=mid: self.w.lib.set_auto(m, on))
                 menu.addSeparator()
                 menu.addAction(theme.icon("clear", self.w.colors["text"], 16), "Remove from list…\tDel",
                                self.remove_selected)
