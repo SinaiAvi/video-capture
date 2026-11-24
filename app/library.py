@@ -223,6 +223,7 @@ class Library:
             self.state, self.error = "idle", ""
             self.last_sync = time.time()
             self._auto_match_all()
+            self.auto_link_local()
             self.relink_shows()
             self.save()
             self.listener.library_changed()
@@ -845,9 +846,76 @@ class Library:
                 log.warning("library scan failed: %s", err)
                 return
             self.local_files = files
+            self.auto_link_local()
             self.save()
             self.listener.library_changed()
         self._run(lambda: local_library.scan(folders), done)
+
+    def auto_link_local(self) -> list[str]:
+        """Link shows on this PC to AniList without asking, when it is clear which show it is:
+        1. another file of the same show/season was downloaded from an aniplus page (exact AniList id);
+        2. the Hebrew name is one aniplus used for a page the app has read (exact AniList id);
+        3. the (English) name fits exactly one franchise on the list, and that franchise has that season.
+        Episodes already watched here are sent for 1 and 2 (sure), not for 3 (a name guess)."""
+        linked = []
+        # (normalised series, season) -> AniList id, from aniplus pages seen with the extension. Kept in
+        # library.json (`urls`), so it still works after the Downloads list is cleared.
+        known = {}
+        for key, eps in self.urls.items():
+            series, _, season = key.rpartition("|")
+            for url in eps.values():
+                m = aniplus.EPISODE_URL.match(url or "")
+                ex = self.episode_ids.get(m.group(1)) if m else None
+                if ex and series and season.isdigit():
+                    known[(_norm(series), int(season))] = int(ex[0])
+                    break
+        keys = {}
+        for f in self.local_files:
+            if f.get("series") and f.get("episode") is not None:
+                keys.setdefault(show_key(f["series"], f["season"]), (f["series"], f["season"], []))[2].append(f)
+        for key, (series, season, files) in keys.items():
+            if key in self.map or key in self.trakt_map:
+                continue
+            mid, sure = None, True
+            ids = {self.file_episode(f["path"])[0] for f in files if self.file_episode(f["path"])}
+            if len(ids) == 1:
+                mid = ids.pop()
+            elif (_norm(series), season) in known:
+                mid = known[(_norm(series), season)]
+            else:
+                mid, sure = self._franchise_match(series, season), False
+            if not mid:
+                continue
+            self.map[key] = mid
+            linked.append(series)
+            log.info("on this PC: '%s' season %s linked to AniList %s (%s)", series, season, mid,
+                     "sure" if sure else "by name")
+            if sure:
+                self.send_local_watched(series, season)
+        if linked:
+            self.save()
+        return linked
+
+    def _franchise_match(self, series: str, season: int) -> int | None:
+        """The season of the one franchise on the list whose names fit `series` (None if not exactly one)."""
+        guesses = [g for g in [_norm(series)] + [_norm(x) for x in titles_he.english_guesses(series)] if len(g) >= 4]
+        if not guesses:
+            return None
+        fits = []
+        for g in self.groups():
+            names = set()
+            for it in g["items"]:
+                m = (self.entries.get(it["id"]) or {}).get("media") or {}
+                for t in list((it.get("title") or {}).values()) + list((m.get("title") or {}).values()) +                         list(m.get("synonyms") or []):
+                    if t:
+                        names.add(_norm(t))
+            if any(n == gs or n.startswith(gs + " ") for gs in guesses for n in names):
+                fits.append(g)
+        if len(fits) != 1:
+            return None
+        line = self.season_line(fits[0]["items"][0]["id"])
+        part = next((i for i in line if i.get("season") == season), None)
+        return part["id"] if part else None
 
     def resolve_name(self, name: str, extra: list[dict] = ()) -> str | None:
         """Full path of a file name seen in a player's window title (library folders, downloads)."""

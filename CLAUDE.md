@@ -72,6 +72,12 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
      window titles of VLC/MPC-HC/BE/PotPlayer/mpv/KMPlayer/WMP + VLC's `%APPDATA%\vlc\vlc-qt-interface.ini`
      `[RecentsMRL]` (full paths + stop positions). Watched = open ≥90% of ffprobe length (pause can't be seen).
      **Untested with a real VLC session.**
+   - **Auto-link (On this PC)**: `Library.auto_link_local()` after each scan and sync: (1) a file of the
+     show/season has `file_ids` (aniplus download) → that id, (2) Hebrew name seen on aniplus pages (`urls`
+     keys, persisted - survives clearing Downloads) → exact id, (3) English name fits exactly one franchise on
+     the list → that season (`_franchise_match`). 1-2 also send already-watched episodes; 3 doesn't.
+     Split seasons: file numbers count on across parts (`Library.in_season`: S04E14 → Part 2 ep 2); `_mark`
+     refuses an episode past the entry's end.
 4. **On this PC**: user-chosen folders scanned (`local_library.scan`, release-name parser `parse_release`),
    Continue watching (positions from built-in player + VLC), shows/episodes/movies, play with resume.
 5. **Built-in player** (`player.py`, Qt Multimedia, FFmpeg backend): tracks, subtitle files (srt/vtt/ass,

@@ -333,6 +333,29 @@ wait(slib, lambda: not slib.pending)
 slib.entries[p2["id"]] = saved_entry   # later tests use this list as it was
 slib.map.pop(show_key("Slime Test", p2["season"]))
 
+print("\n--- On this PC: shows linked without asking")
+slib.urls[show_key("שם שנלמד מאניפלוס", 7)] = {"3": "https://aniplus.co/episode/999001"}
+before = dict(slib.map)
+slib.local_files = [
+    {"path": str(SDIR / "a" / "x S01E02.mkv"), "series": "Folder Of Downloads", "season": 1, "episode": 2,
+     "title": "x"},
+    {"path": str(f), "series": "Folder Of Downloads", "season": 1, "episode": 3, "title": "x"},
+    {"path": str(SDIR / "b.mkv"), "series": "שם שנלמד מאניפלוס", "season": 7, "episode": 1, "title": "b"},
+    {"path": str(SDIR / "c.mkv"), "series": "Tensei Shitara Slime Datta Ken", "season": 3, "episode": 5,
+     "title": "c"},
+    {"path": str(SDIR / "d.mkv"), "series": "Some Unknown Show", "season": 1, "episode": 1, "title": "d"},
+]
+got = slib.auto_link_local()
+check("a folder with an aniplus download is linked by that download",
+      slib.map.get(show_key("Folder Of Downloads", 1)) == p2["id"])
+check("a Hebrew name aniplus used is linked (kept in library.json, not the Downloads list)",
+      slib.map.get(show_key("שם שנלמד מאניפלוס", 7)) == p2["id"])
+check("an English release name is linked to the right season of the franchise",
+      slib.map.get(show_key("Tensei Shitara Slime Datta Ken", 3)) == 156822, str(got))
+check("unknown names are left for Link show…", show_key("Some Unknown Show", 1) not in slib.map)
+slib.map = before
+slib.local_files = []
+
 check("... also with the other kind of slashes", slib.file_episode(str(f).replace("\\", "/")) == (p2["id"], 2))
 links = []
 slib.watch_link(182205, 2, lambda u, m: links.append(u))
