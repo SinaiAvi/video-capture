@@ -151,6 +151,17 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
    - numpy + onnxruntime are imported by `subsync.py` → PyInstaller bundles them (exe folder grows ~50-80 MB);
      sync shows a message if numpy is missing, and skips the neural hearing without onnxruntime.
 
+6. **Best server** (`servers.py`): every server the user plays on one episode page is a capture with the same
+   `pageUrl`; they share ONE download window (`gui.ask_download` adds to an open dialog), ranked: working >
+   has sound > resolution > bitrate (HEVC/AV1/VP9 ×1.5). Playlists with codecs are judged as is; plain files /
+   single-quality playlists are probed with ffprobe (start of the stream only). Auto-switches to the best unless
+   the user picked a server. Test: `tests/test_servers.py`.
+   **aniplus episode pages (from the user, for the planned auto-download):** ~30-40 s loading screen
+   ("טוען את הפרק...") before the player; server buttons under the player: "שרת ניסיון" (trial server) is
+   usually the fastest; the coloured buttons with a 🔒 ("שרת תורמים" etc.) are premium - the user doesn't pay,
+   NEVER try them; usually ~5 more free servers, not always the same ones. Some servers have one resolution,
+   some lack sound, some don't work.
+
 ## Accounts, keys, data (never commit these)
 - Data dir `%LOCALAPPDATA%\VideoCapture\`: `settings.json` (AniList client id, Trakt client id, OpenSubtitles
   API key, download folder, …), `library.json` (list cache, maps, aniplus shows/episode ids, franchise graph,

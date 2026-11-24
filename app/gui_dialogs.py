@@ -5,7 +5,7 @@ import shutil
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QTime, Qt, QTimer
+from PySide6.QtCore import QTime, Qt, QTimer, Signal
 from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout,
                                QHBoxLayout, QLabel, QLayout, QLineEdit, QSizePolicy, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
                                QTimeEdit, QVBoxLayout, QWidget)
@@ -73,8 +73,14 @@ def unique_path(path: Path) -> Path:
 
 # ====================================================================== download popup
 class DownloadDialog(QDialog):
+    probed = Signal()   # a server was checked with ffprobe (from a thread)
+
     def __init__(self, parent, item: dict, settings: dict, on_download, already: list[dict]):
         super().__init__(parent)
+        self._items_source = lambda: list(getattr(getattr(parent, "m", None), "items", []) or [])
+        self.servers: list[dict] = []
+        self._server_touched = False
+        self._probing: set = set()
         self.item, self.info, self.settings, self.on_download = item, item["info"], settings, on_download
         self.setWindowTitle("Download video")
         self.setMinimumWidth(640)
@@ -104,6 +110,21 @@ class DownloadDialog(QDialog):
             root.addWidget(_banner(f"ℹ  Already downloaded: {Path(a['job']['output']).name} "
                                    f"({a['job']['quality']['label'].split(' · ')[0]}, "
                                    f"{fmt_size((a.get('result') or {}).get('size', 0))}){more}", "info"))
+
+        # servers tried on this episode page: each one is a capture; the best is chosen (servers.py)
+        self.server_card, sl = _card()
+        sg = QGridLayout()
+        sg.setHorizontalSpacing(14)
+        self.server = QComboBox()
+        self.server.activated.connect(self._server_picked)
+        sg.addWidget(_label("Server", "muted"), 0, 0)
+        sg.addWidget(self.server, 0, 1)
+        sg.setColumnStretch(1, 1)
+        sl.addLayout(sg)
+        self.server_note = _label("", "muted", wrap=True)
+        sl.addWidget(self.server_note)
+        root.addWidget(self.server_card)
+        self.probed.connect(self._fill_servers)
 
         card, lay = _card()
         grid = QGridLayout()
@@ -183,10 +204,97 @@ class DownloadDialog(QDialog):
         self._rename_timer.start(1000)
         self._quality_changed()
         self._show_warnings()
+        self.add_server(item)
 
         # Pop up above the browser like IDM, then behave like a normal window.
         self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
         QTimer.singleShot(1500, self._drop_top)
+
+    # ------------------------------------------------------------------ servers
+    def _siblings(self) -> list[dict]:
+        page = self.item.get("pageUrl")
+        if not page:
+            return [self.item]
+        out = []
+        for it in self._items_source():
+            if it.get("pageUrl") != page or it.get("job_state"):
+                continue
+            if it.get("hidden") or not (it.get("info") or it.get("status") == "error"):
+                continue
+            out.append(it)
+        return out
+
+    def add_server(self, item: dict):
+        """Another server of the same episode was captured: compare, and switch to the best one unless the user
+        picked a server by hand."""
+        if all(x is not item for x in self.servers):
+            self.servers.append(item)
+        self._fill_servers()
+
+    def _fill_servers(self):
+        import servers
+        for it in self._siblings():
+            if all(x is not it for x in self.servers):
+                self.servers.append(it)
+        for it in self.servers:
+            if servers.needs_probe(it) and id(it) not in self._probing:
+                self._probe(it)
+        ranked = servers.rank(self.servers)
+        order = {id(it): n + 1 for n, it in enumerate(sorted(self.servers, key=lambda x: x.get("time") or 0))}
+        self.server.blockSignals(True)
+        self.server.clear()
+        for k, it in enumerate(ranked):
+            star = "★ Best:  " if k == 0 and servers.score(it)[0] and len(ranked) > 1 else ""
+            busy = "  (checking…)" if id(it) in self._probing else ""
+            self.server.addItem(f"{star}Server {order[id(it)]} — {servers.label(it)}{busy}")
+        self.server.setCurrentIndex(next(k for k, it in enumerate(ranked) if it is self.item))
+        self.server.blockSignals(False)
+        self._ranked = ranked
+        n = len(ranked)
+        page = self.item.get("pageUrl") or ""
+        self.server_card.setVisible(n > 1 or "aniplus." in page)
+        if n == 1:
+            self.server_note.setText("Tried one server. Play other free servers on the page and they're added here "
+                                     "- the best one (resolution, bitrate, has sound) is picked for you.")
+        else:
+            self.server_note.setText(f"{n} servers compared without downloading: working, has sound, resolution, "
+                                     "then bitrate. You can still pick another one.")
+        best = ranked[0]
+        if not self._server_touched and best is not self.item and servers.score(best)[0]:
+            self._switch(best)
+
+    def _probe(self, item: dict):
+        import threading
+        import servers
+        from downloader import find_tool
+        self._probing.add(id(item))
+
+        def work():
+            item["probe"] = servers.probe(item, find_tool("ffprobe"))
+            self._probing.discard(id(item))
+            try:
+                self.probed.emit()
+            except RuntimeError:   # dialog closed meanwhile
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _server_picked(self, k: int):
+        self._server_touched = True
+        self._switch(self._ranked[k])
+
+    def _switch(self, item: dict):
+        if item is self.item or not item.get("info") or item["info"].get("role") == "error":
+            return
+        self.item, self.info = item, item["info"]
+        self.quality.blockSignals(True)
+        self.quality.clear()
+        self.quality.addItems([q["label"] for q in self.info["qualities"]])
+        self.quality.blockSignals(False)
+        self._quality_changed()
+        self.warn.hide()
+        self.download_btn.setEnabled(True)
+        self._show_warnings()
+        self._fill_servers()
 
     def _drop_top(self):
         if self.isVisible():

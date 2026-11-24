@@ -441,6 +441,12 @@ class MainWindow(QMainWindow):
         self._remove_row(item["id"])
 
     def ask_download(self, item: dict, already: list[dict]):
+        page = item.get("pageUrl")
+        same = next((x for x in self.open_dialogs() if page and x.item.get("pageUrl") == page), None)
+        if same is not None:   # another server of the same episode: one window compares them
+            same.add_server(item)
+            same.raise_()
+            return
         d = DownloadDialog(self, item, self.m.settings, self._queue, already)
         # Closed popups are deleted by Qt (WA_DeleteOnClose): forget them as soon as that happens,
         # and never touch a deleted one (that crashed every later popup).
