@@ -1,0 +1,242 @@
+"""Auto-download page (sidebar): see and change everything auto-download does.
+
+  status      schedule (from Settings), paused or not, whether Chrome's extension is answering
+  In Chrome   episode pages being tried right now (minimized / small window, how long)
+  Line        episodes waiting (asked for by hand / whole seasons): remove, move to the top, add a page
+  Shows       shows on auto-download (their next episodes are fetched by themselves): add, remove
+  Recent      what happened: started downloads (server, quality) and failures (why)
+"""
+
+import time
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import (QAbstractItemView, QFrame, QHBoxLayout, QInputDialog, QLabel, QPushButton,
+                               QScrollArea, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+
+from anilist import STATUS_LABEL, title_of
+from config import get as setting, in_schedule
+
+
+def _ago(t: float) -> str:
+    s = max(0, int(time.time() - t))
+    return f"{s} s" if s < 60 else f"{s // 60} min" if s < 3600 else f"{s // 3600} h"
+
+
+class AutoPage(QWidget):
+    def __init__(self, window):
+        super().__init__()
+        self.w = window
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        outer.addWidget(scroll)
+        body = QWidget()
+        body.setObjectName("autoBody")
+        body.setStyleSheet("QWidget#autoBody { background: transparent; }")
+        scroll.setWidget(body)
+        v = QVBoxLayout(body)
+        v.setContentsMargins(0, 0, 8, 12)
+        v.setSpacing(14)
+
+        # status + main buttons
+        card = self._card(v)
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        self.status.setTextFormat(Qt.RichText)
+        card.addWidget(self.status)
+        row = QHBoxLayout()
+        self.pause_btn = self._btn(row, "Pause", self._toggle_pause)
+        self.run_btn = self._btn(row, "Run now", self._run_now,
+                                 "Fetch the next episodes of the auto shows now, whatever the schedule (for an hour)")
+        self._btn(row, "Settings…", self.w.open_settings, "Schedule hours, how many episodes ahead, how many at once")
+        row.addStretch()
+        card.addLayout(row)
+
+        self.chrome = self._section(v, "In Chrome now", ["Episode", "Window", "For"])
+        self.line = self._section(v, "Waiting in line", ["Episode page", "Tries"])
+        lrow = QHBoxLayout()
+        self._btn(lrow, "Add an episode page…", self._add_page, "Paste an aniplus episode address")
+        self._btn(lrow, "Move to the top", lambda: self._line_action("top"))
+        self._btn(lrow, "Remove", lambda: self._line_action("remove"))
+        self._btn(lrow, "Clear the line", self._clear_line)
+        lrow.addStretch()
+        v.addLayout(lrow)
+        tip = QLabel("Whole seasons: open a show page, right-click an episode → “Download the whole season "
+                     "automatically”.")
+        tip.setObjectName("muted")
+        tip.setWordWrap(True)
+        v.addWidget(tip)
+
+        self.shows = self._section(v, "Shows on auto-download", ["Show", "Progress", "Next to fetch"])
+        srow = QHBoxLayout()
+        self._btn(srow, "Add a show…", self._add_show, "Shows on your list (Watching / Planned)")
+        self._btn(srow, "Remove", self._remove_show)
+        self._btn(srow, "Show page", self._open_show)
+        srow.addStretch()
+        v.addLayout(srow)
+
+        self.recent = self._section(v, "Recent", ["When", "Episode", "Result"])
+        v.addStretch()
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self.refresh)
+        self._timer.start(2000)
+
+    # ------------------------------------------------------------------ building blocks
+    def _card(self, v) -> QVBoxLayout:
+        f = QFrame()
+        f.setObjectName("card")
+        lay = QVBoxLayout(f)
+        lay.setContentsMargins(16, 12, 16, 12)
+        v.addWidget(f)
+        return lay
+
+    def _btn(self, row, text, fn, tip="") -> QPushButton:
+        b = QPushButton(text)
+        b.setCursor(Qt.PointingHandCursor)
+        b.clicked.connect(fn)
+        if tip:
+            b.setToolTip(tip)
+        row.addWidget(b)
+        return b
+
+    def _section(self, v, title, cols) -> QTreeWidget:
+        t = QLabel(title)
+        t.setStyleSheet("font-size: 16px; font-weight: 700;")
+        v.addWidget(t)
+        tree = QTreeWidget()
+        tree.setHeaderLabels(cols)
+        tree.setRootIsDecorated(False)
+        tree.setSelectionMode(QAbstractItemView.SingleSelection)
+        tree.setMinimumHeight(110)
+        tree.setMaximumHeight(260)
+        tree.header().setStretchLastSection(True)
+        tree.setColumnWidth(0, 420)
+        v.addWidget(tree)
+        return tree
+
+    # ------------------------------------------------------------------ refresh
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        self.refresh()
+
+    def refresh(self):
+        if not self.isVisible():
+            return
+        auto, s = self.w.auto, self.w.m.settings
+        if setting(s, "schedule_enabled"):
+            win = f"{setting(s, 'schedule_from')}–{setting(s, 'schedule_to')}"
+            sched = f"Schedule: <b>{win}</b> ({'now inside it' if in_schedule(s) else 'waiting for it'})"
+        else:
+            sched = "Schedule: <b>off</b> - auto shows are fetched any time (set hours in Settings)"
+        if time.time() < auto.run_now_until:
+            sched += " · <b>Run now</b> for another " + _ago(time.time() - (auto.run_now_until - time.time()))
+        seen = self.w.m.server.extension_seen if self.w.m.server else 0
+        chrome = (f"Chrome: <span style='color:{self.w.colors['success']}'>connected</span> (asked {_ago(seen)} ago)"
+                  if seen and time.time() - seen < 120 else
+                  f"Chrome: <span style='color:{self.w.colors['danger']}'>not answering</span> - open Chrome "
+                  "(with the Video Capture extension)")
+        state = "<b>Paused</b>" if auto.paused() else "On"
+        self.status.setText(f"Auto-download: {state} · {sched}<br>{chrome} · "
+                            f"{auto.parallel()} at once · keeps {auto.ahead()} next episodes ready")
+        self.pause_btn.setText("Resume" if auto.paused() else "Pause")
+
+        self._fill(self.chrome, [[j["label"], "small window" if j.get("visible") else "minimized",
+                                  _ago(j["start"])] for j in sorted(auto.jobs.values(), key=lambda j: j["start"])])
+        self._fill(self.line, [[(w[1] + "  ·  " if w[1] else "") + w[0], str(w[3] if len(w) > 3 else 0)]
+                               for w in auto.waiting])
+        lib = self.w.lib
+        rows = []
+        cands = {}
+        for mid, ep in auto.candidates():
+            cands.setdefault(mid, []).append(ep)
+        for mid in sorted(lib.auto_shows, key=lambda m: title_of(lib.media_for(m)) or ""):
+            e = lib.entries.get(mid) or {}
+            total = (e.get("media") or {}).get("episodes")
+            nxt = cands.get(mid)
+            rows.append([title_of(lib.media_for(mid)) or f"#{mid}",
+                         f"{STATUS_LABEL.get(e.get('status'), '-')} · {e.get('progress') or 0}/{total or '?'}",
+                         ", ".join(f"ep {x}" for x in nxt) if nxt else "nothing new out yet / all on this PC"])
+        self._fill(self.shows, rows, data=sorted(lib.auto_shows, key=lambda m: title_of(lib.media_for(m)) or ""))
+        self._fill(self.recent, [[time.strftime("%d/%m %H:%M", time.localtime(h["time"])), h["label"],
+                                  ("✓ " if h["ok"] else "✗ ") + h["text"]] for h in auto.history])
+
+    def _fill(self, tree, rows, data=None):
+        keep = tree.currentIndex().row()
+        tree.clear()
+        for k, r in enumerate(rows):
+            it = QTreeWidgetItem(r)
+            for c, text in enumerate(r):
+                it.setToolTip(c, text)
+            if data is not None:
+                it.setData(0, Qt.UserRole, data[k])
+            tree.addTopLevelItem(it)
+        if not rows:
+            it = QTreeWidgetItem(["—"])
+            it.setFlags(Qt.NoItemFlags)
+            tree.addTopLevelItem(it)
+        elif 0 <= keep < len(rows):
+            tree.setCurrentItem(tree.topLevelItem(keep))
+
+    # ------------------------------------------------------------------ actions
+    def _toggle_pause(self):
+        self.w.auto.set_paused(not self.w.auto.paused())
+        self.refresh()
+
+    def _run_now(self):
+        self.w.auto.run_now()
+        self.refresh()
+
+    def _line_action(self, what):
+        k = self.line.currentIndex().row()
+        if k < 0 or k >= len(self.w.auto.waiting):
+            return
+        (self.w.auto.move_waiting if what == "top" else self.w.auto.remove_waiting)(k)
+        self.refresh()
+
+    def _clear_line(self):
+        self.w.auto.waiting.clear()
+        self.refresh()
+
+    def _add_page(self):
+        url, ok = QInputDialog.getText(self, "Add an episode page", "aniplus episode address "
+                                       "(https://aniplus.co/episode/…):")
+        url = (url or "").strip()
+        if ok and url:
+            if "aniplus.co/episode/" not in url:
+                self.w.status("That isn't an aniplus episode address.")
+                return
+            msg = self.w.auto.try_now(url.split("?")[0])
+            self.w.status(msg or "Added - Chrome will try it shortly.")
+            self.refresh()
+
+    def _add_show(self):
+        lib = self.w.lib
+        pick = [(title_of((e.get("media") or {})) or f"#{mid}", mid) for mid, e in lib.entries.items()
+                if e.get("status") in ("CURRENT", "PLANNING", "PAUSED", "REPEATING") and mid not in lib.auto_shows]
+        if not pick:
+            self.w.status("Every show you're watching / planning is on auto-download already.")
+            return
+        pick.sort()
+        name, ok = QInputDialog.getItem(self, "Add a show", "Fetch the next episodes of:", [n for n, _ in pick], 0,
+                                        False)
+        if ok and name:
+            lib.set_auto(dict(pick)[name], True)
+            self.w.auto.tick()
+            self.refresh()
+
+    def _selected_show(self):
+        it = self.shows.currentItem()
+        return it.data(0, Qt.UserRole) if it else None
+
+    def _remove_show(self):
+        mid = self._selected_show()
+        if mid:
+            self.w.lib.set_auto(mid, False)
+            self.refresh()
+
+    def _open_show(self):
+        mid = self._selected_show()
+        if mid and getattr(self.w, "library_page", None):
+            self.w.library_page.open_show(mid)

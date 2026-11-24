@@ -6,6 +6,7 @@ Origin header, so a malicious site cannot push URLs into the app.
 """
 
 import json
+import time
 import os
 import queue
 import re
@@ -114,6 +115,7 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path == "/ext-version":   # the extension copy shipped with the app (the browser reloads if newer)
             return self._reply(200, {"version": _ext_version()})
         if self.path == "/auto-next":   # episode pages the app wants opened for auto-download (each taken once)
+            self.server.auto_polled = time.time()   # the extension is alive (Auto-download page shows it)
             try:
                 job = self.server.auto_jobs.pop(0)
             except IndexError:
@@ -176,7 +178,13 @@ class CaptureServer:
         self._httpd.events = self.events
         self._httpd.hidden = frozenset()
         self._httpd.auto_jobs = []
+        self._httpd.auto_polled = 0.0
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+
+    @property
+    def extension_seen(self) -> float:
+        """When the browser extension last asked for auto-download work (0 = not since the app started)."""
+        return self._httpd.auto_polled
 
     def offer_auto(self, job: dict):
         """{id, url} for the extension to open (it polls /auto-next every 30 s; several can wait)."""

@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QTime, Qt, QTimer, Signal
-from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout,
+from PySide6.QtWidgets import (QWidget, QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout,
                                QHBoxLayout, QLabel, QLayout, QLineEdit, QSizePolicy, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
                                QTimeEdit, QVBoxLayout, QWidget)
 
@@ -419,12 +419,27 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.settings, self.on_save = settings, on_save
         self.setWindowTitle("Settings")
-        self.setMinimumWidth(560)
-        root = QVBoxLayout(self)
-        root.setContentsMargins(22, 20, 22, 18)
+        self.setMinimumSize(560, 360)
+        # the settings scroll; Save / Cancel stay at the bottom; the window fits the screen and can be resized
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 12)
+        outer.setSpacing(8)
+        from PySide6.QtWidgets import QScrollArea
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        inner = QWidget()
+        inner.setObjectName("settingsInner")
+        inner.setStyleSheet("QWidget#settingsInner { background: transparent; }")
+        scroll.setWidget(inner)
+        outer.addWidget(scroll, 1)
+        self._outer = outer
+        root = QVBoxLayout(inner)
+        root.setContentsMargins(22, 20, 22, 8)
         root.setSpacing(12)
-        _fit(self, root)
         root.addWidget(_label("Settings", "dialogTitle"))
+        avail = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(820, avail.width() - 60), min(900, avail.height() - 80))
 
         card, lay = _card()
         lay.addWidget(_label("Downloads", "sectionTitle"))
@@ -537,7 +552,8 @@ class SettingsDialog(QDialog):
         save.clicked.connect(self._save)
         btns.addWidget(cancel)
         btns.addWidget(save)
-        root.addLayout(btns)
+        btns.setContentsMargins(22, 0, 22, 0)
+        self._outer.addLayout(btns)
 
     def _save(self):
         f, t = self.t_from.time().toString("HH:mm"), self.t_to.time().toString("HH:mm")

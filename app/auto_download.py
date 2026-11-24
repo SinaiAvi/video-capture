@@ -41,6 +41,8 @@ class AutoDownloader:
         self.failures: dict[str, list] = {}   # "mid:ep" -> [count, last time]
         self.last_result = ""
         self.waiting: list[tuple] = []        # (episode page, label, visible, tries) asked for by hand
+        self.history: list[dict] = []          # last results, newest first (Auto-download page)
+        self.run_now_until = 0.0               # "Run now": ignore the schedule until then
 
     # ------------------------------------------------------------------ settings / helpers
     @property
@@ -63,6 +65,33 @@ class AutoDownloader:
 
     def parallel(self) -> int:
         return self._int_setting("auto_parallel", 3, 6)
+
+    def paused(self) -> bool:
+        return bool(self.w.m.settings.get("auto_paused"))
+
+    def set_paused(self, on: bool):
+        self.w.m.settings["auto_paused"] = bool(on)
+        self.w.m.save_settings()
+        if not on:
+            self.tick()
+
+    def run_now(self):
+        """Fetch the auto shows' next episodes now, whatever the schedule (for the next hour)."""
+        self.run_now_until = time.time() + 3600
+        self.set_paused(False)
+        self.tick()
+
+    def remove_waiting(self, k: int):
+        if 0 <= k < len(self.waiting):
+            self.waiting.pop(k)
+
+    def move_waiting(self, k: int, to: int = 0):
+        if 0 <= k < len(self.waiting):
+            self.waiting.insert(to, self.waiting.pop(k))
+
+    def _record(self, label: str, text: str, ok: bool):
+        self.history.insert(0, {"time": time.time(), "label": label, "text": text, "ok": ok})
+        del self.history[60:]
 
     def _busy_with(self, url: str) -> bool:
         return any(_same_page(j["url"], url) for j in self.jobs.values())
@@ -112,7 +141,9 @@ class AutoDownloader:
                     if job["manual"] is None:
                         job.pop("manual")
                 continue
-            if not self.lib.auto_shows or not in_schedule(self.w.m.settings):
+            if self.paused() or not self.lib.auto_shows:
+                return
+            if not in_schedule(self.w.m.settings) and time.time() > self.run_now_until:
                 return
             cands = [c for c in self.candidates() if c not in getattr(self, "_resolving_eps", set())]
             if not cands:
@@ -250,6 +281,7 @@ class AutoDownloader:
             log.info("auto-download: %s -> %s", self.last_result, job["output"])
             self.w.status(self.last_result)
             self.w.notify("Auto-download", f"{cur['label']} is downloading ({label})", False)
+            self._record(cur["label"], f"downloading · {label}", True)
             self._finish(cur)
 
         threading.Thread(target=lambda: self.bus.call.emit(chosen, work()), daemon=True).start()
@@ -266,6 +298,7 @@ class AutoDownloader:
         stalled = any(k in why for k in ("decryption key", "no server buttons", "timed out", "no free server"))
         if stalled and not job.get("visible"):
             log.info("auto-download: %s - %s; trying again in a small window", job["label"], why)
+            self._record(job["label"], f"{why} - trying again in a small window", False)
             again = self.start(job["mid"], job["ep"], job["url"], job["label"], visible=True)
             if "manual" in job:
                 again["manual"] = job["manual"]
@@ -284,6 +317,7 @@ class AutoDownloader:
             (" (will try again later)" if n + 1 < FAIL_LIMIT else " (gave up for today)")
         log.info(self.last_result)
         self.w.status(self.last_result)
+        self._record(label or f"episode {ep}", why, False)
 
 
 def _same_page(a, b) -> bool:

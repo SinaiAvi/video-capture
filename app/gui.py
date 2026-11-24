@@ -51,6 +51,7 @@ ACTIONS = {  # page -> toolbar actions
     "finished": ["play", "folder", "details", "remove", "clear"],
     "library": [],  # the Library page has its own buttons
     "home": [],
+    "auto": [],
 }
 ACTION_INFO = {  # key -> (label, icon, tooltip)
     "download": ("Download", "download", "Open the download window for the selected video"),
@@ -176,6 +177,7 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(30_000, self.auto.tick)
         naming.EXACT = self.lib.exact_numbers          # aniplus downloads named with AniList's numbering
         self.lib.downloaded(self.m.items)               # remember which AniList episode each download is
+        QTimer.singleShot(3000, self.m.clear_downloaded_captures)   # leftovers of episodes already downloaded
         self.players = []
         self.colors = theme.DARK if setting(self.m.settings, "theme") == "dark" else theme.LIGHT
         self.tray = TrayIcon("Video Capture")
@@ -249,12 +251,18 @@ class MainWindow(QMainWindow):
         group.addButton(hb)
         sv.addWidget(hb)
         self.nav["home"] = hb
+        ab = NavButton("Auto-download", "sync", self.colors)
+        ab.clicked.connect(lambda _=False: self.show_page("auto"))
+        self.nav["auto"] = ab
+        self._auto_nav = ab
         lb = NavButton("Library", "library", self.colors)
         lb.clicked.connect(lambda _=False: self.show_page("library"))
         group.addButton(lb)
         sv.addWidget(lb)
         sv.addSpacing(6)
         self.nav["library"] = lb
+        group.addButton(ab)   # under Library, above the download lists
+        sv.addWidget(ab)
         for key, (label, ic, _, _) in PAGES.items():
             b = NavButton(label, ic, self.colors)
             b.clicked.connect(lambda _=False, k=key: self.show_page(k))
@@ -341,6 +349,9 @@ class MainWindow(QMainWindow):
         from home_page import HomePage
         self.home_page = HomePage(self)
         self.stack.addWidget(self.home_page)  # index len(PAGES) + 1
+        from auto_page import AutoPage
+        self.auto_page = AutoPage(self)
+        self.stack.addWidget(self.auto_page)  # index len(PAGES) + 2
         cv.addWidget(self.stack)
         self.footer = QLabel()
         self.footer.setObjectName("muted")
@@ -392,6 +403,13 @@ class MainWindow(QMainWindow):
     def show_page(self, key: str):
         self.page = key
         self.nav[key].setChecked(True)
+        if key == "auto":
+            self.stack.setCurrentIndex(len(PAGES) + 2)
+            self.page_title.setText("Auto-download")
+            self._build_actions()
+            self.auto_page.refresh()
+            self._update_header()
+            return
         if key == "home":
             self.stack.setCurrentIndex(len(PAGES) + 1)
             self.page_title.setText("Home")
@@ -424,6 +442,7 @@ class MainWindow(QMainWindow):
             self.lib.note_page(item["pageUrl"], item["pageTitle"])  # learn aniplus episode links
         if item.get("job_state") == "done":
             self.lib.downloaded([item])   # remember its exact AniList episode (whatever the file is called)
+            QTimer.singleShot(0, lambda u=item.get("pageUrl"): self.m.clear_downloaded_captures(u))
         if page == "finished" and self.page == "library":
             QTimer.singleShot(0, self.library_page.refresh)
         if page is None:

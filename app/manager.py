@@ -621,6 +621,19 @@ class Manager:
         """Size of downloaded pieces that removing these (unfinished) downloads would leave behind."""
         return sum(folder_size(parts_dir(x)) for x in items if x.get("job") and x.get("job_state") != "done")
 
+    def clear_downloaded_captures(self, page_url: str | None = None) -> int:
+        """Captured links (other servers, old expired links) of episode pages that are already downloaded:
+        not needed any more, so they leave the Captured list. Only captures that were never downloaded."""
+        def norm(u):
+            return (u or "").split("#")[0].split("?")[0].rstrip("/").replace("://www.", "://")
+        done = {norm(i.get("pageUrl")) for i in self.items if i.get("job_state") == "done" and i.get("pageUrl")}
+        if page_url is not None:
+            done &= {norm(page_url)}
+        done.discard("")
+        extra = [i for i in self.items if not i.get("job_state") and i.get("kind") != "key"
+                 and norm(i.get("pageUrl")) in done and i["id"] not in self.active]
+        return self.remove(extra) if extra else 0
+
     def remove(self, items: list[dict], delete_pieces: bool = False) -> int:
         """Remove items from the list (never running ones). Returns how many were removed.
         delete_pieces: also delete the downloaded pieces of unfinished downloads.

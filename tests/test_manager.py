@@ -128,6 +128,16 @@ downloader.shutil.disk_usage = real
 check("refused before downloading", it5.get("job_state") == "failed" and "disk space" in it5.get("error", ""),
       it5.get("error", "")[:80])
 
+print("captured links of downloaded episodes leave the Captured list")
+other_server = {"id": "xs1", "url": "https://elsewhere/m.m3u8", "kind": "hls", "pageUrl": it["pageUrl"], "status": "Ready"}
+other_page = {"id": "xs2", "url": "https://elsewhere/n.m3u8", "kind": "hls", "pageUrl": "https://testsite.example/other",
+              "status": "Ready"}
+m.items += [other_server, other_page]
+n = m.clear_downloaded_captures()
+check("another server of a downloaded episode is cleared, other pages stay",
+      n >= 1 and other_server not in m.items and other_page in m.items and it in m.items, str(n))
+m.remove([other_page])
+
 print("remove: keep or delete downloaded pieces")
 P6 = "https://testsite.example/watch/ep8"
 capture(PORT, B + "/tok/C/enc/master.m3u8", "Test Series עונה 1 פרק 8 – TestSite", P6)
