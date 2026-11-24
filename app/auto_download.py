@@ -222,6 +222,13 @@ class AutoDownloader:
         def chosen(ranked):
             if cur["id"] not in self.jobs:
                 return
+            # an encrypted stream is only usable when the player's key arrived (else: 401 from the key server)
+            usable = [it for it in ranked if not (it.get("measured") or {}).get("key")
+                      or self.w.m.key_lookup(it["measured"]["key"]).get("keyHex")]
+            if not usable and ranked and servers.score(ranked[0])[0]:
+                self._fail(cur, "the player's decryption key didn't arrive")
+                return
+            ranked = usable or ranked
             best = ranked[0]
             if not servers.score(best)[0]:
                 self._fail(cur, "none of the captured servers works")

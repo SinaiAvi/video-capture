@@ -38,6 +38,11 @@ class Server:
 class M:
     items, settings, server, queued = [], {"schedule_enabled": False}, Server(), []
 
+    keys = {}
+
+    def key_lookup(self, url):
+        return {"keyHex": self.keys.get(url), "headers": {}}
+
     def queue_download(self, item, job):
         self.queued.append((item, job))
         return True
@@ -145,4 +150,35 @@ check("a failed one from the line goes back to its end", any(x[0] == first["url"
       str(auto.waiting))
 w.m.settings["auto_parallel"] = 1
 check("'how many at once' setting", auto.parallel() == 1)
+
+print("\n--- encrypted streams: only with the player's key")
+for j in list(auto.jobs.values()):
+    auto._finish(j)
+auto.waiting.clear()
+w.m.settings["auto_parallel"] = 3
+w.m.queued.clear()
+auto.try_now("https://aniplus.co/episode/777", "Enc")
+j = auto.current
+enc = cap(7, 2_000_000, 3_000_000, "שרת ניסיון", j["url"], "x פרק 7")
+enc["measured"]["key"] = "https://k/api/key/1"
+w.m.items[:] = [enc]
+auto.done({"id": j["id"], "pageUrl": j["url"], "tried": []})
+t0 = time.time()
+while time.time() - t0 < 3:
+    app.processEvents()
+    time.sleep(0.02)
+check("no key bytes: not downloaded (it would fail with 401), back in the line",
+      not w.m.queued and (any(x[0] == j["url"] for x in auto.waiting) or auto._busy_with(j["url"])), str(w.msgs[-3:]))
+for jj in list(auto.jobs.values()):
+    auto._finish(jj)
+w.m.keys["https://k/api/key/1"] = "00" * 16
+auto.waiting.clear()
+auto.try_now(j["url"], "Enc")
+j2 = auto.current
+auto.done({"id": j2["id"], "pageUrl": j2["url"], "tried": []})
+t0 = time.time()
+while time.time() - t0 < 3 and not w.m.queued:
+    app.processEvents()
+    time.sleep(0.02)
+check("with the key: downloaded", len(w.m.queued) == 1)
 finish()

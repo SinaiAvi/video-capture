@@ -61,6 +61,14 @@
       if (got) await sleep(3000);   // the master playlist + its parts
       tried.push({ name: n, captured: got });
     }
+    // encrypted streams (שרת ניסיון) need the key the player receives: keep the player going until it has it
+    for (let i = 0; i < 30; i++) {
+      const st = (await ask({ type: "auto-count" })) || {};
+      if (!st.count || st.keys) break;
+      if (i % 3 === 0) { tryPlay(); await ask({ type: "auto-play" }); }
+      await sleep(1000);
+    }
+    await sleep(1500);   // let the key reach the app
     await ask({ type: "auto-finished", tried, found: buttons.length });
   })();
 })();

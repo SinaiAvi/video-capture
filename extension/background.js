@@ -434,7 +434,9 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       reply({ auto: !!tab });
     } else if (msg.type === "auto-count") {
       const items = sender.tab ? await getTabItems(sender.tab.id) : [];
-      reply({ count: items.filter((x) => x.kind !== "key").length });
+      const kk = sender.tab ? "keys_" + sender.tab.id : "";
+      const keys = kk ? ((await chrome.storage.session.get(kk))[kk] || 0) : 0;
+      reply({ count: items.filter((x) => x.kind !== "key").length, keys });
     } else if (msg.type === "auto-play") {
       if (sender.tab) chrome.tabs.sendMessage(sender.tab.id, { type: "vc-play" }).catch(() => {});
       reply({ ok: true });
@@ -449,6 +451,11 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     } else if (msg.type === "keydata") {
       // exact key bytes the page's player received (from hook.js)
       if (typeof msg.url === "string" && /^[0-9a-f]{32}$/.test(msg.hex || "")) {
+        if (sender.tab) {   // auto-download waits for this: an encrypted stream is useless without its key
+          const k = "keys_" + sender.tab.id;
+          const n = ((await chrome.storage.session.get(k))[k] || 0) + 1;
+          await chrome.storage.session.set({ [k]: n });
+        }
         const key = { url: msg.url, kind: "key", headers: {}, keyHex: msg.hex,
                       pageUrl: (sender.tab && sender.tab.url) || sender.url || "", time: Date.now() };
         enqueue(async () => {

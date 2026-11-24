@@ -42,7 +42,7 @@ print("\n--- real bitrate: a few pieces downloaded and weighed")
 import threading  # noqa: E402
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
 
-PL = "#EXTM3U\n" + "".join(f"#EXTINF:6.0,\nseg{i}.ts\n" for i in range(10)) + "#EXT-X-ENDLIST\n"
+PL = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"/api/key/abc\",IV=0x1\n" + "".join(f"#EXTINF:6.0,\nseg{i}.ts\n" for i in range(10)) + "#EXT-X-ENDLIST\n"
 
 
 class H(BaseHTTPRequestHandler):
@@ -71,6 +71,7 @@ check("real bitrate measured from 3 pieces (the claim isn't trusted)",
       m.get("pieces") == 3 and abs(m["bitrate"] - 2_000_000) < 1000 and m.get("speed"), str(m))
 bad = servers.measure({"kind": "hls", "url": base + "/bad/index.m3u8", "headers": {}, "info": {}})
 check("a server whose playlist doesn't load = not working", "error" in bad, str(bad))
+check("the stream's key address is noted (the key must come from the player)", m.get("key") == base + "/api/key/abc", str(m))
 same_a = dict(slow, measured={"bitrate": 1_920_933, "speed": 2_000_000})
 same_b = dict(fast, measured={"bitrate": 1_921_951, "speed": 800_000})
 check("same real bitrate (same file on two servers): the faster one wins",

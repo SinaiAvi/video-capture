@@ -120,11 +120,13 @@ def measure(item: dict, pieces: int = 3, timeout: float = 30) -> dict:
     except Exception as e:
         return {"error": f"playlist: {str(e)[:60]}"}
     segs = parse_segments(text, final)
+    key = re.search(r'#EXT-X-KEY:[^\n]*METHOD=AES-128[^\n]*URI="([^"]+)"', text)
+    key_uri = urllib.parse.urljoin(final, key.group(1)) if key else ""
     if not segs:
         return {"error": "no pieces in the playlist"}
     if all(sg["length"] for sg in segs):   # byte ranges: the sizes are in the playlist already
         return {"bitrate": int(sum(sg["length"] for sg in segs) * 8 / sum(sg["duration"] for sg in segs)),
-                "pieces": len(segs)}
+                "pieces": len(segs), "key": key_uri}
     import time
     n = len(segs)
     pick = sorted({min(n - 1, max(0, int(n * f))) for f in (0.2, 0.5, 0.8)})[:pieces]
@@ -140,7 +142,9 @@ def measure(item: dict, pieces: int = 3, timeout: float = 30) -> dict:
             return {"error": f"pieces don't download ({str(e)[:50]})"}
         dur += sg["duration"]
     took = max(0.05, time.time() - t0)
-    return {"bitrate": int(size * 8 / dur), "pieces": len(pick), "speed": int(size / took)} if dur else         {"error": "empty pieces"}
+    if not dur:
+        return {"error": "empty pieces"}
+    return {"bitrate": int(size * 8 / dur), "pieces": len(pick), "speed": int(size / took), "key": key_uri}
 
 
 def probe(item: dict, ffprobe: str | None, timeout: float = 25) -> dict:
