@@ -231,6 +231,21 @@ call("/api/position", tok, "POST", {"id": 7, "ep": 2, "pos": 60.0, "dur": 1430.0
 check("phone stop written under every spelling", w.lib.resume.get(other) == 60.0 and w.lib.resume.get(V) == 60.0,
       str(w.lib.resume))
 
+print("\n--- exact aniplus link, intro times")
+r = js(call("/api/link/7/3", tok))
+check("exact episode page from the PC", r == {"url": "https://aniplus.co/episode/9003", "exact": True, "message": ""}, str(r))
+r = js(call("/api/link/7/4", tok))
+check("no exact page -> search, exact false", r["exact"] is False and "animePage" in r["url"], str(r))
+r = js(call("/api/link/7/6", tok))
+check("not out yet -> message, no url", r["url"] == "" and r["message"] == "not yet", str(r))
+import intros  # noqa: E402
+intros.anime = lambda mal, ep, length=0: [{"type": "intro", "start": 60.0, "end": 150.0, "length": 1400.0}] \
+    if (mal, ep) == (55, 3) else []
+w.lib.media_for = lambda mid: {"id": 7, "title": {"english": "Rock"}, "episodes": 6, "idMal": 55} if mid == 7 else {}
+r = js(call("/api/intro/7/3?len=1400", tok))
+check("intro times by MAL id", r["segments"] == [{"type": "intro", "start": 60.0, "end": 150.0, "length": 1400.0}], str(r))
+check("no MAL id -> no times", js(call("/api/intro/8/1", tok))["segments"] == [])
+
 print("\n--- new code, lock-out")
 old = tok
 new = link.new_token()

@@ -14,6 +14,8 @@ forwarding). Off until switched on in Settings → Phone. Every request needs th
     GET  /api/file/<id>/<episode>   the downloaded file (HTTP range requests -> the phone can seek)
     GET  /api/position/<id>/<ep>    where that file was stopped (PC player, VLC & co., or the phone): pos, dur, updated
     POST /api/position              {"id", "ep", "pos", "dur", "final"} from the phone's player -> resume on the PC
+    GET  /api/link/<id>/<ep>        the exact aniplus episode page (Library.watch_link): {url, exact, message}
+    GET  /api/intro/<id>/<ep>?len=s intro / recap / credits times (AniSkip by MAL id, intros.py): {segments}
 
 Resources: an idle ThreadingHTTPServer (a few MB, no CPU); nothing on the PC polls - the phone asks.
 Requests are answered from the UI thread's data (`_Ui.run`), files are streamed from the server thread.
@@ -478,6 +480,24 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/status":
             r = self._ui(self.link.status)
             return r is not None and self._json(200, r)
+        m = re.fullmatch(r"/api/link/(\d+)/(\d+)", path)
+        if m:
+            return self._link(int(m.group(1)), int(m.group(2)))
+        m = re.fullmatch(r"/api/intro/(\d+)/(\d+)", path)
+        if m:
+            mid, ep = int(m.group(1)), int(m.group(2))
+            try:
+                length = float((parse_qs(urlparse(self.path).query).get("len") or ["0"])[0])
+            except ValueError:
+                length = 0.0
+            mal = self._ui(lambda: self.link.w.lib.media_for(mid).get("idMal") or 0)
+            if mal is None:
+                return
+            segs = []
+            if mal:
+                import intros
+                segs = intros.anime(int(mal), ep, length)   # network: on this server thread, not the UI
+            return self._json(200, {"segments": segs, "mal": mal})
         m = re.fullmatch(r"/api/position/(\d+)/(\d+)", path)
         if m:
             mid, ep = int(m.group(1)), int(m.group(2))
@@ -515,6 +535,27 @@ class _Handler(BaseHTTPRequestHandler):
             r = self._ui(lambda: self.link.download(body))
             return r is not None and self._json(200 if r.get("ok") else 400, r)
         self._json(404, {"error": "not found"})
+
+    def _link(self, mid: int, ep: int):
+        """Library.watch_link answers through a callback (it may read aniplus pages first): wait ≤ 20 s."""
+        got, done = {}, threading.Event()
+
+        def start():
+            def cb(url, message):
+                got.update(url=url or "", message=message or "")
+                done.set()
+            msg = self.link.w.lib.not_out(mid, ep)
+            if msg:
+                cb("", msg)
+            else:
+                self.link.w.lib.watch_link(mid, ep, cb)
+            return True
+        if self._ui(start) is None:
+            return
+        if not done.wait(20):
+            return self._json(504, {"error": "aniplus didn't answer in time"})
+        url = got["url"]
+        return self._json(200, {"url": url, "exact": "/episode/" in url, "message": got["message"]})
 
     def _send_file(self, f: str):
         size = os.path.getsize(f)
