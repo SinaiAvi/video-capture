@@ -244,6 +244,7 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
   copy and exits (several copies used to run at once and overwrite each other's `library.json`).
 
 ## Known limits / to-do ideas
+- **Next session plan** (phone + PC items): `C:\Users\sinai\Desktop\anime tracker\NEXT_STEPS.md`.
 - Sync: train on the user's files (`sync_train.py`, prints how often each hearing alone was right); Silero is
   tested on Windows-synthesised speech over music (tests), not yet on real out-of-sync anime subtitles.
   The exe build with onnxruntime is untested (PyInstaller should pick it up; check `models\` is next to the exe). Boost path lip-sync
