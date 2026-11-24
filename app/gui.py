@@ -643,7 +643,7 @@ class MainWindow(QMainWindow):
             elif ev["type"] == "auto-done":
                 self.auto.done(ev)
             elif ev["type"] == "auto-try":
-                msg = self.auto.try_now(ev["pageUrl"])
+                msg = self.auto.try_now(ev["pageUrl"], visible=ev.get("visible", False))
                 if msg:
                     self.status(msg)
             elif ev["type"] == "visited":  # an aniplus show/episode page was opened: learn its links

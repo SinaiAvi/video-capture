@@ -75,7 +75,7 @@ def _clean_event(path: str, item) -> dict | None:
                 "timeout": bool(item.get("timeout"))}
     if path == "/auto-try":   # "download this aniplus episode page automatically" (show page menu, tests)
         ok = re.match(r"^https://(?:www\.)?aniplus\.co/episode/\d+$", page)
-        return {"type": "auto-try", "pageUrl": page} if ok else None
+        return {"type": "auto-try", "pageUrl": page, "visible": bool(item.get("visible"))} if ok else None
     if path == "/visited":  # only aniplus show/episode pages are of interest
         ok = re.match(r"^https://(?:www\.)?aniplus\.co/(?:anime|episode)/\d+", page)
         return {"type": "visited", "pageUrl": page[:300]} if ok else None

@@ -36,7 +36,7 @@ class AutoDownloader:
         self._resolving = False
         self.failures: dict[str, list] = {}   # "mid:ep" -> [count, last time]
         self.last_result = ""
-        self.waiting: list[tuple[str, str]] = []   # (episode page, label) asked for by hand: done one by one, now
+        self.waiting: list[tuple] = []   # (episode page, label) asked for by hand: done one by one, now
 
     # ------------------------------------------------------------------ what to fetch
     @property
@@ -83,8 +83,8 @@ class AutoDownloader:
         if self.current or self._resolving:
             return
         if self.waiting:   # asked for by hand (a whole season...): now, whatever the schedule
-            url, label = self.waiting.pop(0)
-            self._start_url(url, label)
+            url, label, visible = self.waiting.pop(0)
+            self._start_url(url, label, visible)
             return
         if not self.lib.auto_shows:
             return
@@ -104,33 +104,33 @@ class AutoDownloader:
             self.start(mid, ep, url)
         self.lib.watch_link(mid, ep, got)
 
-    def try_now(self, url: str, label: str = "") -> str:
+    def try_now(self, url: str, label: str = "", visible: bool = False) -> str:
         """Download this aniplus episode page soon (best free server, no window), whatever the schedule.
         Several requests wait in line and are done one after the other."""
-        if any(_same_page(u, url) for u, _ in self.waiting) or (self.current and _same_page(self.current["url"], url)):
+        if any(_same_page(w[0], url) for w in self.waiting) or (self.current and _same_page(self.current["url"], url)):
             return "That episode is already in the auto-download line."
         if self.current or self._resolving:
-            self.waiting.append((url, label))
+            self.waiting.append((url, label, visible))
             return f"Added to the auto-download line ({len(self.waiting)} waiting)."
-        self._start_url(url, label)
+        self._start_url(url, label, visible)
         return ""
 
-    def _start_url(self, url: str, label: str = ""):
+    def _start_url(self, url: str, label: str = "", visible: bool = False):
         m = re.search(r"/episode/(\d+)", url or "")
         known = self.lib.episode_ids.get(m.group(1)) if m else None
         if known:
-            self.start(int(known[0]), int(known[1]), url)
+            self.start(int(known[0]), int(known[1]), url, visible=visible)
         else:
-            self.start(None, None, url, label or "this episode")
+            self.start(None, None, url, label or "this episode", visible)
 
-    def start(self, mid, ep, url: str, label: str = ""):
+    def start(self, mid, ep, url: str, label: str = "", visible: bool = False):
         from anilist import title_of
         if mid and title_of(self.lib.media_for(mid)):
             label = f"{title_of(self.lib.media_for(mid))} episode {ep}"
         self.current = {"id": f"{mid}-{ep}-{int(time.time())}", "mid": mid, "ep": ep, "url": url,
                         "start": time.time(), "label": label or url}
         if self.w.m.server:
-            self.w.m.server.offer_auto({"id": self.current["id"], "url": url})
+            self.w.m.server.offer_auto({"id": self.current["id"], "url": url, "visible": visible})
         log.info("auto-download: offered %s (%s)", self.current["label"], url)
         self.w.status(f"Auto-download: opening {self.current['label']} in the browser…")
 
