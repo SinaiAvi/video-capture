@@ -83,8 +83,10 @@ class AutoDownloader:
         if self.current or self._resolving:
             return
         if self.waiting:   # asked for by hand (a whole season...): now, whatever the schedule
-            url, label, visible = self.waiting.pop(0)
+            url, label, visible, *tries = self.waiting.pop(0)
             self._start_url(url, label, visible)
+            if self.current:
+                self.current["manual"] = tries[0] if tries else 0
             return
         if not self.lib.auto_shows:
             return
@@ -113,6 +115,8 @@ class AutoDownloader:
             self.waiting.append((url, label, visible))
             return f"Added to the auto-download line ({len(self.waiting)} waiting)."
         self._start_url(url, label, visible)
+        if self.current:
+            self.current["manual"] = 0
         return ""
 
     def _start_url(self, url: str, label: str = "", visible: bool = False):
@@ -128,7 +132,7 @@ class AutoDownloader:
         if mid and title_of(self.lib.media_for(mid)):
             label = f"{title_of(self.lib.media_for(mid))} episode {ep}"
         self.current = {"id": f"{mid}-{ep}-{int(time.time())}", "mid": mid, "ep": ep, "url": url,
-                        "start": time.time(), "label": label or url}
+                        "start": time.time(), "label": label or url, "visible": visible}
         if self.w.m.server:
             self.w.m.server.offer_auto({"id": self.current["id"], "url": url, "visible": visible})
         log.info("auto-download: offered %s (%s)", self.current["label"], url)
@@ -196,6 +200,9 @@ class AutoDownloader:
     def _fail(self, why: str):
         cur, self.current = self.current, None
         QTimer.singleShot(2000, self.tick)
+        if cur and cur.get("manual") is not None and cur["manual"] < 2:   # from the line: back to its end
+            self.waiting.append((cur["url"], cur["label"], cur.get("visible", False), cur["manual"] + 1))
+            why += " - will try again at the end of the line"
         if cur:
             self._note_fail(cur["mid"], cur["ep"], why, cur["label"])
             self.w.notify("Auto-download", f"{cur['label']}: {why}", True)

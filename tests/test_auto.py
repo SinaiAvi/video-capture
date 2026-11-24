@@ -126,4 +126,6 @@ check("first starts, the rest wait in line, no doubles", auto.current and auto.c
 auto.done({"id": auto.current["id"], "pageUrl": auto.current["url"], "tried": []})
 auto.tick()
 check("then the next one in line, even outside the schedule", auto.current and auto.current["url"].endswith("/112"))
+check("a failed one from the line goes back to its end", any(x[0].endswith("/111") for x in auto.waiting),
+      str(auto.waiting))
 finish()
