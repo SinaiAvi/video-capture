@@ -59,6 +59,15 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
      searches the parsed name; then `send_local_watched`). Double-click/Enter (`itemActivated`) plays.
      Trakt view = "Up next" / "Up to date" groups, Open on Trakt.
    - Unmatched shows → "Link…" (AniList results + "Search Trakt"); links remembered (`map`, `trakt_map`).
+   - **Show page** (`show_page.py`, toolbar "Show page" / right-click / Ctrl+I, own window): AniList banner +
+     cover + facts (format, season, episodes × min, studio, score, genres, next airing), Watch next / Play
+     downloaded / status menu / Trailer / AniList; tabs **Seasons & movies** (franchise cards with covers,
+     progress, Add/Open, Back), **Episodes** (AniList `streamingEpisodes` titles + thumbnails, ✓/Next/⬇,
+     double-click plays the file or opens aniplus, right-click marks up to there), **About** (description,
+     cast + Japanese VAs), **Wallpapers** (`wallpapers.py`: wallhaven.cc API, anime + SFW only, PC=landscape /
+     phone=portrait, 4K/8K/FHD minimum, + AniList banner/cover; Save → `Pictures\Video Capture
+     Wallpapers\<show>`, Set as PC wallpaper via SystemParametersInfoW). Details cached 1 day in
+     `<data>\cache\media\<id>.json`, pictures in `<data>\cache\img`. Test: `tests/test_show.py` (offline).
 3. **Watched detection, automatic**
    - aniplus in the browser: `extension/hook.js` (MAIN world) reports a video ≥5 min played to 85% →
      `relay.js` → `background.js` → `POST /watched` → `Library.watched()`. aniplus episode pages carry

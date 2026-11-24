@@ -45,8 +45,9 @@ ACTIONS = [
                                     "here is marked there too"),
     ("topen", "Open on Trakt", "globe", "Open the show on trakt.tv"),
     ("add", "Add show…", "add", "Search AniList and add a show to your list"),
+    ("page", "Show page", "info", "Banner, seasons & movies, episodes, cast and 4K wallpapers (Ctrl+I)"),
 ]
-VIEW_ACTIONS = {"anilist": {"next", "play", "minus", "plus", "set", "add"},
+VIEW_ACTIONS = {"anilist": {"next", "play", "minus", "plus", "set", "add", "page"},
                 "local": {"lplay", "lstart", "lwatched", "lunwatched", "lfolder", "lmatch"},
                 "trakt": {"topen"}}
 BIG_GROUP = 4  # AniList groups with more rows than this start folded (except in Watching)
@@ -208,6 +209,8 @@ class LibraryPage(QWidget):
         self.tree.customContextMenuRequested.connect(self._menu)
         from PySide6.QtGui import QKeySequence, QShortcut
         QShortcut(QKeySequence.Delete, self.tree, self.remove_selected, context=Qt.WidgetShortcut)
+        QShortcut(QKeySequence("Ctrl+I"), self.tree, lambda: self.do("page"), context=Qt.WidgetShortcut)
+        self.show_windows = []
         v.addWidget(self.tree, 1)
         self.empty = QLabel()
         self.empty.setObjectName("emptyText")
@@ -238,6 +241,12 @@ class LibraryPage(QWidget):
 
     # ------------------------------------------------------------------ data -> widgets
     def refresh(self):
+        from shiboken6 import isValid
+        for win in [x for x in getattr(self, "show_windows", []) if isValid(x)]:
+            win.refresh()
+        self._refresh()
+
+    def _refresh(self):
         """One group per franchise (from AniList's relation graph): seasons, movies and OVAs in watch
         order, plus smart rows for seasons that aren't on the list."""
         self._update_account()
@@ -673,7 +682,7 @@ class LibraryPage(QWidget):
         for k, b in self.action_buttons.items():
             b.setVisible(k in VIEW_ACTIONS[view])
         has = self.current_id() is not None
-        for k in ("next", "play", "minus", "plus", "set"):
+        for k in ("next", "play", "minus", "plus", "set", "page"):
             self.action_buttons[k].setEnabled(has)
         self.action_buttons["add"].setEnabled(True)
         if has:
@@ -749,6 +758,10 @@ class LibraryPage(QWidget):
             d = MatchDialog(self, lib, "", None, title="Add a show to your list")
             if d.exec() and d.chosen:
                 self.add_to_list(d.chosen)
+            return
+        if key == "page":
+            if self.current_id() is not None:
+                self.open_show(self.current_id())
             return
         if key.startswith("l"):
             self.do_local(key)
@@ -910,6 +923,15 @@ class LibraryPage(QWidget):
         if menu.isEmpty():
             return
         menu.exec(self.tree.viewport().mapToGlobal(pos))
+
+    def open_show(self, media_id: int):
+        """The show page (banner, seasons, episodes, wallpapers) in its own window."""
+        from shiboken6 import isValid
+        from show_page import ShowWindow
+        win = ShowWindow(self.w, media_id)
+        self.show_windows = [x for x in self.show_windows if isValid(x)] + [win]
+        win.show()
+        return win
 
     def remove_selected(self):
         """Take the selected show off the AniList list (e.g. added by mistake), after asking."""
