@@ -125,8 +125,8 @@ class AutoDownloader:
 
     def start(self, mid, ep, url: str, label: str = ""):
         from anilist import title_of
-        if mid:
-            label = f"{title_of(self.lib.media_for(mid)) or f'#{mid}'} episode {ep}"
+        if mid and title_of(self.lib.media_for(mid)):
+            label = f"{title_of(self.lib.media_for(mid))} episode {ep}"
         self.current = {"id": f"{mid}-{ep}-{int(time.time())}", "mid": mid, "ep": ep, "url": url,
                         "start": time.time(), "label": label or url}
         if self.w.m.server:
@@ -144,8 +144,17 @@ class AutoDownloader:
         if not cur or (ev.get("id") and ev["id"] != cur["id"]):
             return
         tried = ev.get("tried") or []
+        since = (cur["start"] - 10) * 1000   # only this visit's captures: older links have expired
         items = [it for it in self.w.m.items if _same_page(it.get("pageUrl"), cur["url"]) and not it.get("hidden")
-                 and not it.get("job_state") and (it.get("info") or it.get("status") == "error")]
+                 and not it.get("job_state") and (it.get("info") or it.get("status") == "error")
+                 and (it.get("time") or 0) >= since]
+        for it in items:
+            it.setdefault("server", "")
+            if not it["server"]:
+                it["server"] = "default server"   # loaded with the page, before any button (usually ניסיון)
+        if cur["label"].startswith(("#", "http", "this episode")) and items:
+            import naming
+            cur["label"] = naming.strip_site(items[0].get("pageTitle") or "", cur["url"]) or cur["label"]
         log.info("auto-download: %s - %d buttons, %d captured, %d streams", cur["label"], ev.get("found") or 0,
                  sum(1 for t in tried if t["captured"]), len(items))
         if not items:

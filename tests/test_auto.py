@@ -83,14 +83,16 @@ check("captures of that page get no download window", auto.owns({"pageUrl": page
 
 def cap(n, bw, speed, server):
     return {"id": f"c{n}", "url": f"https://cdn{n}/m.m3u8", "kind": "hls", "pageUrl": page, "pageTitle": "סלע פרק 4",
-            "status": "Ready", "headers": {}, "server": server, "measured": {"bitrate": bw, "speed": speed},
+            "status": "Ready", "headers": {}, "server": server, "time": time.time() * 1000, "measured": {"bitrate": bw, "speed": speed},
             "info": {"role": "master", "duration": 1440, "live": False, "drm": False, "audio": [], "subs": [],
                      "warnings": [], "children": [],
                      "qualities": [{"uri": f"https://cdn{n}/1080.m3u8", "height": 1080, "bandwidth": bw,
                                     "codecs": "avc1.64,mp4a.40.2", "label": "1080p"}]}}
 
 
-w.m.items[:] = [cap(1, 1_900_000, 3_000_000, "שרת ניסיון"), cap(2, 1_900_000, 1_000_000, "שרת 4"),
+old = cap(9, 9_000_000, 9_000_000, "old")
+old["time"] = (time.time() - 3600) * 1000   # an expired capture from an earlier visit
+w.m.items[:] = [old, cap(1, 1_900_000, 3_000_000, "שרת ניסיון"), cap(2, 1_900_000, 1_000_000, "שרת 4"),
                 cap(3, 4_000_000, 2_000_000, "שרת 2")]
 auto.done({"id": auto.current["id"], "pageUrl": page, "tried": [{"name": "שרת ניסיון", "captured": True}]})
 t0 = time.time()
@@ -98,7 +100,7 @@ while time.time() - t0 < 5 and not w.m.queued:
     app.processEvents()
     time.sleep(0.02)
 item, job = w.m.queued[-1] if w.m.queued else (None, None)
-check("best server downloaded with no confirmation (higher real bitrate wins)", item and item["server"] == "שרת 2")
+check("best fresh server downloaded with no confirmation (higher real bitrate wins, old capture ignored)", item and item["server"] == "שרת 2")
 check("starts now (links expire), into the series folder", job and job["ignore_schedule"] and "S01E04" in job["output"]
       or job and job["ignore_schedule"], job and job["output"])
 check("ready for the next one", auto.current is None)
