@@ -121,6 +121,12 @@ async function recordMedia(details, kind, contentType, size, requestHeaders) {
       pageTitle = tab.title || "";
     } catch (e) { /* tab closed */ }
   }
+  let server = "";
+  if (details.tabId >= 0) {   // the aniplus server button clicked last in this tab (relay.js)
+    const k = "server_" + details.tabId;
+    const s = (await chrome.storage.session.get(k))[k];
+    if (s && Date.now() - s.t < 180000) server = s.name;
+  }
 
   const headers = {};
   for (const h of requestHeaders || []) {
@@ -136,6 +142,7 @@ async function recordMedia(details, kind, contentType, size, requestHeaders) {
     headers,            // exact headers the browser sent (incl. Cookie, Referer)
     pageUrl,
     pageTitle,
+    server,
     tabId: details.tabId,
     time: Date.now(),
     sent: false,
@@ -325,6 +332,11 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       const ok = item ? await sendToApp(item) : false;
       if (item && ok) { item.sent = true; await setTabItems(msg.tabId, items); }
       reply({ ok });
+    } else if (msg.type === "server") {
+      if (sender.tab && typeof msg.name === "string") {
+        await chrome.storage.session.set({ ["server_" + sender.tab.id]: { name: msg.name.slice(0, 40), t: Date.now() } });
+      }
+      reply({ ok: true });
     } else if (msg.type === "keydata") {
       // exact key bytes the page's player received (from hook.js)
       if (typeof msg.url === "string" && /^[0-9a-f]{32}$/.test(msg.hex || "")) {

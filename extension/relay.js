@@ -16,3 +16,16 @@ window.addEventListener("message", (e) => {
     chrome.runtime.sendMessage({ type: "watched", position, duration, title }).catch(() => {});
   }
 });
+
+// aniplus: remember which server button was clicked, so the app can name the servers it compares
+// ("שרת ניסיון", "שרת 4"). Premium buttons ("שרת תורמים", donors only) are ignored.
+if (window.top === window && /(^|\.)aniplus\.co$/.test(location.hostname)) {
+  document.addEventListener("click", (e) => {
+    const b = e.target && e.target.closest ? e.target.closest("button") : null;
+    if (!b) return;
+    const text = (b.innerText || "").trim().replace(/\s+/g, " ");
+    const label = b.getAttribute("aria-label") || "";
+    if (!/שרת/.test(text + label) || /תורמים/.test(text + label)) return;
+    chrome.runtime.sendMessage({ type: "server", name: text.slice(0, 40) }).catch(() => {});
+  }, true);
+}

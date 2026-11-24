@@ -5,9 +5,13 @@ playlists are probed with ffprobe (a few seconds, reads only the start).
 """
 
 import json
+import math
+import re
 import subprocess
+import urllib.parse
+import urllib.request
 
-from media_info import codec_label, fmt_bitrate, has_audio_codec
+from media_info import clean_headers, codec_label, fetch_text, fmt_bitrate, has_audio_codec
 
 EFFICIENT = ("hvc1", "hev1", "av01", "vp09")
 
@@ -20,11 +24,14 @@ def describe(item: dict) -> dict:
     if info.get("drm"):
         return {"ok": False, "why": "protected (DRM)"}
     probe = item.get("probe") or {}
+    measured = item.get("measured") or {}
+    if measured.get("error"):
+        return {"ok": False, "why": measured["error"]}
     qs = info.get("qualities") or []
     best = max(qs, key=lambda q: ((q.get("height") or 0), (q.get("bandwidth") or 0)), default={})
     codecs = best.get("codecs") or ""
     height = best.get("height") or probe.get("height") or 0
-    bitrate = best.get("bandwidth") or probe.get("bitrate") or 0
+    bitrate = measured.get("bitrate") or best.get("bandwidth") or probe.get("bitrate") or 0
     dur = info.get("duration") or probe.get("duration") or 0
     if not bitrate and item.get("size") and dur:
         bitrate = int(item["size"] * 8 / dur)
@@ -37,6 +44,7 @@ def describe(item: dict) -> dict:
     if probe.get("error") and not height:
         return {"ok": False, "why": probe["error"]}
     return {"ok": True, "height": height, "bitrate": bitrate, "audio": audio, "duration": dur,
+            "measured": bool(measured.get("bitrate")),
             "codec": codec_label(codecs) or probe.get("codec") or "",
             "efficient": codecs.split(".")[0].lower() in EFFICIENT or probe.get("codec") in ("HEVC", "AV1", "VP9")}
 
@@ -44,28 +52,95 @@ def describe(item: dict) -> dict:
 def score(item: dict) -> tuple:
     d = describe(item)
     if not d["ok"]:
-        return (0, 0, 0, 0)
+        return (0, 0, 0, 0, 0)
     sound = {True: 2, None: 1, False: 0}[d["audio"]]
     eff = d["bitrate"] * (1.5 if d.get("efficient") else 1.0)
-    return (1, sound, d["height"], eff)
+    # bitrates within ~3% are the same encode (often the very same file on two servers): then the faster wins
+    bucket = int(math.log(eff) / math.log(1.03)) if eff > 1 else 0
+    return (1, sound, d["height"], bucket, (item.get("measured") or {}).get("speed", 0))
 
 
-def label(item: dict) -> str:
+def label(item: dict, short: bool = False) -> str:
+    """short: for a narrow list - no "real", H.264 left out (most servers are H.264)."""
     d = describe(item)
     if not d["ok"]:
         return f"not working ({d['why']})"
     bits = [f"{d['height']}p" if d["height"] else "size ?"]
     if d["bitrate"]:
-        bits.append(fmt_bitrate(d["bitrate"]))
-    if d["codec"]:
+        bits.append(fmt_bitrate(d["bitrate"]) + (" real" if d.get("measured") and not short else ""))
+    if d["codec"] and not (short and d["codec"] == "H.264"):
         bits.append(d["codec"])
     bits.append({True: "sound ✓", False: "NO SOUND", None: "sound ?"}[d["audio"]])
+    speed = (item.get("measured") or {}).get("speed")
+    if speed:
+        bits.append(f"{speed / 1_000_000:.1f} MB/s")
     return " · ".join(bits)
 
 
 def needs_probe(item: dict) -> bool:
     d = describe(item)
     return d["ok"] and "probe" not in item and (not d["height"] or d["audio"] is None)
+
+
+def needs_measure(item: dict) -> bool:
+    return item.get("kind") == "hls" and describe(item)["ok"] and "measured" not in item
+
+
+def media_playlist(item: dict) -> str:
+    info = item.get("info") or {}
+    qs = info.get("qualities") or []
+    best = max(qs, key=lambda q: ((q.get("height") or 0), (q.get("bandwidth") or 0)), default={})
+    return best.get("uri") or item["url"]
+
+
+def parse_segments(text: str, base: str) -> list[dict]:
+    """[{url, duration, length (byte range, if any)}] of a media playlist."""
+    out, dur, length = [], None, None
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("#EXTINF:"):
+            try:
+                dur = float(line[8:].split(",")[0])
+            except ValueError:
+                dur = None
+        elif line.startswith("#EXT-X-BYTERANGE:"):
+            length = int(line.split(":", 1)[1].split("@")[0])
+        elif line and not line.startswith("#") and dur:
+            out.append({"url": urllib.parse.urljoin(base, line), "duration": dur, "length": length})
+            dur, length = None, None
+    return out
+
+
+def measure(item: dict, pieces: int = 3, timeout: float = 30) -> dict:
+    """The real average bitrate: a few pieces (start / middle / end) are downloaded and weighed. Also proves
+    that the server really serves the video. {bitrate, pieces} or {error}."""
+    headers = clean_headers(item.get("headers") or {})
+    try:
+        text, final = fetch_text(media_playlist(item), headers, attempts=2)
+    except Exception as e:
+        return {"error": f"playlist: {str(e)[:60]}"}
+    segs = parse_segments(text, final)
+    if not segs:
+        return {"error": "no pieces in the playlist"}
+    if all(sg["length"] for sg in segs):   # byte ranges: the sizes are in the playlist already
+        return {"bitrate": int(sum(sg["length"] for sg in segs) * 8 / sum(sg["duration"] for sg in segs)),
+                "pieces": len(segs)}
+    import time
+    n = len(segs)
+    pick = sorted({min(n - 1, max(0, int(n * f))) for f in (0.2, 0.5, 0.8)})[:pieces]
+    size = dur = 0.0
+    t0 = time.time()
+    for k in pick:
+        sg = segs[k]
+        try:
+            req = urllib.request.Request(sg["url"], headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                size += len(r.read())
+        except Exception as e:
+            return {"error": f"pieces don't download ({str(e)[:50]})"}
+        dur += sg["duration"]
+    took = max(0.05, time.time() - t0)
+    return {"bitrate": int(size * 8 / dur), "pieces": len(pick), "speed": int(size / took)} if dur else         {"error": "empty pieces"}
 
 
 def probe(item: dict, ffprobe: str | None, timeout: float = 25) -> dict:

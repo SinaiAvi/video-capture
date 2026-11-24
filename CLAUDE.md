@@ -160,7 +160,20 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
    ("טוען את הפרק...") before the player; server buttons under the player: "שרת ניסיון" (trial server) is
    usually the fastest; the coloured buttons with a 🔒 ("שרת תורמים" etc.) are premium - the user doesn't pay,
    NEVER try them; usually ~5 more free servers, not always the same ones. Some servers have one resolution,
-   some lack sound, some don't work.
+   some lack sound, some don't work. Tested 2026-11-24 on Spy×Family ep 1 (/episode/536): free buttons
+   "שרת ניסיון", "שרת 1".."שרת 4"; premium buttons have aria-label "שרת זה זמין למשתמשים תורמים". Only
+   ניסיון + 4 worked (1, 3 "The system is under maintenance", 2 black). Some players need 2+ clicks on play,
+   some open an ad tab/window on the first click (close it, click again). Broken servers send no stream at
+   all (so they never reach the app). ניסיון claimed 2.5 Mbps but measured 1.9 = same file as שרת 4, faster.
+   - Real bitrate: `servers.measure` downloads 3 pieces (20/50/80%) of the media playlist with the captured
+     headers → real bitrate + download speed (ties within 3% → faster wins); a playlist/pieces that don't load
+     = not working. Server names: `extension/relay.js` notes the clicked aniplus button (not 🔒 ones) →
+     `background.js` adds `server` to captures (≤3 min) → shown in the dialog (bidi-isolated).
+   **Planned auto-download (user wishes, not built):** background tab opens the episode, waits out the
+   loading screen, tries the free buttons (handles ad tabs + repeated play clicks), ranks, downloads the best
+   with NO confirmation; a **schedule** (e.g. at night) so files are ready in the morning; and **"download on
+   PC" from the phone** while away (needs the small cloud DB) - file ready when home. Existing settings have
+   a download schedule (`schedule_enabled/from/to`) to build on.
 
 ## Accounts, keys, data (never commit these)
 - Data dir `%LOCALAPPDATA%\VideoCapture\`: `settings.json` (AniList client id, Trakt client id, OpenSubtitles
@@ -188,7 +201,7 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
 - **Installed copy**: `%LOCALAPPDATA%\Programs\Video Capture\VideoCapture.exe`; Desktop + Start-menu
   shortcuts point there. Update = stop `VideoCapture` process (closing only hides to tray!), then
   `robocopy "dist\Video Capture" "%LOCALAPPDATA%\Programs\Video Capture" /MIR`, start the exe.
-- Extension: loaded unpacked in the browser (user reloads it after changes; current version **1.4.0**).
+- Extension: loaded unpacked in the browser (user reloads it after changes; current version **1.5.0**).
 - Gotcha: closing the window minimizes to tray. Starting the exe again now sends `POST /show` to the running
   copy and exits (several copies used to run at once and overwrite each other's `library.json`).
 

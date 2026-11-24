@@ -49,6 +49,7 @@ def _clean(item: dict) -> dict | None:
         "pageUrl": str(item.get("pageUrl") or ""),
         "pageTitle": str(item.get("pageTitle") or ""),
         "time": item.get("time") if isinstance(item.get("time"), (int, float)) else 0,
+        "server": str(item.get("server") or "")[:40],   # aniplus server button that was clicked ("שרת 4")
     }
 
 

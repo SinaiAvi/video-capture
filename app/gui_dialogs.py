@@ -111,19 +111,13 @@ class DownloadDialog(QDialog):
                                    f"({a['job']['quality']['label'].split(' · ')[0]}, "
                                    f"{fmt_size((a.get('result') or {}).get('size', 0))}){more}", "info"))
 
-        # servers tried on this episode page: each one is a capture; the best is chosen (servers.py)
-        self.server_card, sl = _card()
-        sg = QGridLayout()
-        sg.setHorizontalSpacing(14)
+        # servers tried on this episode page: each one is a capture; the best is chosen (servers.py).
+        # One compact row in the quality card (a card of its own made the window taller than the screen).
         self.server = QComboBox()
         self.server.activated.connect(self._server_picked)
-        sg.addWidget(_label("Server", "muted"), 0, 0)
-        sg.addWidget(self.server, 0, 1)
-        sg.setColumnStretch(1, 1)
-        sl.addLayout(sg)
-        self.server_note = _label("", "muted", wrap=True)
-        sl.addWidget(self.server_note)
-        root.addWidget(self.server_card)
+        self.server.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.server.setMinimumContentsLength(20)
+        self.server_label = _label("Server", "muted")
         self.probed.connect(self._fill_servers)
 
         card, lay = _card()
@@ -138,8 +132,10 @@ class DownloadDialog(QDialog):
         subs_text = ", ".join(s["label"] for s in subs) + "  (embedded in the file)" if subs else "None in this stream"
         subs_label = _label(subs_text, wrap=True)
         subs_label.setAlignment(Qt.AlignLeft | Qt.AlignAbsolute | Qt.AlignVCenter)  # Hebrew names: stay left
+        grid.addWidget(self.server_label, 0, 0)
+        grid.addWidget(self.server, 0, 1)
         for r, (name, w) in enumerate((("Quality", self.quality), ("Audio", self.audio),
-                                       ("Subtitles", subs_label))):
+                                       ("Subtitles", subs_label)), start=1):
             grid.addWidget(_label(name, "muted"), r, 0)
             grid.addWidget(w, r, 1)
         grid.setColumnStretch(1, 1)
@@ -195,6 +191,9 @@ class DownloadDialog(QDialog):
 
         for w in (self.name, self.folder):
             w.textChanged.connect(self._update_final)
+        h = max(self.quality.sizeHint().height(), self.name.fontMetrics().height() + 16)
+        for w in (self.name, self.folder, browse):
+            w.setMinimumHeight(h)
         self.organize.toggled.connect(self._update_final)
         # the aniplus page is read a moment after the capture: then the exact season/episode is known
         self._page = (title, page)
@@ -237,31 +236,51 @@ class DownloadDialog(QDialog):
             if all(x is not it for x in self.servers):
                 self.servers.append(it)
         for it in self.servers:
-            if servers.needs_probe(it) and id(it) not in self._probing:
+            if (servers.needs_probe(it) or servers.needs_measure(it)) and id(it) not in self._probing:
                 self._probe(it)
         ranked = servers.rank(self.servers)
         order = {id(it): n + 1 for n, it in enumerate(sorted(self.servers, key=lambda x: x.get("time") or 0))}
         self.server.blockSignals(True)
         self.server.clear()
         for k, it in enumerate(ranked):
-            star = "★ Best:  " if k == 0 and servers.score(it)[0] and len(ranked) > 1 else ""
-            busy = "  (checking…)" if id(it) in self._probing else ""
-            self.server.addItem(f"{star}Server {order[id(it)]} — {servers.label(it)}{busy}")
+            star = "★ " if k == 0 and servers.score(it)[0] and len(ranked) > 1 else ""
+            busy = " · checking…" if id(it) in self._probing else ""
+            name = it.get("server") or f"Server {order[id(it)]}"
+            # Hebrew name kept apart (bidi isolate) so it doesn't swap places with the numbers
+            self.server.addItem(f"{star}⁨{name}⁩ · {servers.label(it, short=True)}{busy}")
+            self.server.setItemData(k, f"{name}: {servers.label(it)}", Qt.ToolTipRole)
         self.server.setCurrentIndex(next(k for k, it in enumerate(ranked) if it is self.item))
         self.server.blockSignals(False)
         self._ranked = ranked
         n = len(ranked)
         page = self.item.get("pageUrl") or ""
-        self.server_card.setVisible(n > 1 or "aniplus." in page)
-        if n == 1:
-            self.server_note.setText("Tried one server. Play other free servers on the page and they're added here "
-                                     "- the best one (resolution, bitrate, has sound) is picked for you.")
-        else:
-            self.server_note.setText(f"{n} servers compared without downloading: working, has sound, resolution, "
-                                     "then bitrate. You can still pick another one.")
+        show = n > 1 or "aniplus." in page
+        self.server.setVisible(show)
+        self.server_label.setVisible(show)
+        self.server_label.setText(f"Server ({n})" if n > 1 else "Server")
+        self.server.setToolTip(
+            f"{n} servers of this episode, best first: working, has sound, resolution, then real bitrate "
+            "(measured from a few pieces). You can pick another one." if n > 1 else
+            "Play other free servers on the page: each one is added here and the best is picked for you.")
+        self._real_quality()
         best = ranked[0]
         if not self._server_touched and best is not self.item and servers.score(best)[0]:
             self._switch(best)
+
+    def _real_quality(self):
+        """Show the measured bitrate in the quality list instead of the server's claim."""
+        import servers
+        from media_info import fmt_bitrate
+        real = (self.item.get("measured") or {}).get("bitrate")
+        qs = self.info.get("qualities") or []
+        if not real or not qs:
+            return
+        uri = servers.media_playlist(self.item)
+        for k, q in enumerate(qs):
+            if q.get("uri") == uri and k < self.quality.count():
+                parts = [p for p in q["label"].split(" · ") if "bps" not in p]
+                parts.insert(1 if parts else 0, f"{fmt_bitrate(real)} (measured)")
+                self.quality.setItemText(k, " · ".join(parts))
 
     def _probe(self, item: dict):
         import threading
@@ -270,7 +289,10 @@ class DownloadDialog(QDialog):
         self._probing.add(id(item))
 
         def work():
-            item["probe"] = servers.probe(item, find_tool("ffprobe"))
+            if servers.needs_probe(item):
+                item["probe"] = servers.probe(item, find_tool("ffprobe"))
+            if servers.needs_measure(item):
+                item["measured"] = servers.measure(item)
             self._probing.discard(id(item))
             try:
                 self.probed.emit()
