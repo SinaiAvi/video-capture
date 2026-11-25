@@ -505,6 +505,14 @@ class SettingsDialog(QDialog):
         arow.addWidget(self.auto_par)
         arow.addStretch()
         lay.addLayout(arow)
+        self.auto_subs = QCheckBox("Fetch Hebrew subtitles for finished downloads that have none (Wizdom; "
+                                   "OpenSubtitles too with a key) - not for aniplus, its subtitles are in the picture")
+        self.auto_subs.setChecked(settings.get("auto_subs") is None or bool(settings.get("auto_subs")))
+        lay.addWidget(self.auto_subs)
+        root.addWidget(card)
+
+        import disk_care   # free space, clean-up of watched episodes, wake the PC for the night run
+        card, self._disk_save = disk_care.settings_card(self, settings)
         root.addWidget(card)
 
         card, lay = _card()
@@ -569,7 +577,13 @@ class SettingsDialog(QDialog):
             schedule_enabled=self.sched.isChecked(), schedule_from=f, schedule_to=t,
             organize=self.organize.isChecked(), minimize_to_tray=self.tray.isChecked(),
             notify=self.notify.isChecked(), theme="dark" if self.theme.currentIndex() == 0 else "light",
-            auto_ahead=int(self.ahead.value()), auto_parallel=int(self.auto_par.value()))
+            auto_ahead=int(self.ahead.value()), auto_parallel=int(self.auto_par.value()),
+            auto_subs=self.auto_subs.isChecked())
+        msg = self._disk_save(self.settings)
+        if msg.startswith("Couldn't"):
+            QMessageBox.warning(self, "Settings", msg)
+        elif msg and self.parent() and hasattr(self.parent(), "status"):
+            self.parent().status(msg)
         self.on_save()
         self.accept()
 

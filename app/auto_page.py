@@ -138,8 +138,20 @@ class AutoPage(QWidget):
                   f"Chrome: <span style='color:{self.w.colors['danger']}'>not answering</span> - open Chrome "
                   "(with the Video Capture extension)")
         state = "<b>Paused</b>" if auto.paused() else "On"
+        extra = []
+        if auto.pace_text():
+            extra.append(f"<span style='color:{self.w.colors['warn']}'>{auto.pace_text()}</span>")
+        if auto.care.low:
+            extra.append(f"<span style='color:{self.w.colors['danger']}'>Not fetching: {auto.care.low}</span>")
+        if s.get("wake_task_at") and s.get("wake_pc"):
+            extra.append(f"Wakes the PC at {s['wake_task_at']} and lets it sleep again after the line")
+        if s.get("cleanup_mode") in ("recycle", "move"):
+            extra.append("Watched episodes: " + ("to the Recycle Bin" if s["cleanup_mode"] == "recycle" else
+                                                 f"moved to {s.get('cleanup_to')}")
+                         + f" {s.get('cleanup_days', 7)} days after watching")
         self.status.setText(f"Auto-download: {state} · {sched}<br>{chrome} · "
-                            f"{auto.parallel()} at once · keeps {auto.ahead()} next episodes ready")
+                            f"{auto.pace()[0]} at once · keeps {auto.ahead()} next episodes ready"
+                            + "".join("<br>" + x for x in extra))
         self.pause_btn.setText("Resume" if auto.paused() else "Pause")
 
         self._fill(self.chrome, [[j["label"], "small window" if j.get("visible") else "minimized",

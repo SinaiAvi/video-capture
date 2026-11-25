@@ -207,11 +207,41 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
      App ranks with `servers.py` (measures real bitrate) and queues the best with `start_now` - no window
      (`ask_download` skips pages `auto.owns`). Failures retried after 20 min, max 3/day. Show page episode
      right-click "Download automatically" and `POST /auto-try {pageUrl}` start one now. Test: `test_auto.py`.
-   **Still to do:** background tab opens the episode, waits out the
-   loading screen, tries the free buttons (handles ad tabs + repeated play clicks), ranks, downloads the best
-   with NO confirmation; a **schedule** (e.g. at night) so files are ready in the morning; and **"download on
-   PC" from the phone** while away - now done without any cloud DB, see 7 (phone link). Existing settings have
-   a download schedule (`schedule_enabled/from/to`) to build on.
+   **Auto-download smarts (2026-11-25):**
+   - Expired links: `_blocks(item)` - a paused / queued (not running) download whose capture `time` is > 30 min old
+     (`STALE`) no longer blocks its episode (`_has_download`, `candidates`); the page is opened again, a fresh
+     capture of the same server resumes it via `manager._refresh_link`, else the new best download is queued and
+     the expired items of that page are removed from the list (pieces kept; the downloader's fingerprint check
+     reuses or clears them). (Spy×Family S1E8 /episode/544 was stuck that way on 2026-11-24.)
+   - Pacing: `refused()` on aniplus download failures matching `HTTP 401|403|429|5xx` (via `Manager.finish_hooks`,
+     called at the end of `_on_download_finished`) and on pages where no free server played / no key (after the
+     small-window retry). `PACE`: <2 in a row = normal; 2-3 → 2 at once + 1 min between pages; 4-5 → 1 + 3 min;
+     6+ → 1 + 10 min. A started/finished download resets it; 1 h without refusals resets it. Shown on the page.
+   - `move_on()` (each tick): an auto show whose season is FINISHED on AniList with every episode after your
+     progress on this PC → the next season (`Library.next_season`, skipping COMPLETED ones; not DROPPED, out per
+     `not_out`) is switched on and the old one off; works for a next season not on the list (progress 0).
+   - Free space / clean-up / wake: `disk_care.py` (`DiskCare`, created by `AutoDownloader`, ticked by it every
+     minute). Settings card "Disk space and night runs" (`disk_care.settings_card`, inserted in `SettingsDialog`
+     after Auto-download): `min_free_gb` (default 5, 0 = off) → `space_ok()` blocks new pages + one warning per 6 h;
+     `cleanup_mode` off|recycle|move (default off), `cleanup_days` (7), `cleanup_to`: only files this app downloaded
+     (done items' outputs + `library.file_ids`) that are WATCHED (local_progress watched, or AniList progress ≥ the
+     file's episode; "since" = local `updated` or the first time seen watched, kept in `<data>\disk_care.json`),
+     never ones being re-watched (`watched: False` with a position) or open in a player; subtitle files with the
+     same stem go along; Recycle Bin = `SHFileOperationW` FO_DELETE + ALLOWUNDO, only on DRIVE_FIXED (else kept);
+     move keeps `<show>\Season NN` and updates file_ids / local_progress / resume / item output. Hourly.
+   - Wake: `wake_pc` + schedule on → on Settings Save `schtasks /Create /XML` task **"Video Capture - wake for
+     downloads"** (daily at `schedule_from`, WakeToRun, InteractiveToken, runs `VideoCapture.exe --wake`; `main.py`:
+     `--wake` exits at once if port 9614 answers, else starts hidden in the tray). Recreated when the start time
+     changes (`wake_task_at`), deleted when unticked. While the line works inside the schedule the PC is kept awake
+     (`SetThreadExecutionState`); sleep again (`SetSuspendState`) only if the minute timer had a > 5 min gap (the
+     PC was asleep), no input since that wake (`GetLastInputInfo`), 2 quiet ticks, inside the schedule, no player
+     open. **Not yet tried with a real wake from sleep** (schtasks call tested with a fake runner only; Windows
+     must allow wake timers).
+   - Hebrew subtitles: `auto_subs.py` (`AutoSubs`, finish hook): finished non-aniplus download, no subtitle tracks in
+     the job, no `<stem>.*.srt` next to it, ffprobe finds no subtitle stream → name from the file ("Show S02E03")
+     or page title → IMDb id (`subtitles.imdb_search`) → Wizdom (season/episode) best by file name, else
+     OpenSubtitles (`he`) with the user's key → `<video>.he.srt`. Setting `auto_subs` (default on). Tests:
+     `tests/test_disk.py` (offline fakes; Recycle Bin faked).
 
 7. **Phone link** (`phone_link.py`, built 2026-11-24): the Anime Tracker phone app talks to THIS PC - no cloud
    database (the user refuses paid DBs). Own port **9615**, bound to all interfaces, **off by default**:
@@ -256,7 +286,7 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
 ## Build / run / test / install
 - Run from source: `python app\main.py` (needs `PySide6-Essentials` + `PySide6-Addons` 6.12, Python 3.14).
 - Tests: `python tests\run_all.py` (or single `python -X utf8 tests\test_<x>.py`): naming, engine, manager,
-  extension (real Edge), gui, library, franchise, trakt, local, player (subtitle sync + player window), phone, exe. Offline fakes; a few live checks
+  extension (real Edge), gui, library, franchise, trakt, local, player (subtitle sync + player window), auto, disk (clean-up, wake, auto subtitles), phone, exe. Offline fakes; a few live checks
   (AniList/aniplus reachability) skip when offline.
 - Build: `python build.py` → `dist\Video Capture\` (~333 MB, PyInstaller, bundles ffmpeg + extension).
 - **Installed copy**: `%LOCALAPPDATA%\Programs\Video Capture\VideoCapture.exe`; Desktop + Start-menu

@@ -13,6 +13,16 @@ Every minute (inside the download schedule, e.g. at night, when one is set in Se
      speed) and the best one is downloaded straight away - no window to confirm.
 An episode that fails is retried later (at most 3 times a day; from the hand line: 2 more times at its end).
 Needs Chrome (with the extension) running while the PC is on.
+
+Smarts:
+  - a paused / waiting download whose captured link is older than ~30 min (aniplus links expire) doesn't
+    block its episode: the page is opened again, the fresh link resumes it (or a new download starts);
+  - pacing: when aniplus starts refusing (HTTP 401/403/429/5xx on downloads, pages where no server plays) the
+    line slows down by itself - fewer pages at once and a gap between pages - and speeds up after a success;
+  - when an auto show's season is all on this PC (or watched) and the next season is out, the next season
+    takes its place on auto-download;
+  - not enough free disk space (Settings) -> nothing new is fetched, one warning (disk_care.py);
+  - the PC is kept awake while the line works and may sleep again after it (disk_care.py).
 """
 
 import os
@@ -24,11 +34,17 @@ from PySide6.QtCore import QTimer
 
 import jobs
 import servers
+from anilist import title_of
 from config import in_schedule
 from logs import log
 
 FAIL_LIMIT = 3
 JOB_TIMEOUT = 7 * 60
+STALE = 30 * 60            # aniplus links expire ~30 min after the page was opened
+REFUSED = re.compile(r"HTTP (401|403|429|5\d\d)\b")
+# refusals in a row below <top> -> (most pages at once (None = the setting), seconds between two pages)
+PACE = [(2, None, 0), (4, 2, 60), (6, 1, 180), (10 ** 9, 1, 600)]
+PACE_RESET = 3600          # an hour without refusals: back to full speed
 
 
 class AutoDownloader:
@@ -43,6 +59,16 @@ class AutoDownloader:
         self.waiting: list[tuple] = []        # (episode page, label, visible, tries) asked for by hand
         self.history: list[dict] = []          # last results, newest first (Auto-download page)
         self.run_now_until = 0.0               # "Run now": ignore the schedule until then
+        self.refusals = 0                      # aniplus refusals in a row (pacing)
+        self.last_refusal = 0.0
+        self.last_offer = 0.0
+        import disk_care
+        self.care = disk_care.DiskCare(window)  # free space, watched-file cleanup, wake / sleep
+        import auto_subs
+        self.subs = auto_subs.AutoSubs(window)  # Hebrew subtitles for finished downloads that have none
+        hooks = getattr(window.m, "finish_hooks", None)
+        if isinstance(hooks, list):
+            hooks += [self.download_finished, self.subs.download_finished]
 
     # ------------------------------------------------------------------ settings / helpers
     @property
@@ -65,6 +91,45 @@ class AutoDownloader:
 
     def parallel(self) -> int:
         return self._int_setting("auto_parallel", 3, 6)
+
+    def pace(self) -> tuple[int, int]:
+        """(most episode pages at once, seconds between two pages) - slower while aniplus refuses."""
+        if self.refusals and time.time() - self.last_refusal > PACE_RESET:
+            self.refusals = 0
+        for top, most, gap in PACE:
+            if self.refusals < top:
+                return min(self.parallel(), most or self.parallel()), gap
+        return 1, PACE[-1][2]
+
+    def pace_text(self) -> str:
+        most, gap = self.pace()
+        if not gap:
+            return ""
+        return (f"slowed down - aniplus refused {self.refusals} times in a row: {most} at once, "
+                f"{gap // 60} min between pages")
+
+    def refused(self, why: str):
+        """aniplus said no (a download got HTTP 401/5xx, or no server played): slow the line down."""
+        self.refusals += 1
+        self.last_refusal = time.time()
+        if self.pace()[1]:
+            log.info("auto-download: %s - %s", why, self.pace_text())
+
+    def succeeded(self):
+        if self.refusals:
+            log.info("auto-download: aniplus works again - back to full speed")
+        self.refusals = 0
+
+    def download_finished(self, item: dict, outcome: str, payload):
+        """From the manager: a download ended (done / failed / paused)."""
+        if "aniplus.co" not in (item.get("pageUrl") or ""):
+            return
+        if outcome == "done":
+            self.succeeded()
+        elif outcome == "failed":
+            m = REFUSED.search(str(payload or ""))
+            if m:
+                self.refused(f"download refused ({m.group(0)})")
 
     def paused(self) -> bool:
         return bool(self.w.m.settings.get("auto_paused"))
@@ -99,14 +164,15 @@ class AutoDownloader:
     def candidates(self) -> list[tuple[int, int]]:
         out = []
         dl = self.lib.downloaded(self.w.m.items)
-        downloading = [it.get("pageUrl") for it in self.w.m.items
-                       if it.get("job_state") in ("queued", "downloading", "paused")]
-        for mid in self.lib.auto_shows:
+        downloading = [it.get("pageUrl") for it in self.w.m.items if self._blocks(it)]
+        for mid in sorted(self.lib.auto_shows):
             e = self.lib.entries.get(mid)
-            if not e or e.get("status") not in ("CURRENT", "PLANNING", "REPEATING", "PAUSED"):
+            if e and e.get("status") not in ("CURRENT", "PLANNING", "REPEATING", "PAUSED"):
                 continue
-            total = (e.get("media") or {}).get("episodes")
-            prog = e.get("progress") or 0
+            if not e and not self.lib.media_for(mid).get("title"):
+                continue   # (not on the list - a next season moved on to - and nothing known about it yet)
+            total = ((e or {}).get("media") or {}).get("episodes") or self.lib.media_for(mid).get("episodes")
+            prog = (e or {}).get("progress") or 0
             for ep in range(prog + 1, prog + 1 + self.ahead()):
                 if total and ep > total:
                     break
@@ -125,14 +191,71 @@ class AutoDownloader:
                 out.append((mid, ep))
         return out
 
+    def move_on(self) -> list[str]:
+        """Auto shows whose season is done (every episode on this PC or watched, nothing more coming): the
+        next season takes its place on auto-download once it is out."""
+        msgs = []
+        dl = None
+        for mid in sorted(self.lib.auto_shows):
+            m = self.lib.media_for(mid)
+            total = m.get("episodes")
+            if not total or m.get("status") != "FINISHED":
+                continue
+            e = self.lib.entries.get(mid) or {}
+            if e.get("status") == "DROPPED":
+                continue
+            if dl is None:
+                dl = self.lib.downloaded(self.w.m.items)
+            prog = e.get("progress") or 0
+            if any(ep not in dl.get(mid, {}) for ep in range(prog + 1, total + 1)):
+                continue   # still episodes to fetch
+            nxt = self.lib.next_season(mid)
+            while nxt and (self.lib.entries.get(nxt["id"]) or {}).get("status") == "COMPLETED":
+                nxt = self.lib.next_season(nxt["id"])
+            if not nxt or nxt["id"] in self.lib.auto_shows:
+                continue
+            if (self.lib.entries.get(nxt["id"]) or {}).get("status") == "DROPPED" or self.lib.not_out(nxt["id"], 1):
+                continue
+            self.lib.set_auto(nxt["id"], True)
+            self.lib.set_auto(mid, False)
+            old = title_of(m) or f"#{mid}"
+            new = title_of(self.lib.media_for(nxt["id"])) or nxt.get("label") or f"#{nxt['id']}"
+            text = f"{old} is all on this PC - moved on: {new} is on auto-download now"
+            log.info("auto-download: %s", text)
+            self._record(new, text, True)
+            self.w.notify("Auto-download", text, False)
+            msgs.append(text)
+        return msgs
+
     # ------------------------------------------------------------------ the loop
     def tick(self):
         for j in list(self.jobs.values()):
             if time.time() - j["start"] > JOB_TIMEOUT:
                 self._fail(j, "the browser didn't report back (is Chrome open with the Video Capture extension?)")
+        try:
+            self.care.tick()
+        except Exception:
+            log.exception("disk care")
+        if self.lib.auto_shows:
+            try:
+                self.move_on()
+            except Exception:
+                log.exception("auto-download: moving on to the next season")
         guard = 0
-        while len(self.jobs) + self._resolving < self.parallel() and guard < 50:
+        most, gap = self.pace()
+        while len(self.jobs) + self._resolving < most and guard < 50:
             guard += 1
+            if gap and time.time() - self.last_offer < gap:   # aniplus refused lately: one page at a time, slowly
+                if not getattr(self, "_pace_timer", False):
+                    self._pace_timer = True
+
+                    def again():
+                        self._pace_timer = False
+                        self.tick()
+                    QTimer.singleShot(int((gap - (time.time() - self.last_offer)) * 1000) + 500, again)
+                return
+            if (self.waiting or self._wants_auto()) and not self.care.space_ok():
+                return   # not enough free space: nothing new (warned once)
             if self.waiting:   # asked for by hand (a whole season...): now, whatever the schedule
                 url, label, visible, *tries = self.waiting.pop(0)
                 job = self._start_url(url, label, visible)
@@ -141,14 +264,24 @@ class AutoDownloader:
                     if job["manual"] is None:
                         job.pop("manual")
                 continue
-            if self.paused() or not self.lib.auto_shows:
-                return
-            if not in_schedule(self.w.m.settings) and time.time() > self.run_now_until:
+            if not self._wants_auto():
                 return
             cands = [c for c in self.candidates() if c not in getattr(self, "_resolving_eps", set())]
             if not cands:
                 return
             self._resolve(*cands[0])
+
+    def _wants_auto(self) -> bool:
+        """Auto shows may be fetched now (switched on, not paused, inside the schedule / Run now)."""
+        if self.paused() or not self.lib.auto_shows:
+            return False
+        return in_schedule(self.w.m.settings) or time.time() <= self.run_now_until
+
+    def busy(self) -> bool:
+        """Something to do or being done (keeps the PC awake)."""
+        if self.jobs or self._resolving or self.waiting:
+            return True
+        return self._wants_auto() and bool(self.candidates())
 
     def _resolve(self, mid: int, ep: int):
         self._resolving += 1
@@ -174,12 +307,23 @@ class AutoDownloader:
         n = len(self.waiting)
         return f"Added to the auto-download line ({n} waiting)." if n else ""
 
+    def _blocks(self, it: dict) -> bool:
+        """A download in progress that its episode should wait for. A paused / waiting one whose captured
+        link is older than ~30 min doesn't count: its link has expired, it can only go on with a fresh link -
+        which opening the page again gives (the manager then resumes it from its pieces, `_refresh_link`)."""
+        st = it.get("job_state")
+        if st not in ("queued", "downloading", "paused"):
+            return False
+        if st == "downloading" or it.get("id") in (getattr(self.w.m, "active", None) or {}):
+            return True
+        return time.time() - (it.get("time") or 0) / 1000 < STALE
+
     def _has_download(self, url: str) -> bool:
         for it in self.w.m.items:
             if not _same_page(it.get("pageUrl"), url):
                 continue
             st = it.get("job_state")
-            if st in ("queued", "downloading", "paused"):
+            if self._blocks(it):
                 return True
             if st == "done" and os.path.exists((it.get("job") or {}).get("output") or ""):
                 return True
@@ -205,6 +349,7 @@ class AutoDownloader:
         job = {"id": uuid.uuid4().hex[:12], "mid": mid, "ep": ep, "url": url,   # unique, even in the same ms
                "start": time.time(), "label": label or url, "visible": visible}
         self.jobs[job["id"]] = job
+        self.last_offer = time.time()
         if self.w.m.server:
             self.w.m.server.offer_auto({"id": job["id"], "url": url, "visible": visible})
         log.info("auto-download: offered %s (%s), %d in the browser", job["label"], url, len(self.jobs))
@@ -276,12 +421,21 @@ class AutoDownloader:
             if not self.w.m.queue_download(best, job):
                 self._fail(cur, "it is already downloading")
                 return
+            # an older download of this page whose link expired is replaced by this one (its pieces stay
+            # on disk: the new download reuses them if they are the same stream, else starts fresh)
+            old = [it for it in self.w.m.items if it is not best and _same_page(it.get("pageUrl"), cur["url"])
+                   and it.get("job_state") in ("paused", "queued", "failed")
+                   and it.get("id") not in (getattr(self.w.m, "active", None) or {})]
+            if old and hasattr(self.w.m, "remove"):
+                log.info("auto-download: %d expired download(s) of %s replaced", len(old), cur["label"])
+                self.w.m.remove(old)
             label = (best.get("server") or "best server") + " · " + servers.label(best, short=True)
             self.last_result = f"Auto-download started: {cur['label']} ({label})"
             log.info("auto-download: %s -> %s", self.last_result, job["output"])
             self.w.status(self.last_result)
             self.w.notify("Auto-download", f"{cur['label']} is downloading ({label})", False)
             self._record(cur["label"], f"downloading · {label}", True)
+            self.succeeded()
             self._finish(cur)
 
         threading.Thread(target=lambda: self.bus.call.emit(chosen, work()), daemon=True).start()
@@ -303,6 +457,8 @@ class AutoDownloader:
             if "manual" in job:
                 again["manual"] = job["manual"]
             return
+        if any(k in why for k in ("no free server", "decryption key", "none of the captured")):
+            self.refused(why)   # (after the small-window retry: a real "no")
         if job.get("manual") is not None and job["manual"] < 2:   # from the line: back to its end
             self.waiting.append((job["url"], job["label"], job.get("visible", False), job["manual"] + 1))
             why += " - will try again at the end of the line"

@@ -1,4 +1,4 @@
-﻿"""Everything the app DOES, with no window code: receives captures, analyzes streams,
+"""Everything the app DOES, with no window code: receives captures, analyzes streams,
 decides what to show, runs the download queue (schedule, parallel limit, speed limit),
 refreshes expired links, keeps the history and settings.
 
@@ -164,6 +164,7 @@ class Manager:
         self._timers: list[tuple[float, object]] = []
         self._last_schedule_check = 0.0
         self._closed = False
+        self.finish_hooks: list = []   # fn(item, outcome, payload) after a download ends (auto-download, subtitles)
         RATE.set(setting(self.settings, "speed_limit_mbps") * 1048576)
         try:
             self.server = CaptureServer(port=port)
@@ -227,7 +228,7 @@ class Manager:
                     continue
                 if any(x["url"] == item["url"] for x in self.items):
                     continue
-                item.update(id=uuid.uuid4().hex, status="Analyzingâ€¦", info=None, hidden=None)
+                item.update(id=uuid.uuid4().hex, status="Analyzing…", info=None, hidden=None)
                 self.items.append(item)
                 log.info("captured %s from %s (%s)", item["kind"], mask(item.get("pageUrl", "")), mask(item["url"]))
                 self._changed(item)
@@ -316,7 +317,7 @@ class Manager:
             if self._covered(item):
                 self._hide(item, "part of a master playlist")
                 return
-            item["status"] = "Waiting for master playlistâ€¦"
+            item["status"] = "Waiting for master playlist…"
             self._changed(item)
             self._after(VARIANT_GRACE, lambda: self._resolve_variant(item, popup))
             return
@@ -484,7 +485,7 @@ class Manager:
             if item.get("job_state") != "queued" or item["id"] in self.active:
                 continue
             if not self._may_start(item):
-                text = (f"Waiting for schedule ({setting(self.settings, 'schedule_from')}â€“"
+                text = (f"Waiting for schedule ({setting(self.settings, 'schedule_from')}–"
                         f"{setting(self.settings, 'schedule_to')})")
                 if item.get("status") != text:
                     item["status"] = text
@@ -496,7 +497,7 @@ class Manager:
             d = Download(item, item["job"], key_lookup=self.key_lookup)
             self.active[item["id"]] = d
             item["job_state"] = "downloading"
-            item["status"] = "Startingâ€¦"
+            item["status"] = "Starting…"
             self._changed(item)
             threading.Thread(target=self._run_download, args=(item, d), daemon=True,
                              name="dl-" + item["id"][:6]).start()
@@ -537,7 +538,7 @@ class Manager:
             item["headers"] = scrub_headers(item["headers"])  # login cookies/tokens no longer needed
             item["headers_scrubbed"] = True
             self.listener.status(f"Finished: {name} - " + "; ".join(payload["checks"]))
-            self.listener.notify("Download finished âœ“", f"{name}\n{fmt_size(payload['size'])}, verified: "
+            self.listener.notify("Download finished ✓", f"{name}\n{fmt_size(payload['size'])}, verified: "
                                                         f"full length, video + sound", False)
         elif outcome == "failed":
             item["error"] = payload
@@ -548,9 +549,14 @@ class Manager:
         if item in self.items:
             item["status"] = self.ready_status(item)
             if outcome == "failed" and any(h in payload for h in LINK_EXPIRED_HINTS):
-                item["status"] += "  â†’ play the video again to continue"
+                item["status"] += "  → play the video again to continue"
             self._changed(item)
         self._save()
+        for hook in self.finish_hooks:
+            try:
+                hook(item, outcome, payload)
+            except Exception:
+                log.exception("after-download hook")
         self._pump()
 
     def _update_progress(self):
@@ -567,8 +573,8 @@ class Manager:
                     prog["eta"] = max(0.0, est - p.done_bytes) / p.speed
                 text = "Downloading"
             else:
-                text = {"Merging": "Merging into one fileâ€¦", "Verifying": "Verifying the fileâ€¦"}.get(
-                    p.phase, p.phase + "â€¦")
+                text = {"Merging": "Merging into one file…", "Verifying": "Verifying the file…"}.get(
+                    p.phase, p.phase + "…")
             item["progress"], item["status"] = prog, text
             self._changed(item)
 
@@ -591,7 +597,7 @@ class Manager:
         for item in items:
             if item["id"] in self.active:
                 self.active[item["id"]].stop()  # pieces stay on disk; Resume continues
-                item["status"] = "Stoppingâ€¦"
+                item["status"] = "Stopping…"
                 self._changed(item)
             elif item.get("job_state") == "queued":
                 item["job_state"] = "paused"
@@ -613,7 +619,7 @@ class Manager:
         for item in items:
             if item["id"] in self.active:
                 continue
-            item["status"] = "Analyzingâ€¦"
+            item["status"] = "Analyzing…"
             self._changed(item)
             self._analyze(item, popup=False)
 
@@ -688,7 +694,7 @@ class Manager:
             if it.get("hidden"):
                 continue
             if it["info"] is None:  # captured by an older version: read it now, no popup
-                it["status"] = "Analyzingâ€¦"
+                it["status"] = "Analyzing…"
                 self._analyze(it, popup=False)
             elif not it.get("status", "").startswith("Error"):
                 it["status"] = self.ready_status(it)

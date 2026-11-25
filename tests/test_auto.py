@@ -37,6 +37,8 @@ class Server:
 
 class M:
     items, settings, server, queued = [], {"schedule_enabled": False}, Server(), []
+    settings_file = str(DIR / "settings.json")
+    active = {}
 
     keys = {}
 
@@ -141,7 +143,12 @@ check("not retried right away", (7, ep) not in auto.candidates())
 auto.failures[f"7:{ep}"] = [3, time.time()]
 check("gives up for the day after 3 tries", (7, ep) not in auto.candidates())
 
+check("2 pages where no server played in a row: slowed down (2 at once, a gap between pages)",
+      auto.refusals == 2 and auto.pace() == (2, 60), f"{auto.refusals} {auto.pace()}")
+
 print("\n--- episodes asked for by hand: a line, 3 at a time")
+auto.succeeded()
+check("a success: back to full speed", auto.pace() == (3, 0))
 lib.set_auto(7, False)
 auto.failures.clear()
 auto.waiting.clear()
@@ -192,4 +199,99 @@ while time.time() - t0 < 3 and not w.m.queued:
     app.processEvents()
     time.sleep(0.02)
 check("with the key: downloaded", len(w.m.queued) == 1)
+
+print("\n--- a paused download whose link expired doesn't block its episode")
+for jj in list(auto.jobs.values()):
+    auto._finish(jj)
+auto.waiting.clear()
+auto.failures.clear()
+auto.succeeded()
+lib.set_auto(7, True)
+P4 = "https://aniplus.co/episode/9004"
+stuck = {"id": "stuck", "pageUrl": P4, "job_state": "paused", "time": (time.time() - 2 * 3600) * 1000,
+         "job": {"output": str(DIR / "x.mkv")}}
+w.m.items[:] = [stuck]
+lib.episode_url = lambda mid, ep: f"https://aniplus.co/episode/{9000 + ep}"
+check("expired (captured 2 h ago): episode 4 is fetched again", (7, 4) in auto.candidates() and not auto._has_download(P4))
+stuck["time"] = time.time() * 1000
+check("fresh link (just captured): it waits for that download", (7, 4) not in auto.candidates() and auto._has_download(P4))
+stuck["time"] = (time.time() - 2 * 3600) * 1000
+w.m.active = {"stuck": object()}
+check("running right now: waits, however old", auto._has_download(P4))
+w.m.active = {}
+removed = []
+M.remove = lambda self, items: removed.extend(items) or [self.items.remove(i) for i in items]
+w.m.queued.clear()
+auto.tick()
+j = next(x for x in auto.jobs.values() if x["url"] == P4)
+w.m.items.append(cap(40, 2_000_000, 3_000_000, "שרת ניסיון", P4, "סלע פרק 4"))
+auto.done({"id": j["id"], "pageUrl": P4, "tried": []})
+t0 = time.time()
+while time.time() - t0 < 3 and not w.m.queued:
+    app.processEvents()
+    time.sleep(0.02)
+check("new download queued, the expired one replaced (its pieces are reused if they fit)",
+      len(w.m.queued) == 1 and removed == [stuck] and stuck not in w.m.items, f"{len(w.m.queued)} {removed}")
+
+print("\n--- pacing: aniplus refusing -> slower")
+for jj in list(auto.jobs.values()):
+    auto._finish(jj)
+w.m.items[:] = []
+auto.succeeded()
+A = {"pageUrl": "https://aniplus.co/episode/1"}
+auto.download_finished({"pageUrl": "https://example.com/v"}, "failed", "HTTP 500")
+check("other sites don't count", auto.refusals == 0)
+auto.download_finished(A, "failed", "segment 12: HTTP 503 Service Unavailable")
+auto.download_finished(A, "failed", "video decryption key: HTTP 401 - the site requires…")
+check("2 refusals in a row: 2 at once, 1 min between pages", auto.pace() == (2, 60), str(auto.pace()))
+auto.download_finished(A, "failed", "HTTP 500")
+auto.download_finished(A, "failed", "HTTP 429")
+check("4: one at a time, 3 min apart", auto.pace() == (1, 180))
+auto.download_finished(A, "failed", "disk full")
+check("other errors don't count", auto.refusals == 4)
+for _ in range(3):
+    auto.download_finished(A, "failed", "HTTP 500")
+check("more: 10 min apart", auto.pace() == (1, 600))
+check("shown on the Auto-download page", "refused 7 times" in auto.pace_text(), auto.pace_text())
+auto.last_offer = time.time()
+n = len(Server.offered)
+auto.tick()
+check("inside the gap: nothing new is opened", len(Server.offered) == n and not auto.jobs)
+auto.last_refusal = time.time() - 2 * 3600
+check("an hour without refusals: full speed again", auto.pace() == (3, 0))
+auto.download_finished(A, "failed", "HTTP 500")
+auto.download_finished(A, "done", {})
+check("a finished download resets it", auto.refusals == 0)
+
+print("\n--- the season is all here: the next season goes on auto by itself")
+lib.entries[8] = {"status": "PLANNING", "progress": 0,
+                  "media": {"id": 8, "title": {"english": "Rock 2"}, "episodes": 12, "status": "FINISHED", "format": "TV"}}
+real_next, real_dl = lib.next_season, lib.downloaded
+lib.next_season = lambda mid: {"id": 8, "label": "Season 2"} if mid == 7 else None
+have = {7: {e: f"f{e}" for e in range(1, 12)}}
+lib.downloaded = lambda items: have
+check("episode 12 still missing: stays", auto.move_on() == [] and 7 in lib.auto_shows and 8 not in lib.auto_shows)
+have[7][12] = "f12"
+lib.entries[8]["media"]["status"] = "NOT_YET_RELEASED"
+check("next season not out yet: stays", auto.move_on() == [] and 8 not in lib.auto_shows)
+lib.entries[8]["media"]["status"] = "FINISHED"
+msgs = auto.move_on()
+check("all on this PC + next season out: moved on", 8 in lib.auto_shows and 7 not in lib.auto_shows and msgs,
+      str(msgs))
+check("its first episodes are fetched next", auto.candidates()[:2] == [(8, 1), (8, 2)], str(auto.candidates()))
+check("noted under Recent", "moved on" in auto.history[0]["text"])
+lib.next_season, lib.downloaded = real_next, real_dl
+lib.set_auto(8, False)
+
+print("\n--- free disk space")
+lib.set_auto(7, True)
+lib.entries[7]["progress"] = 3
+w.m.settings["min_free_gb"] = 10 ** 6
+n = len(Server.offered)
+auto.tick()
+check("too little free space: nothing fetched", len(Server.offered) == n and not auto.jobs)
+check("... with a warning", "Auto-download skipped" in w.msgs[-1] and auto.care.low, w.msgs[-1])
+w.m.settings["min_free_gb"] = 1
+auto.tick()
+check("enough space: fetching again", len(Server.offered) > n and not auto.care.low)
 finish()

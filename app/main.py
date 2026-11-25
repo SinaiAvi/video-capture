@@ -121,10 +121,23 @@ def _already_running() -> bool:
         return False
 
 
+def _port_open() -> bool:
+    import socket
+    from capture_server import PORT
+    try:
+        with socket.create_connection(("127.0.0.1", PORT), timeout=2):
+            return True
+    except OSError:
+        return False
+
+
 def main():
+    wake = "--wake" in sys.argv   # the Task Scheduler woke the PC for the night downloads (disk_care.py)
+    if wake and _port_open():
+        return                    # the app is running: it carries on by itself, no window
     if _hand_over_link(sys.argv):
         return
-    if "--self-test" not in sys.argv and _already_running():
+    if "--self-test" not in sys.argv and not wake and _already_running():
         return
     prepare_data_dir()
     logs.setup(DATA_DIR / "logs")
@@ -146,7 +159,8 @@ def main():
         return
     from gui import MainWindow  # after QApplication exists
     w = MainWindow()
-    w.show()
+    if not wake:
+        w.show()                  # (woken at night: start quietly in the tray)
     link = next((a for a in sys.argv[1:] if a.startswith("animetracker://")), None)
     if link:  # started by the AniList sign-in link while the app was closed
         import anilist
