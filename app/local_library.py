@@ -55,7 +55,8 @@ def scan(folders: list[str]) -> list[dict]:
     out = []
     for folder in folders:
         for root, dirs, files in os.walk(folder):
-            dirs[:] = [d for d in dirs if not d.startswith(".") and not d.endswith(".parts")]
+            dirs[:] = [d for d in dirs if not d.startswith(".") and not d.endswith(".parts")
+                       and d != "4K"]   # 4K copies (upscale.py) aren't a second copy of the episode
             for f in files:
                 if Path(f).suffix.lower() not in VIDEO_EXT:
                     continue

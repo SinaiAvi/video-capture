@@ -15,6 +15,9 @@ __pycache__/
 # Bundled ffmpeg binaries (download separately: winget install Gyan.FFmpeg)
 app/ffmpeg/
 
+# Real-ESRGAN (realesrgan-ncnn-vulkan, 10 MB, github.com/xinntao/Real-ESRGAN releases v0.2.5.0)
+app/tools/
+
 # Build output (python build.py)
 build/work/
 build/icon.ico

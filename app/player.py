@@ -14,7 +14,9 @@
 - Mini player (P): the window becomes a small frameless always-on-top picture-in-picture window in the corner
   of the screen, playback goes on; drag it anywhere, resize from the corner, double-click / ⤢ = back.
 - Chapter marks: the intro / recap / credits times (AniSkip / IntroDB) are drawn on the seek bar.
-- Sharpen picture (E): GPU upscaling + contrast-adaptive sharpening for 720p and lower (`sharpen.py`).
+- Picture (More menu, E = on/off): Normal / Sharpen (CAS shader, 720p and lower, `sharpen.py`) /
+  Anime4K live upscaling (neural-net shaders, Fast / Balanced / High quality, `anime4k.py`); steps down a
+  level by itself when the GPU is too slow for the video. "Compare..." opens `upscale_dialog.py`.
 """
 
 import bisect
@@ -53,7 +55,7 @@ KEYS = [("Space / click", "Play / pause"), ("← / →", "Back / forward 10 s"),
         ("J", "Manual sync: mark the line just spoken"), ("Ctrl+Z", "Undo subtitle sync"),
         ("V", "Subtitles on / off"), ("= / -", "Subtitles bigger / smaller"),
         ("Shift + ↑ / ↓", "Subtitles higher / lower"), ("Shift+S", "Screenshot"), ("B", "A-B repeat (set A, B, off)"),
-        ("T", "Always on top"), ("P", "Mini player (picture-in-picture)"), ("E", "Sharpen picture (720p and lower)"),
+        ("T", "Always on top"), ("P", "Mini player (picture-in-picture)"), ("E", "Picture: Sharpen / Anime4K on / off"),
         ("F1 / ?", "This help")]
 SEG_COLORS = {"intro": "#7c8cff", "recap": "#9aa3b5", "credits": "#fbbf24"}
 SEG_NAMES = {"intro": "Intro", "recap": "Recap", "credits": "Credits"}
@@ -314,7 +316,11 @@ class PlayerWindow(QWidget):
         self._pip = False
         self._pip_saved = None
         self._drag = None
-        self.sharp = None                                # sharpen.SharpenItem while "Sharpen picture" is on
+        self.sharp = None                                # sharpen.SharpenItem while Sharpen / Anime4K is on
+        pic = self.settings.get("player_picture") or ("sharpen" if self.settings.get("player_sharpen") else "normal")
+        self._picture = pic if pic in ("normal", "sharpen", "anime4k") else "normal"
+        self._a4k_level = self.settings.get("player_anime4k") or "balanced"
+        self._a4k_now = ""                               # level running now (lower than chosen if the GPU is slow)
         self._sharp_note = False
         self.bridge = _Bridge()
         self.bridge.sig.connect(self._on_bridge)
@@ -545,10 +551,32 @@ class PlayerWindow(QWidget):
         self.norm_action.setCheckable(True)
         self.norm_action.setChecked(bool(self.settings.get("player_normalize")))
         self.norm_action.toggled.connect(self._normalize_changed)
-        self.sharp_action = m.addAction("Sharpen picture (720p and lower)\tE")
-        self.sharp_action.setCheckable(True)
-        self.sharp_action.setChecked(bool(self.settings.get("player_sharpen")))
-        self.sharp_action.toggled.connect(self._sharpen_toggled)
+        pic = m.addMenu("Picture: sharpen / Anime4K upscale")
+        grp = QActionGroup(pic)
+        self.pic_actions: dict[str, QAction] = {}
+        for key, label in (("normal", "Normal"), ("sharpen", "Sharpen (light, 720p and lower)"),
+                           ("anime4k", "Anime4K upscale (live, up to 1080p)")):
+            a = pic.addAction(label)
+            a.setCheckable(True)
+            grp.addAction(a)
+            a.triggered.connect(lambda _=False, k=key: self.set_picture(k))
+            self.pic_actions[key] = a
+        self.pic_actions[self._picture].setChecked(True)
+        lv = pic.addMenu("Anime4K level")
+        grp2 = QActionGroup(lv)
+        import anime4k
+        self.level_actions: dict[str, QAction] = {}
+        for key, label in anime4k.MODE_NAMES.items():
+            a = lv.addAction(label)
+            a.setCheckable(True)
+            a.setChecked(key == self._a4k_level)
+            grp2.addAction(a)
+            a.triggered.connect(lambda _=False, k=key: self.set_anime4k_level(k))
+            self.level_actions[key] = a
+        pic.addSeparator()
+        pic.addAction("E = switch on / off").setEnabled(False)
+        pic.addAction("Compare: live upscaling vs a 4K file...", self.open_upscale_info)
+        self.sharp_action = self.pic_actions["sharpen"]
         m.addAction("Mini player\tP", self.toggle_pip)
         self.top_action = m.addAction("Always on top\tT")
         self.top_action.setCheckable(True)
@@ -664,7 +692,7 @@ class PlayerWindow(QWidget):
                 ("-", lambda: self.sub_size(-2)), ("Shift+Up", lambda: self.sub_pos(+2)),
                 ("Shift+Down", lambda: self.sub_pos(-2)), ("Shift+S", self.screenshot), ("B", self.ab_repeat),
                 ("T", lambda: self.top_action.toggle()), ("F1", self.toggle_help), ("?", self.toggle_help),
-                ("P", self.toggle_pip), ("E", lambda: self.sharp_action.toggle())]
+                ("P", self.toggle_pip), ("E", self.toggle_picture)]
         if on_next:
             keys.append(("N", self.next_episode))
         for key, fn in keys:
@@ -1746,29 +1774,75 @@ class PlayerWindow(QWidget):
         if inside:
             self._place_overlays()
 
-    # ------------------------------------------------------------------ sharpen (GPU)
+    # ------------------------------------------------------------------ picture: sharpen / Anime4K (GPU)
+    @staticmethod
+    def _limit(mode: str) -> int:
+        import sharpen
+        return sharpen.ANIME4K_MAX_HEIGHT if mode == "anime4k" else sharpen.MAX_SOURCE_HEIGHT
+
     def _native_size(self, size):
-        """The video's own size is known: switch the sharpening on by itself for < 1080p when ticked."""
-        if self.sharp_action.isChecked() and self.sharp is None and 0 < size.height() <= self._sharp_max():
+        """The video's own size is known: switch the chosen picture mode on by itself if it suits the video."""
+        if self._picture != "normal" and self.sharp is None and 0 < size.height() <= self._limit(self._picture):
             self._sharpen_on(quiet=True)
 
-    @staticmethod
-    def _sharp_max() -> int:
-        import sharpen
-        return sharpen.MAX_SOURCE_HEIGHT
+    def picture_name(self) -> str:
+        import anime4k
+        if self.sharp is None:
+            return "Normal"
+        return f"Anime4K {anime4k.MODE_NAMES[self.sharp.anime]}" if self.sharp.anime else "Sharpen"
 
-    def _sharpen_toggled(self, on: bool):
-        self.settings["player_sharpen"] = on
+    def set_picture(self, mode: str, quiet: bool = False):
+        self._picture = mode
+        self.settings["player_picture"] = mode
+        self.settings["player_sharpen"] = mode == "sharpen"
+        if mode != "normal":
+            self.settings["player_picture_last"] = mode
         self.save_settings()
-        if on:
-            h = self.video.nativeSize().height()
-            if h > self._sharp_max():
-                self.show_toast(f"Sharpen picture is for 720p and lower - this video is {int(h)}p already. "
-                                "It will be used for smaller videos.", ms=4000)
-                return
-            self._sharpen_on()
+        if not self.pic_actions[mode].isChecked():
+            self.pic_actions[mode].setChecked(True)
+        was = self.sharp is not None
+        self._sharpen_off(quiet=True)
+        if mode == "normal":
+            if was and not quiet:
+                self.show_toast("Picture: normal", ms=1500)
+            return
+        h = self.video.nativeSize().height()
+        if h > self._limit(mode):
+            what = "Sharpen is for 720p and lower" if mode == "sharpen" else "Anime4K is for 1080p and lower"
+            self.show_toast(f"{what} - this video is {int(h)}p already. It will be used for smaller videos.", ms=4000)
+            return
+        if h > 0:
+            self._sharpen_on(quiet=quiet)
+
+    def set_anime4k_level(self, level: str):
+        self._a4k_level = level
+        self.settings["player_anime4k"] = level
+        self.save_settings()
+        self.set_picture("anime4k")
+
+    def toggle_picture(self):
+        """E: the last used mode (Sharpen or Anime4K) on / off."""
+        if self._picture != "normal":
+            self.set_picture("normal")
         else:
-            self._sharpen_off()
+            self.set_picture(self.settings.get("player_picture_last") or "anime4k")
+
+    def open_upscale_info(self):
+        import upscale_dialog
+        was_playing = self.player.playbackState() == QMediaPlayer.PlayingState
+        if was_playing:
+            self.player.pause()
+
+        def use_live(level: str):
+            self._a4k_level = level
+            self.level_actions[level].setChecked(True)
+            self.set_picture("anime4k")
+
+        upscale_dialog.UpscaleDialog(self, source=str(self.path), settings=self.settings, save_settings=self.save_settings,
+                                     colors=self.colors, at=self.player.position() / 1000,
+                                     on_use_live=use_live).exec()
+        if was_playing:
+            self.player.play()
 
     def _set_viewport(self, vp: QWidget):
         self.view.setViewport(vp)
@@ -1777,7 +1851,7 @@ class PlayerWindow(QWidget):
         if self._cursor_hidden:
             vp.setCursor(Qt.BlankCursor)
 
-    def _sharpen_on(self, quiet: bool = False):
+    def _sharpen_on(self, quiet: bool = False, level: str | None = None):
         if self.sharp is not None:
             return
         try:
@@ -1786,7 +1860,8 @@ class PlayerWindow(QWidget):
         except ImportError as e:
             self.show_toast(f"Sharpen picture is not available: {e}", ms=4000)
             return
-        self.sharp = sharpen.SharpenItem()
+        anime = (level or self._a4k_level) if self._picture == "anime4k" else ""
+        self.sharp = sharpen.SharpenItem(anime=anime)
         self.sharp.setZValue(1)
         self.scene.addItem(self.sharp)
         self._set_viewport(QOpenGLWidget())
@@ -1800,9 +1875,9 @@ class PlayerWindow(QWidget):
         self._sharp_note = not quiet
         QTimer.singleShot(3000, self._sharpen_check)
         if not quiet:
-            self.show_toast("Sharpen picture: on (E to switch off)", ms=2000)
+            self.show_toast(f"Picture: {self.picture_name()} (E to switch off)", ms=2000)
 
-    def _sharpen_off(self, reason: str = ""):
+    def _sharpen_off(self, reason: str = "", quiet: bool = False):
         if self.sharp is None:
             return
         try:
@@ -1810,34 +1885,61 @@ class PlayerWindow(QWidget):
         except (RuntimeError, TypeError):
             pass
         self.scene.removeItem(self.sharp)
+        vp = self.view.viewport()
+        if hasattr(vp, "makeCurrent"):   # free textures / buffers while their GL context still exists
+            try:
+                vp.makeCurrent()
+                self.sharp.release_gl()
+                vp.doneCurrent()
+            except RuntimeError:
+                pass
         self.sharp = None
         self.video.show()
         self._set_viewport(QWidget())
         self._layout()
         if reason:
             self.show_toast(reason, ms=6000)
-        elif self._sharp_note:
-            self.show_toast("Sharpen picture: off", ms=1500)
+        elif self._sharp_note and not quiet:
+            self.show_toast("Picture: normal", ms=1500)
 
     def _sharpen_check(self):
-        """After a few seconds: switch off again if OpenGL failed or the frames cost too much on this PC."""
+        """Every 3 s while on: switch off if OpenGL failed; if decoded frames don't all reach the screen (the GPU
+        is too slow for this video at this size), use a lighter Anime4K level (High -> Balanced -> Fast ->
+        Sharpen) or switch the sharpening off."""
+        import anime4k
         import sharpen
         s = self.sharp
         if s is None:
             return
         if s.failed:
-            self._sharpen_off(f"Sharpen picture doesn't work on this PC ({s.failed[:80]}) - normal picture.")
-            self.sharp_action.blockSignals(True)
-            self.sharp_action.setChecked(False)
-            self.sharp_action.blockSignals(False)
-        elif len(s.costs) >= 24 and s.average_ms() > sharpen.BUDGET_MS:
-            self._sharpen_off(f"Sharpen picture is too slow on this PC ({s.average_ms():.0f} ms per frame) - "
-                              "switched off so the video stays smooth.")
-            self.sharp_action.blockSignals(True)
-            self.sharp_action.setChecked(False)
-            self.sharp_action.blockSignals(False)
-        elif self.player.playbackState() != QMediaPlayer.PlayingState or len(s.costs) < 24:
-            QTimer.singleShot(3000, self._sharpen_check)   # judge it while playing
+            self._sharpen_off(f"{self.picture_name()} doesn't work on this PC ({s.failed[:80]}) - normal picture.")
+            self._picture = "normal"
+            self.pic_actions["normal"].setChecked(True)
+            return
+        playing = self.player.playbackState() == QMediaPlayer.PlayingState
+        last = getattr(s, "_seen", None)
+        s._seen = (s.received, s.shown, playing)
+        if last is None or not playing or not last[2]:
+            QTimer.singleShot(3000, self._sharpen_check)   # judge it over 3 s of playing
+            return
+        got, shown = s.received - last[0], s.shown - last[1]
+        if got >= 24 and shown < got * sharpen.MIN_SHOWN:
+            slow = f"{self.picture_name()} is too slow for this video here ({shown} of {got} frames shown)"
+            self._sharpen_off(quiet=True)
+            levels = list(anime4k.MODES)
+            if s.anime and levels.index(s.anime) > 0:
+                lower = levels[levels.index(s.anime) - 1]
+                self._sharpen_on(quiet=True, level=lower)
+                self.show_toast(f"{slow} - using {anime4k.MODE_NAMES[lower]}.", ms=5000)
+            elif s.anime and self.video.nativeSize().height() <= self._limit("sharpen"):
+                self._picture = "sharpen"
+                self._sharpen_on(quiet=True)
+                self._picture = "anime4k"
+                self.show_toast(f"{slow} - using Sharpen instead.", ms=5000)
+            else:
+                self.show_toast(f"{slow} - normal picture.", ms=5000)
+            return
+        QTimer.singleShot(3000, self._sharpen_check)
 
     def closeEvent(self, ev):
         self._pip_timer.stop()
@@ -1853,6 +1955,11 @@ class PlayerWindow(QWidget):
         if self.on_position and not self._closing:
             self.on_position(self.player.position() / 1000, self.player.duration() / 1000)
         self._closing = True   # stop() jumps to 0:00 - that must not overwrite where you stopped
+        if self.sharp is not None:   # no more frames into the GL picture while the window goes away
+            try:
+                self.video.videoSink().videoFrameChanged.disconnect(self.sharp.frame)
+            except (RuntimeError, TypeError):
+                pass
         self.player.stop()
         super().closeEvent(ev)
 

@@ -62,18 +62,18 @@ w._hide_preview()
 screen_shot(w, "player_chapters.png")
 
 # ---------------------------------------------------------------- sharpen picture
-w.sharp_action.setChecked(True)
+w.set_picture("sharpen")
 check("sharpen: OpenGL viewport + frames drawn by the shader",
       pump(lambda: w.sharp is not None and w.sharp.frames > 20, 10),
       f"frames={w.sharp.frames if w.sharp else None} failed={w.sharp.failed if w.sharp else ''}")
 check("sharpen: no GL error", w.sharp is not None and not w.sharp.failed, w.sharp.failed if w.sharp else "")
 ms = w.sharp.average_ms() if w.sharp else 99
 check("sharpen: frame copy + upload fits a 24 fps budget", ms < 14, f"{ms:.1f} ms per 720p frame")
-check("setting remembered", settings.get("player_sharpen") is True)
+check("setting remembered", settings.get("player_picture") == "sharpen")
 pump(lambda: False, 3.5)   # the 3 s smoothness check must keep it on
 check("sharpen: still on after the smoothness check", w.sharp is not None)
 screen_shot(w, "player_sharpen.png")
-w.sharp_action.setChecked(False)
+w.set_picture("normal")
 check("sharpen off: normal picture again", w.sharp is None and w.video.isVisible()
       and type(w.view.viewport()).__name__ == "QWidget")
 pos = w.player.position()
@@ -116,9 +116,9 @@ w.pip_bar.show()
 w.skip_btn.show()
 w._place_overlays()
 screen_shot(w, "player_pip.png")
-w.sharp_action.setChecked(True)
+w.set_picture("sharpen")
 check("sharpen works in the mini player too", pump(lambda: w.sharp is not None and w.sharp.frames > 5, 5))
-w.sharp_action.setChecked(False)
+w.set_picture("normal")
 w.exit_pip()
 pump(lambda: False, 0.5)
 check("back to full: frame + controls back", not (w.windowFlags() & Qt.FramelessWindowHint)

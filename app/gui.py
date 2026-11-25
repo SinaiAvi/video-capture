@@ -181,6 +181,9 @@ class MainWindow(QMainWindow):
         naming.EXACT = self.lib.exact_numbers          # aniplus downloads named with AniList's numbering
         self.lib.downloaded(self.m.items)               # remember which AniList episode each download is
         QTimer.singleShot(3000, self.m.clear_downloaded_captures)   # leftovers of episodes already downloaded
+        import upscale   # 4K copies (upscale.py): say when one is ready; go on with unfinished ones
+        upscale.on_finished.append(lambda p: self.status(f"4K copy ready: {Path(p).name}"))
+        QTimer.singleShot(10_000, lambda: upscale.resume_pending(self.m.settings, self.m.save_settings))
         self.players = []
         self.colors = theme.DARK if setting(self.m.settings, "theme") == "dark" else theme.LIGHT
         self.tray = TrayIcon("Video Capture")
@@ -974,6 +977,9 @@ class MainWindow(QMainWindow):
                 p.close()
         self.lib.save()
         self.phone.stop()
+        import upscale
+        if upscale._jobs is not None:      # a 4K file being made goes on next time
+            upscale._jobs.shutdown()
         self.m.close()
         self.tray.close()
         event.accept()

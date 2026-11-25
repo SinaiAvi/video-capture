@@ -167,13 +167,41 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
      double-click / ⤢ / Esc / P = back (geometry, flags, maximized restored). Plain toasts are not shown in it.
    - **Chapter marks**: the AniSkip/IntroDB segments are drawn on the seek bar (`SeekSlider.paintEvent`, intro
      accent / recap grey / credits amber with start/end ticks); the hover preview names the chapter.
-   - **Sharpen picture** (E, More menu, setting `player_sharpen`; auto-on for videos < 1000 px high): Qt
-     Multimedia has no filter hook, so `sharpen.py` switches the view to a `QOpenGLWidget` viewport, hides the
-     video item, copies each frame (`QVideoSink.videoFrameChanged` → `toImage` RGBA → texture) and draws it with a
-     bilinear upscale + CAS-style contrast-adaptive sharpening shader (PySide6.QtOpenGL only, no package). ~7-9 ms
-     per 720p frame here (~57 fps paint); switches itself off with a message if GL fails or the average > 14 ms.
-     Screenshots of a GL viewport: `QWidget.grab()` is blank - grab the screen (`QScreen.grabWindow`).
-     Test: `tests/test_player_extras.py` (real screen, video without sound, volume 0).
+   - **Picture** (More → "Picture: sharpen / Anime4K upscale", E = last mode on/off; settings `player_picture`
+     normal/sharpen/anime4k, `player_anime4k` fast/balanced/high, `player_picture_last`; old `player_sharpen`
+     still read): Qt Multimedia has no filter hook, so `sharpen.py` switches the view to a `QOpenGLWidget`
+     viewport, hides the video item and draws each frame itself: NV12/YUV420P planes mapped + uploaded as
+     R8/RG8 textures → YUV→RGB shader (BT.709 ≥600 px high else 601, limited range) → RGB texture (~5 ms for
+     1080p; `toImage` fallback for other formats was ~17 ms). Then either **Sharpen** (bilinear + CAS shader,
+     videos < 1000 px) or **Anime4K** (`anime4k.py`, videos ≤ 1100 px).
+   - **Anime4K** (github.com/bloc97/Anime4K v4.0.1, MIT, shader files unchanged in `app/shaders/anime4k`):
+     `anime4k.py` is a small mpv-user-shader runner (parses //!HOOK/BIND/SAVE/WIDTH/HEIGHT/WHEN, RPN sizes,
+     RGBA16F FBO pool, MAIN then PREKERNEL passes, OUTPUT = video rect in device px). Modes = "Mode A":
+     fast (Restore S + Upscale S), balanced (M + M + S), high (VL + VL + M). Output matches ffmpeg's libplacebo
+     run of the same files (avg diff 0.15/255, tested). Measured full screen 2880×1800 on the Arc 140T, 1080p
+     episode: fast/balanced 24/24 fps (balanced ~19 ms GPU), high drops frames. The player judges every 3 s
+     while playing: < 90 % of decoded frames shown (`SharpenItem.received/shown`) → one level lower → Sharpen
+     (if < 1000 px) → normal, with a toast; the saved choice stays (it's per video).
+   - Screenshots: Windows screen capture (`grabWindow`, PrintWindow) can't see the GL picture (shows what's
+     behind / black) - set `sharp.want_grab = True` and read `sharp.grabbed` (re-draws into an FBO).
+     Tests: `tests/test_player_extras.py`, `tests/test_upscale.py` (real screen, video without sound, volume 0).
+   - **4K files** (`upscale.py`, window `upscale_dialog.py` = "Better picture": More → Picture → Compare..., and
+     a show page episode's right-click "Better picture / make a 4K copy..."): three cards (live / fast file /
+     best file) with this video's wait, disk, where it works; "See the difference" makes one frame three ways
+     at 4K (bicubic / Anime4K via libplacebo / Real-ESRGAN) and shows the same crop 1:1; a job list (progress,
+     fps, time left, pause / go on / cancel, open, play). Jobs in `<data>/upscale_jobs.json`, one at a time in a
+     thread, resumed 10 s after app start (`upscale.resume_pending`), status line "4K copy ready" when done.
+     * fast = ffmpeg `libplacebo` + Anime4K balanced + GPU HEVC (`hevc_qsv` here, else nvenc/amf/x264):
+       1080p→4K ~42 fps (episode ~14 min, ~15 MB/min). Needs an ffmpeg WITH libplacebo: the bundled one is the
+       essentials build (no libplacebo), so `upscale.placebo_ffmpeg()` finds the winget full build.
+     * best = Real-ESRGAN `realesr-animevideov3` (realesrgan-ncnn-vulkan 20220424, BSD-3, git-ignored
+       `app/tools/realesrgan`, 10 MB, copied by build.py): 5 s pieces (frames → PNG → ESRGAN x2/x3/x4 →
+       HEVC piece), concat + original audio/subs/fonts. ~1 fps 720p, ~0.5 fps 1080p here (10-18 h an episode),
+       below-normal priority; survives pause / app restart (finished pieces kept).
+     * Output `<episode folder>\4K\<name> [4K Anime4K|Real-ESRGAN].mkv` + sidecar subtitles; the library scan
+       skips folders named `4K` (`local_library.scan`). Speeds of finished jobs → setting `upscale_speed`.
+     * Tried on the user's real 1080p episode (Spy×Family S02E05): live levels, the 3-way preview, speeds.
+       **Not yet tried by the user**; no whole real episode made into 4K yet.
    - Tested only off-screen with generated media (`tests/test_player.py`) + the sync on one real episode's
      audio with artificial shifts/cuts; **not yet tried by the user with real out-of-sync subtitles**.
    - numpy + onnxruntime are imported by `subsync.py` → PyInstaller bundles them (exe folder grows ~50-80 MB);

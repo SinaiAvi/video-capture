@@ -46,7 +46,7 @@ def main():
                     "--exclude-module", "pydoc", str(APP / "main.py")], check=True)
     shutil.rmtree(TARGET, ignore_errors=True)
     (DIST / "VideoCapture").rename(TARGET)
-    # software-OpenGL fallback (20 MB): the app draws with plain widgets and never uses OpenGL
+    # software-OpenGL fallback (20 MB): the player's GPU picture modes need the real driver anyway
     (TARGET / "_internal" / "PySide6" / "opengl32sw.dll").unlink(missing_ok=True)
 
     ff = ffmpeg_dir()
@@ -60,6 +60,9 @@ def main():
     print("bundled ffmpeg:", ff / "ffmpeg.exe")
     shutil.copytree(ROOT / "extension", TARGET / "extension")
     shutil.copytree(APP / "models", TARGET / "models")  # Silero speech detector for the subtitle sync
+    shutil.copytree(APP / "shaders", TARGET / "shaders")  # Anime4K (player live upscaling + fast 4K files)
+    if (APP / "tools" / "realesrgan").is_dir():           # Real-ESRGAN (best 4K files); git-ignored, 10 MB
+        shutil.copytree(APP / "tools", TARGET / "tools")
     (TARGET / "HOW TO INSTALL.txt").write_text(
         "Video Capture\r\n=============\r\n\r\n"
         "1. Put this folder anywhere (for example C:\\Programs\\Video Capture) and start VideoCapture.exe.\r\n"

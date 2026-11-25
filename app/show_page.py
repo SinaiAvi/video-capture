@@ -633,7 +633,13 @@ class ShowWindow(QWidget):
         dl = self._downloaded(mid)
         if n in dl:
             menu.addAction("Play downloaded file", lambda: self.w.play_file(dl[n], mid, n))
+            menu.addAction("Better picture / make a 4K copy...", lambda: self._upscale(dl[n]))
         menu.exec(self.episodes.viewport().mapToGlobal(pos))
+
+    def _upscale(self, path: str):
+        import upscale_dialog
+        upscale_dialog.UpscaleDialog(self, source=path, settings=self.w.m.settings, save_settings=self.w.m.save_settings,
+                                     colors=self.w.colors).exec()
 
     def _auto_season(self, mid: int):
         """Every episode that is out and not on this PC yet, into the auto-download line."""
