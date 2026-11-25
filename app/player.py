@@ -11,6 +11,10 @@
 - Resume, speed, intro/recap/credits skip from real data, next episode with countdown, screenshot,
   A-B repeat, always on top, keyboard help (F1).
 - At 85% of an episode it reports "watched" once (on_watched callback).
+- Mini player (P): the window becomes a small frameless always-on-top picture-in-picture window in the corner
+  of the screen, playback goes on; drag it anywhere, resize from the corner, double-click / ⤢ = back.
+- Chapter marks: the intro / recap / credits times (AniSkip / IntroDB) are drawn on the seek bar.
+- Sharpen picture (E): GPU upscaling + contrast-adaptive sharpening for 720p and lower (`sharpen.py`).
 """
 
 import bisect
@@ -20,13 +24,14 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QSizeF, QStandardPaths, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QActionGroup, QCursor, QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QActionGroup, QColor, QCursor, QKeySequence, QPainter, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaMetaData, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
                                QFileDialog, QFrame, QGraphicsDropShadowEffect, QGraphicsScene, QGraphicsTextItem,
                                QGraphicsView, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMenu,
-                               QPushButton, QSlider, QStyle, QStyleOptionSlider, QToolButton, QToolTip,
+                               QPushButton, QSizeGrip, QSlider, QStyle, QStyleOptionSlider, QToolButton,
+                               QToolTip,
                                QVBoxLayout, QWidget)
 
 import subsync
@@ -48,7 +53,10 @@ KEYS = [("Space / click", "Play / pause"), ("← / →", "Back / forward 10 s"),
         ("J", "Manual sync: mark the line just spoken"), ("Ctrl+Z", "Undo subtitle sync"),
         ("V", "Subtitles on / off"), ("= / -", "Subtitles bigger / smaller"),
         ("Shift + ↑ / ↓", "Subtitles higher / lower"), ("Shift+S", "Screenshot"), ("B", "A-B repeat (set A, B, off)"),
-        ("T", "Always on top"), ("F1 / ?", "This help")]
+        ("T", "Always on top"), ("P", "Mini player (picture-in-picture)"), ("E", "Sharpen picture (720p and lower)"),
+        ("F1 / ?", "This help")]
+SEG_COLORS = {"intro": "#7c8cff", "recap": "#9aa3b5", "credits": "#fbbf24"}
+SEG_NAMES = {"intro": "Intro", "recap": "Recap", "credits": "Credits"}
 
 
 # ----------------------------------------------------------------------------- subtitle files
@@ -109,6 +117,49 @@ class SeekSlider(QSlider):
     def leaveEvent(self, ev):
         self.pw._hide_preview()
         super().leaveEvent(ev)
+
+    def segment_spans(self) -> list[tuple[str, int, int]]:
+        """[(type, x0, x1)] pixel spans of the intro / recap / credits segments on the groove."""
+        segs = getattr(self.pw, "segments", None) or []
+        dur = self.maximum()
+        if not segs or dur <= 0:
+            return []
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        groove = self.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self)
+        handle = self.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, self)
+        span = max(1, groove.width() - handle.width())
+        x0 = groove.x() + handle.width() // 2
+        out = []
+        for sg in segs:
+            a = x0 + QStyle.sliderPositionFromValue(0, dur, min(dur, int(sg["start"] * 1000)), span)
+            b = x0 + QStyle.sliderPositionFromValue(0, dur, min(dur, int(sg["end"] * 1000)), span)
+            if b > a:
+                out.append((sg["type"], a, max(b, a + 2)))
+        return out
+
+    def paintEvent(self, ev):
+        super().paintEvent(ev)
+        spans = self.segment_spans()
+        if not spans:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        y = self.height() // 2 + 5
+        p.setPen(Qt.NoPen)
+        for kind, a, b in spans:
+            col = QColor(SEG_COLORS.get(kind, "#ffffff"))
+            p.setBrush(col)
+            p.drawRoundedRect(a, y, b - a, 3, 1.5, 1.5)
+            p.drawRect(a, y - 9, 1, 12)          # chapter start tick
+            p.drawRect(b - 1, y - 9, 1, 12)      # chapter end tick
+        p.end()
+
+    def segment_at(self, ms: int):
+        for sg in getattr(self.pw, "segments", None) or []:
+            if sg["start"] * 1000 <= ms < sg["end"] * 1000:
+                return sg
+        return None
 
 
 class Thumbs:
@@ -260,6 +311,11 @@ class PlayerWindow(QWidget):
         self.style_ = {**STYLE_DEFAULT, **(self.settings.get("player_sub_style") or {})}
         self.booster = None
         self._muted = False
+        self._pip = False
+        self._pip_saved = None
+        self._drag = None
+        self.sharp = None                                # sharpen.SharpenItem while "Sharpen picture" is on
+        self._sharp_note = False
         self.bridge = _Bridge()
         self.bridge.sig.connect(self._on_bridge)
 
@@ -282,6 +338,7 @@ class PlayerWindow(QWidget):
         self.player.setVideoOutput(self.video)
         self._embedded_text = ""
         self.video.videoSink().subtitleTextChanged.connect(self._embedded_sub)
+        self.video.nativeSizeChanged.connect(self._native_size)
         self.sub = QGraphicsTextItem()
         self.sub.setZValue(2)
         self.scene.addItem(self.sub)
@@ -451,6 +508,8 @@ class PlayerWindow(QWidget):
         self.more_btn.setToolTip("Subtitle style, second subtitles, screenshot, more…")
         self.more_btn.setMenu(self._more_menu())
         row2.addWidget(self.more_btn)
+        row2.addWidget(self._btn("", "Mini player - small window on top of everything, keeps playing (P)",
+                                 self.toggle_pip, text="⧉"))
         row2.addWidget(self._btn("fullscreen", "Fullscreen (F / double-click)", self.toggle_fullscreen))
         cv.addLayout(row2)
 
@@ -486,6 +545,11 @@ class PlayerWindow(QWidget):
         self.norm_action.setCheckable(True)
         self.norm_action.setChecked(bool(self.settings.get("player_normalize")))
         self.norm_action.toggled.connect(self._normalize_changed)
+        self.sharp_action = m.addAction("Sharpen picture (720p and lower)\tE")
+        self.sharp_action.setCheckable(True)
+        self.sharp_action.setChecked(bool(self.settings.get("player_sharpen")))
+        self.sharp_action.toggled.connect(self._sharpen_toggled)
+        m.addAction("Mini player\tP", self.toggle_pip)
         self.top_action = m.addAction("Always on top\tT")
         self.top_action.setCheckable(True)
         self.top_action.toggled.connect(self._set_on_top)
@@ -546,6 +610,37 @@ class PlayerWindow(QWidget):
         self.preview.hide()
         self._hover_ms = None
         self.thumbs = Thumbs(self.path, self.bridge.sig.emit)
+        # mini player: buttons top-right + a thin progress line, shown while the mouse is over the window
+        self.pip_bar = QFrame(self)
+        self.pip_bar.setStyleSheet("QFrame { background: rgba(10,10,14,0.8); border-radius: 6px; } QToolButton { "
+                                   "color: white; background: transparent; border: none; font-size: 13pt; padding: "
+                                   "2px 6px; } QToolButton:hover { background: rgba(255,255,255,0.2); "
+                                   "border-radius: 4px; }")
+        pb = QHBoxLayout(self.pip_bar)
+        pb.setContentsMargins(4, 2, 4, 2)
+        pb.setSpacing(2)
+        self.pip_buttons = {}
+        for key, txt, tip, fn in (("play", "⏯", "Play / pause (click the video, Space)", self.toggle),
+                                  ("full", "⤢", "Back to the full player (double-click, P)", self.toggle_pip),
+                                  ("close", "✕", "Close", self.close)):
+            b = QToolButton(self.pip_bar)
+            b.setText(txt)
+            b.setToolTip(tip)
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(fn)
+            pb.addWidget(b)
+            self.pip_buttons[key] = b
+        self.pip_bar.hide()
+        self.pip_grip = QSizeGrip(self)
+        self.pip_grip.setFixedSize(18, 18)
+        self.pip_grip.setStyleSheet("background: rgba(255,255,255,0.25); border-top-left-radius: 9px;")
+        self.pip_grip.hide()
+        self.pip_line = QFrame(self)
+        self.pip_line.setStyleSheet(f"background: {self.colors['accent']};")
+        self.pip_line.hide()
+        self._pip_timer = QTimer(self)
+        self._pip_timer.setInterval(200)
+        self._pip_timer.timeout.connect(self._pip_tick)
         self.help = QLabel(self)
         self.help.setStyleSheet("background: rgba(10,10,14,0.92); color: white; border-radius: 10px; padding: 18px;"
                                 " font-size: 10.5pt;")
@@ -568,7 +663,8 @@ class PlayerWindow(QWidget):
                 ("V", self.toggle_subs), ("=", lambda: self.sub_size(+2)), ("+", lambda: self.sub_size(+2)),
                 ("-", lambda: self.sub_size(-2)), ("Shift+Up", lambda: self.sub_pos(+2)),
                 ("Shift+Down", lambda: self.sub_pos(-2)), ("Shift+S", self.screenshot), ("B", self.ab_repeat),
-                ("T", lambda: self.top_action.toggle()), ("F1", self.toggle_help), ("?", self.toggle_help)]
+                ("T", lambda: self.top_action.toggle()), ("F1", self.toggle_help), ("?", self.toggle_help),
+                ("P", self.toggle_pip), ("E", lambda: self.sharp_action.toggle())]
         if on_next:
             keys.append(("N", self.next_episode))
         for key, fn in keys:
@@ -665,6 +761,7 @@ class PlayerWindow(QWidget):
         if not self.segments and self._seg_result:
             self.segments = self._seg_result
             self.jump.setVisible(False)
+            self.slider.update()     # chapter marks
         seg = intros.at(self.segments, t)
         if seg is None:
             self.skip_btn.hide()
@@ -684,6 +781,9 @@ class PlayerWindow(QWidget):
                 self.player.setPosition(int(seg["end"] * 1000))
                 return
         self.skip_btn.setText(label)
+        if self._pip and not self.frameGeometry().contains(QCursor.pos()):
+            self.skip_btn.hide()   # mini player: only while the mouse is over it
+            return
         self._place_overlays()
         self.skip_btn.show()
         self.skip_btn.raise_()
@@ -758,6 +858,8 @@ class PlayerWindow(QWidget):
             return
         if not self.slider.isSliderDown():
             self.slider.setValue(p)
+        if self._pip:
+            self._pip_progress()
         self.pos_label.setText(fmt_time(p))
         d = self.player.duration()
         if d > 60_000 and not self.reported and p >= d * WATCHED_FRACTION:
@@ -964,7 +1066,8 @@ class PlayerWindow(QWidget):
 
     def _hover_seek(self, ms: int, gpos: QPoint):
         self._hover_ms = ms
-        self.preview_time.setText(fmt_time(ms))
+        sg = self.slider.segment_at(ms)
+        self.preview_time.setText(fmt_time(ms) + ("  ·  " + SEG_NAMES.get(sg["type"], "") if sg else ""))
         data = self.thumbs.get(ms / 1000)
         if data:
             self._set_preview(data)
@@ -1331,6 +1434,8 @@ class PlayerWindow(QWidget):
         r = self.view.viewport().rect()
         self.scene.setSceneRect(0, 0, r.width(), r.height())
         self.video.setSize(QSizeF(r.width(), r.height()))
+        if self.sharp is not None:
+            self.sharp.set_size(r.width(), r.height())
         self._shown = self._shown2 = None  # font size follows the window height
         self._update_sub(self.player.position() / 1000)
         self._layout_sub()
@@ -1352,8 +1457,16 @@ class PlayerWindow(QWidget):
         bottom = r.bottom()
         if self._overlay and self.controls.isVisible():
             bottom = self.controls.geometry().top()
+        self.skip_btn.setStyleSheet(self.skip_btn.styleSheet().replace("padding: 10px 22px; font-size: 13pt",
+                                                                        "padding: 4px 10px; font-size: 9pt")
+                                    if self._pip else
+                                    self.skip_btn.styleSheet().replace("padding: 4px 10px; font-size: 9pt",
+                                                                       "padding: 10px 22px; font-size: 13pt"))
         self.skip_btn.adjustSize()
-        self.skip_btn.move(r.right() - self.skip_btn.width() - 28, bottom - self.skip_btn.height() - 70)
+        if self._pip:
+            self.skip_btn.move(r.right() - self.skip_btn.width() - 8, r.bottom() - self.skip_btn.height() - 12)
+        else:
+            self.skip_btn.move(r.right() - self.skip_btn.width() - 28, bottom - self.skip_btn.height() - 70)
         if self.toast.isVisible():
             self.toast.adjustSize()
             w = min(max(self.toast.sizeHint().width(), 320), int(r.width() * 0.9))
@@ -1364,6 +1477,13 @@ class PlayerWindow(QWidget):
             self.help.adjustSize()
             self.help.move(r.x() + (r.width() - self.help.width()) // 2, r.y() + (r.height() - self.help.height()) // 2)
             self.help.raise_()
+        if self._pip:
+            self.pip_bar.adjustSize()
+            self.pip_bar.move(self.width() - self.pip_bar.width() - 6, 6)
+            self.pip_grip.move(self.width() - self.pip_grip.width(), self.height() - self.pip_grip.height())
+            self._pip_progress()
+            for w in (self.pip_bar, self.pip_grip, self.pip_line):
+                w.raise_()
         if self._overlay:
             ch = self.controls.sizeHint().height()
             self.controls.setGeometry(0, self.height() - ch, self.width(), ch)
@@ -1378,7 +1498,22 @@ class PlayerWindow(QWidget):
         if t == QEvent.Resize:
             QTimer.singleShot(0, self._layout)
         elif t == QEvent.MouseButtonDblClick:
-            self.toggle_fullscreen()
+            self._drag = None
+            self.toggle_pip() if self._pip else self.toggle_fullscreen()
+            return True
+        elif self._pip and t == QEvent.MouseButtonPress and ev.button() == Qt.LeftButton:
+            self._drag = [ev.globalPosition().toPoint(), self.pos(), False]
+            return True
+        elif self._pip and t == QEvent.MouseMove and self._drag:
+            delta = ev.globalPosition().toPoint() - self._drag[0]
+            if self._drag[2] or delta.manhattanLength() > 4:
+                self._drag[2] = True
+                self.move(self._drag[1] + delta)
+            return True
+        elif self._pip and t == QEvent.MouseButtonRelease and ev.button() == Qt.LeftButton and self._drag:
+            moved, self._drag = self._drag[2], None
+            if not moved:
+                self.toggle()           # a click (not a drag) = play / pause, as in the big window
             return True
         elif t == QEvent.MouseButtonPress and ev.button() == Qt.LeftButton:
             if self.help.isVisible():
@@ -1395,6 +1530,8 @@ class PlayerWindow(QWidget):
 
     # ------------------------------------------------------------------ fullscreen: floating controls
     def toggle_fullscreen(self):
+        if self._pip:
+            self.exit_pip()
         if self.isFullScreen():
             self.exit_fullscreen()
         else:
@@ -1425,6 +1562,8 @@ class PlayerWindow(QWidget):
     def escape(self):
         if self.help.isVisible():
             self.help.hide()
+        elif self._pip:
+            self.exit_pip()
         elif self._overlay or self.isFullScreen():
             self.exit_fullscreen()
 
@@ -1478,6 +1617,8 @@ class PlayerWindow(QWidget):
 
     # ------------------------------------------------------------------ messages / extras
     def show_toast(self, text: str, actions=(), ms: int = 6000):
+        if self._pip and not actions:
+            return      # the mini window is too small for messages; only offers with buttons (next episode)
         self.toast_label.setText(text)
         for i, (b, act) in enumerate(zip(self.toast_btns, list(actions) + [None, None])):
             self._toast_actions[i] = act[1] if act else None
@@ -1541,7 +1682,165 @@ class PlayerWindow(QWidget):
         if cb:
             cb()
 
+    # ------------------------------------------------------------------ mini player (picture-in-picture)
+    def toggle_pip(self):
+        self.exit_pip() if self._pip else self.enter_pip()
+
+    def enter_pip(self):
+        if self._pip:
+            return
+        if self.isFullScreen() or self._overlay:
+            self.exit_fullscreen()
+        self._pip_saved = (self.saveGeometry(), self.windowFlags(), self.isMaximized())
+        self._pip = True
+        self.controls.hide()
+        self.help.hide()
+        self.preview.hide()
+        if not self._countdown:
+            self.hide_toast()
+        scr = (self.screen() or QApplication.primaryScreen()).availableGeometry()
+        vs = self.video.nativeSize()
+        ratio = vs.width() / vs.height() if vs.height() > 0 else 16 / 9
+        w = max(320, min(560, scr.width() // 4))
+        h = int(w / ratio)
+        self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setMinimumSize(200, 112)
+        self.showNormal()
+        self.setGeometry(scr.right() - w - 24, scr.bottom() - h - 24, w, h)
+        self.show()
+        self._pip_timer.start()
+        QTimer.singleShot(0, self._layout)
+
+    def exit_pip(self):
+        if not self._pip:
+            return
+        self._pip = False
+        self._pip_timer.stop()
+        for w in (self.pip_bar, self.pip_grip, self.pip_line):
+            w.hide()
+        geo, flags, was_max = self._pip_saved or (None, Qt.Window, False)
+        on_top = self.top_action.isChecked()
+        self.setWindowFlags((flags & ~Qt.WindowStaysOnTopHint) | (Qt.WindowStaysOnTopHint if on_top else Qt.Widget))
+        self.setMinimumSize(0, 0)
+        self.controls.show()
+        if geo is not None:
+            self.restoreGeometry(geo)
+        self.showMaximized() if was_max else self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        QTimer.singleShot(0, self._layout)
+
+    def _pip_progress(self):
+        d = self.player.duration()
+        frac = self.player.position() / d if d > 0 else 0
+        self.pip_line.setGeometry(0, self.height() - 3, int(self.width() * frac), 3)
+
+    def _pip_tick(self):
+        """Mini player: buttons and the progress line only while the mouse is over the window."""
+        if not self._pip:
+            return
+        inside = self.frameGeometry().contains(QCursor.pos())
+        for w in (self.pip_bar, self.pip_grip, self.pip_line):
+            if w.isVisible() != inside:
+                w.setVisible(inside)
+        if inside:
+            self._place_overlays()
+
+    # ------------------------------------------------------------------ sharpen (GPU)
+    def _native_size(self, size):
+        """The video's own size is known: switch the sharpening on by itself for < 1080p when ticked."""
+        if self.sharp_action.isChecked() and self.sharp is None and 0 < size.height() <= self._sharp_max():
+            self._sharpen_on(quiet=True)
+
+    @staticmethod
+    def _sharp_max() -> int:
+        import sharpen
+        return sharpen.MAX_SOURCE_HEIGHT
+
+    def _sharpen_toggled(self, on: bool):
+        self.settings["player_sharpen"] = on
+        self.save_settings()
+        if on:
+            h = self.video.nativeSize().height()
+            if h > self._sharp_max():
+                self.show_toast(f"Sharpen picture is for 720p and lower - this video is {int(h)}p already. "
+                                "It will be used for smaller videos.", ms=4000)
+                return
+            self._sharpen_on()
+        else:
+            self._sharpen_off()
+
+    def _set_viewport(self, vp: QWidget):
+        self.view.setViewport(vp)
+        vp.installEventFilter(self)
+        vp.setMouseTracking(True)
+        if self._cursor_hidden:
+            vp.setCursor(Qt.BlankCursor)
+
+    def _sharpen_on(self, quiet: bool = False):
+        if self.sharp is not None:
+            return
+        try:
+            import sharpen
+            from PySide6.QtOpenGLWidgets import QOpenGLWidget
+        except ImportError as e:
+            self.show_toast(f"Sharpen picture is not available: {e}", ms=4000)
+            return
+        self.sharp = sharpen.SharpenItem()
+        self.sharp.setZValue(1)
+        self.scene.addItem(self.sharp)
+        self._set_viewport(QOpenGLWidget())
+        self.view.setBackgroundBrush(Qt.black)
+        self.video.videoSink().videoFrameChanged.connect(self.sharp.frame)
+        frame = self.video.videoSink().videoFrame()
+        if frame.isValid():
+            self.sharp.frame(frame)
+        self.video.hide()
+        self._layout()
+        self._sharp_note = not quiet
+        QTimer.singleShot(3000, self._sharpen_check)
+        if not quiet:
+            self.show_toast("Sharpen picture: on (E to switch off)", ms=2000)
+
+    def _sharpen_off(self, reason: str = ""):
+        if self.sharp is None:
+            return
+        try:
+            self.video.videoSink().videoFrameChanged.disconnect(self.sharp.frame)
+        except (RuntimeError, TypeError):
+            pass
+        self.scene.removeItem(self.sharp)
+        self.sharp = None
+        self.video.show()
+        self._set_viewport(QWidget())
+        self._layout()
+        if reason:
+            self.show_toast(reason, ms=6000)
+        elif self._sharp_note:
+            self.show_toast("Sharpen picture: off", ms=1500)
+
+    def _sharpen_check(self):
+        """After a few seconds: switch off again if OpenGL failed or the frames cost too much on this PC."""
+        import sharpen
+        s = self.sharp
+        if s is None:
+            return
+        if s.failed:
+            self._sharpen_off(f"Sharpen picture doesn't work on this PC ({s.failed[:80]}) - normal picture.")
+            self.sharp_action.blockSignals(True)
+            self.sharp_action.setChecked(False)
+            self.sharp_action.blockSignals(False)
+        elif len(s.costs) >= 24 and s.average_ms() > sharpen.BUDGET_MS:
+            self._sharpen_off(f"Sharpen picture is too slow on this PC ({s.average_ms():.0f} ms per frame) - "
+                              "switched off so the video stays smooth.")
+            self.sharp_action.blockSignals(True)
+            self.sharp_action.setChecked(False)
+            self.sharp_action.blockSignals(False)
+        elif self.player.playbackState() != QMediaPlayer.PlayingState or len(s.costs) < 24:
+            QTimer.singleShot(3000, self._sharpen_check)   # judge it while playing
+
     def closeEvent(self, ev):
+        self._pip_timer.stop()
         self._cd_timer.stop()
         self.thumbs.close()
         if self.booster is not None and self.booster.active:

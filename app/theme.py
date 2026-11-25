@@ -23,7 +23,7 @@ ICONS = {
     "refresh": "", "delete": "", "clear": "", "warning": "", "plug": "",
     "clock": "", "speed": "", "up": "", "down": "",
     # Library / player
-    "home": "",
+    "home": "", "stats": "",
     "library": "", "add": "", "minus": "", "globe": "", "edit": "",
     "user": "", "sync": "", "next": "", "prev": "", "fullscreen": "",
     "subtitles": "", "volume": "", "mute": "", "audio": "",

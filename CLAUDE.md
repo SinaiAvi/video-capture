@@ -22,6 +22,16 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
    **This week** calendar (7 day columns; AniList `airingSchedules` for list ids, refreshed every 30 min),
    **Downloaded, not watched yet**, **New & coming seasons** (groups' next season out / announced), **Planned**.
    Click = show page, right-click = Show page / Watch next / Play downloaded. Test: `tests/test_home.py`.
+   **Stats** page (`stats.py` logic, no Qt; `stats_page.py` UI; sidebar under Home; built 2026-11-25): tiles
+   (hours watched = AniList progress × episode length + this PC's watched files that are NOT AniList-linked,
+   episodes, shows finished, this week/month, streak + best), episodes per week (12 weeks, painted bars), "<year>
+   in review" card (hours, episodes, shows finished, most watched show, genre, busiest month, streak), genres and
+   main studios (bars = number of shows). Data: AniList details (duration/genres/studios, batched, weekly) +
+   the user's list **activity** (`activities(type: ANIME_LIST)`, last 400 days, hourly) cached in
+   `<data>\cache\stats.json`. History entry must not count as watching now: a "completed" adds ≤3 episodes and
+   only within 3 days of the show's last episode activity; it counts as finished only with episode activity in
+   the 30 days before (the user's 2026-11-23 history entry otherwise gave "66 episodes this week").
+   Test: `tests/test_stats.py` (fake AniList, screenshots `tests/_work/stats_page*.png`).
 3. **Library** page (`library.py` logic, `library_page.py` UI). Filters: On this PC · TV & Movies · Watching ·
    Planned · Completed · Paused · Dropped · All.
    - AniList list grouped by franchise (`franchise.py`, same rules as the phone's `FranchiseResolver.kt`):
@@ -151,6 +161,19 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
      mutes Qt's output (it keeps the clock), takes decoded audio from `QAudioBufferOutput` (arrives ~40 ms
      before it is due), applies gain + slow AGC + soft limiter, plays it through a `QAudioSink` (~125 ms
      buffer). Only active above 100 % or with normalise; volume remembered (`player_volume`).
+   - **Mini player** (P, ⧉ button, More menu): the same window turns frameless + always-on-top + Tool, ~¼ screen
+     wide in the bottom-right corner, controls hidden; playback never stops (same QMediaPlayer). Drag the picture to
+     move, click = pause, size grip bottom-right, ⏯ ⤢ ✕ + thin progress line only while the mouse is over it;
+     double-click / ⤢ / Esc / P = back (geometry, flags, maximized restored). Plain toasts are not shown in it.
+   - **Chapter marks**: the AniSkip/IntroDB segments are drawn on the seek bar (`SeekSlider.paintEvent`, intro
+     accent / recap grey / credits amber with start/end ticks); the hover preview names the chapter.
+   - **Sharpen picture** (E, More menu, setting `player_sharpen`; auto-on for videos < 1000 px high): Qt
+     Multimedia has no filter hook, so `sharpen.py` switches the view to a `QOpenGLWidget` viewport, hides the
+     video item, copies each frame (`QVideoSink.videoFrameChanged` → `toImage` RGBA → texture) and draws it with a
+     bilinear upscale + CAS-style contrast-adaptive sharpening shader (PySide6.QtOpenGL only, no package). ~7-9 ms
+     per 720p frame here (~57 fps paint); switches itself off with a message if GL fails or the average > 14 ms.
+     Screenshots of a GL viewport: `QWidget.grab()` is blank - grab the screen (`QScreen.grabWindow`).
+     Test: `tests/test_player_extras.py` (real screen, video without sound, volume 0).
    - Tested only off-screen with generated media (`tests/test_player.py`) + the sync on one real episode's
      audio with artificial shifts/cuts; **not yet tried by the user with real out-of-sync subtitles**.
    - numpy + onnxruntime are imported by `subsync.py` → PyInstaller bundles them (exe folder grows ~50-80 MB);

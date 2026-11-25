@@ -52,6 +52,7 @@ ACTIONS = {  # page -> toolbar actions
     "library": [],  # the Library page has its own buttons
     "home": [],
     "auto": [],
+    "stats": [],
 }
 ACTION_INFO = {  # key -> (label, icon, tooltip)
     "download": ("Download", "download", "Open the download window for the selected video"),
@@ -254,6 +255,11 @@ class MainWindow(QMainWindow):
         group.addButton(hb)
         sv.addWidget(hb)
         self.nav["home"] = hb
+        sb = NavButton("Stats", "stats", self.colors)
+        sb.clicked.connect(lambda _=False: self.show_page("stats"))
+        group.addButton(sb)
+        sv.addWidget(sb)
+        self.nav["stats"] = sb
         ab = NavButton("Auto-download", "sync", self.colors)
         ab.clicked.connect(lambda _=False: self.show_page("auto"))
         self.nav["auto"] = ab
@@ -355,6 +361,9 @@ class MainWindow(QMainWindow):
         from auto_page import AutoPage
         self.auto_page = AutoPage(self)
         self.stack.addWidget(self.auto_page)  # index len(PAGES) + 2
+        from stats_page import StatsPage
+        self.stats_page = StatsPage(self)
+        self.stack.addWidget(self.stats_page)  # index len(PAGES) + 3
         cv.addWidget(self.stack)
         self.footer = QLabel()
         self.footer.setObjectName("muted")
@@ -381,6 +390,9 @@ class MainWindow(QMainWindow):
         if hasattr(self, "home_page"):
             self.home_page.recolor()
             self.home_page.refresh()
+        if hasattr(self, "stats_page"):
+            self.stats_page.recolor()
+            self.stats_page.refresh()
 
     def _build_actions(self):
         while self.action_bar.count():
@@ -411,6 +423,13 @@ class MainWindow(QMainWindow):
             self.page_title.setText("Auto-download")
             self._build_actions()
             self.auto_page.refresh()
+            self._update_header()
+            return
+        if key == "stats":
+            self.stack.setCurrentIndex(len(PAGES) + 3)
+            self.page_title.setText("Stats")
+            self._build_actions()
+            self.stats_page.refresh()
             self._update_header()
             return
         if key == "home":
@@ -701,6 +720,8 @@ class MainWindow(QMainWindow):
             self.library_page.refresh()
         if hasattr(self, "home_page"):
             self.home_page.refresh()
+        if hasattr(self, "stats_page"):
+            self.stats_page.refresh()
         if hasattr(self, "trees"):
             self._update_counts()
 
