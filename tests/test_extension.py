@@ -4,6 +4,7 @@
 2. app started AFTER the page loaded: the master playlist and key still arrive (resend)
 3. key bytes taken from a player inside an iframe; the download never asks the key server
 """
+import os
 import shutil
 import subprocess
 import tempfile
@@ -41,6 +42,19 @@ xhr('/enc/master.m3u8', 'text', false, () =>
 site = Site(8803, key_auth=True, pages={"/filter": FILTER_PAGE, "/strict": TOP, "/player": PLAYER})
 
 
+def kill_leftovers(marker: str = "vc-test-edge-"):
+    """Headless Edge helpers of earlier (crashed) runs keep the extension's ports busy - 60 of them made every
+    capture check fail once. Only this test's own processes (profile folder vc-test-edge-*) are stopped."""
+    subprocess.run(["powershell", "-NoProfile", "-Command",
+                    "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | "
+                    f"Where-Object {{ $_.CommandLine -like '*{marker}*' }} | "
+                    "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"],
+                   capture_output=True, timeout=60)
+
+
+kill_leftovers()
+
+
 def browser():
     profile = tempfile.mkdtemp(prefix="vc-test-edge-")
     p = subprocess.Popen([EDGE, "--headless=new", f"--user-data-dir={profile}", f"--load-extension={ext}",
@@ -56,7 +70,10 @@ def open_tab(url):
 
 
 def close(p, profile):
+    # the whole tree: killing only the main process leaves Edge's renderer/GPU/utility helpers running
+    subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True)
     p.kill()
+    kill_leftovers(os.path.basename(profile))   # helpers that outlive the tree (headless Edge detaches some)
     time.sleep(1)
     shutil.rmtree(profile, ignore_errors=True)
 
