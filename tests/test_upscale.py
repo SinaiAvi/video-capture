@@ -126,6 +126,18 @@ got, shown = w.sharp.received - r0, w.sharp.shown - s0
 check("Anime4K: smooth - every decoded frame shown", got >= 60 and shown >= got * 0.95,
       f"{shown}/{got} frames, GPU {w.sharp.gpu_ms():.1f} ms, upload {w.sharp.average_ms():.1f} ms")
 check("settings remembered", psettings.get("player_picture") == "anime4k" and w.picture_name() == "Anime4K Balanced")
+w.toggle_stats()
+pump(lambda: False, 3)
+st = w.stats_numbers()
+check("stats (I): frames upscaled live, counted", st["recent"][1] >= 48 and st["recent"][0] >= st["recent"][1] * 0.9
+      and st["total"][0] > 0, str(st))
+check("stats: video size -> drawn size", st["out"] and st["out"][1] > st["src"][1] and st["scale"] > 1,
+      f"{st['src']} -> {st['out']}")
+check("stats: GPU time per frame and the frame budget", st["gpu_ms"] > 0 and 30 < st["budget_ms"] < 50,
+      f"{st['gpu_ms']:.1f} / {st['budget_ms']:.1f} ms")
+check("stats panel shown with the numbers", w.stats.isVisible() and "Upscaled, last 10 s" in w.stats.text())
+w.toggle_stats()
+check("I again: hidden", not w.stats.isVisible())
 w.player.pause()
 pump(lambda: False, 0.5)
 w.sharp.want_grab = True
@@ -144,11 +156,36 @@ w.toggle_picture()
 check("E: off", w.sharp is None and psettings["player_picture"] == "normal")
 w.toggle_picture()
 check("E: back on with the last mode", w.sharp is not None and w.sharp.anime == "balanced")
-w.sharp._seen = (w.sharp.received - 100, w.sharp.shown - 10, True)   # pretend frames were dropped
+import time as _t  # noqa: E402
+
+
+def pretend_slow(slow_before=2, jump_ms=0):
+    """As if the last 3 s of playing dropped frames (and slow_before 3-s checks before that were slow too)."""
+    s = w.sharp
+    s._slow = slow_before
+    s._seen = (s.received - 100, s.shown - 10, True, _t.monotonic() - 3, w.player.position() - 3000 - jump_ms)
+    w._resized_at = 0.0
+
+
+pretend_slow(slow_before=0)
+w._sharpen_check()
+check("one slow moment (3 s) doesn't step down", w.sharp is not None and w.sharp.anime == "balanced",
+      w.picture_name())
+pretend_slow(slow_before=2, jump_ms=60_000)
+w._sharpen_check()
+check("a seek / jump isn't counted as slow", w.sharp is not None and w.sharp.anime == "balanced"
+      and w.sharp._slow == 0, w.picture_name())
+pretend_slow(slow_before=2)
+w._resized_at = _t.monotonic()
+w._sharpen_check()
+check("a resize / full-screen switch isn't counted as slow", w.sharp.anime == "balanced", w.picture_name())
+pretend_slow(slow_before=2)                 # 9 s slow in a row
 w._sharpen_check()
 check("too slow: steps down a level", w.sharp is not None and w.sharp.anime == "fast", w.picture_name())
+check("the next episode starts at the level that ran well", w.window_state().get("a4k_now") == "fast",
+      str(w.window_state().get("a4k_now")))
 pump(lambda: w.sharp is not None and w.sharp.frames > 5, 5)
-w.sharp._seen = (w.sharp.received - 100, w.sharp.shown - 10, True)
+pretend_slow(slow_before=2)
 w._sharpen_check()
 check("too slow at Fast: Sharpen instead", w.sharp is not None and not w.sharp.anime, w.picture_name())
 check("the choice stays Anime4K (it's per video)", psettings["player_picture"] == "anime4k"

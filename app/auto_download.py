@@ -62,6 +62,8 @@ class AutoDownloader:
         self.refusals = 0                      # aniplus refusals in a row (pacing)
         self.last_refusal = 0.0
         self.last_offer = 0.0
+        self._cancelled: dict[str, float] = {}   # page -> when you stopped it (its late captures are ignored)
+        self._stopped_eps: dict[str, tuple] = {}  # page -> (AniList id, episode) of pages you stopped
         import disk_care
         self.care = disk_care.DiskCare(window)  # free space, watched-file cleanup, wake / sleep
         import auto_subs
@@ -146,6 +148,78 @@ class AutoDownloader:
         self.set_paused(False)
         self.tick()
 
+    # ------------------------------------------------------------------ stopping (by you)
+    def skipped(self) -> set:
+        """Episodes you cancelled: auto-download doesn't fetch them again by itself ("mid:ep")."""
+        return set(self.w.m.settings.get("auto_skip") or [])
+
+    def _skip(self, mid, ep):
+        if mid and ep:
+            sk = self.skipped() | {f"{mid}:{ep}"}
+            self.w.m.settings["auto_skip"] = sorted(sk)[-500:]
+            self.w.m.save_settings()
+
+    def unskip(self, mid, ep):
+        sk = self.skipped() - {f"{mid}:{ep}"}
+        self.w.m.settings["auto_skip"] = sorted(sk)
+        self.w.m.save_settings()
+
+    def stop_job(self, jid: str):
+        """Stop a page being tried in the browser: its window closes, nothing is downloaded from it."""
+        job = self.jobs.pop(jid, None)
+        if not job:
+            return
+        self._cancelled[job["url"]] = time.time()
+        if job.get("mid") and job.get("ep"):
+            self._stopped_eps[job["url"]] = (job["mid"], job["ep"])
+        if self.w.m.server:
+            self.w.m.server.cancel_auto(jid)
+        self._skip(job.get("mid"), job.get("ep"))
+        self._record(job["label"], "stopped by you", False)
+        QTimer.singleShot(1500, self.tick)
+
+    def stop_all(self):
+        """Stop everything: the line is emptied, the pages in the browser close, auto shows wait (paused)."""
+        self.waiting.clear()
+        for jid in list(self.jobs):
+            self.stop_job(jid)
+        self.run_now_until = 0.0
+        self.set_paused(True)
+
+    def downloads(self) -> list[dict]:
+        """aniplus downloads not finished yet (started by auto-download or by hand): for the Auto page."""
+        return [it for it in self.w.m.items if "aniplus.co" in (it.get("pageUrl") or "")
+                and it.get("job_state") in ("queued", "downloading", "paused", "failed")]
+
+    def cancel_download(self, item: dict):
+        """Cancel a download: stopped, removed from the list and its downloaded pieces deleted. Its episode
+        is not fetched again by itself (it can be asked for again by hand)."""
+        known = self._episode_of(item.get("pageUrl"))
+        if known:
+            self._skip(*known)
+        self._cancelled[item.get("pageUrl") or ""] = time.time()
+        m = self.w.m
+        label = (item.get("job") or {}).get("output") or item.get("pageTitle") or "download"
+        self._record(os.path.basename(label), "download cancelled by you", False)
+        if item["id"] in (getattr(m, "active", None) or {}):
+            m.stop([item])
+            tries = [0]
+
+            def later():
+                tries[0] += 1
+                if item["id"] in m.active and tries[0] < 60:
+                    QTimer.singleShot(500, later)
+                else:
+                    m.remove([item], delete_pieces=True)
+            QTimer.singleShot(500, later)
+        else:
+            m.remove([item], delete_pieces=True)
+
+    def _episode_of(self, url):
+        mm = re.search(r"/episode/(\d+)", url or "")
+        known = self.lib.episode_ids.get(mm.group(1)) if mm else None
+        return (int(known[0]), int(known[1])) if known else None
+
     def remove_waiting(self, k: int):
         if 0 <= k < len(self.waiting):
             self.waiting.pop(k)
@@ -165,6 +239,7 @@ class AutoDownloader:
         out = []
         dl = self.lib.downloaded(self.w.m.items)
         downloading = [it.get("pageUrl") for it in self.w.m.items if self._blocks(it)]
+        skipped = self.skipped()
         for mid in sorted(self.lib.auto_shows):
             e = self.lib.entries.get(mid)
             if e and e.get("status") not in ("CURRENT", "PLANNING", "REPEATING", "PAUSED"):
@@ -176,7 +251,7 @@ class AutoDownloader:
             for ep in range(prog + 1, prog + 1 + self.ahead()):
                 if total and ep > total:
                     break
-                if ep in dl.get(mid, {}) or self.lib.not_out(mid, ep):
+                if ep in dl.get(mid, {}) or self.lib.not_out(mid, ep) or f"{mid}:{ep}" in skipped:
                     continue
                 if any(j["mid"] == mid and j["ep"] == ep for j in self.jobs.values()):
                     continue
@@ -302,6 +377,10 @@ class AutoDownloader:
         Several requests wait in line; `auto_parallel` of them are tried at the same time."""
         if any(_same_page(w[0], url) for w in self.waiting) or self._busy_with(url):
             return "That episode is already in the auto-download line."
+        known = self._episode_of(url) or next((e for u, e in self._stopped_eps.items() if _same_page(u, url)), None)
+        if known and f"{known[0]}:{known[1]}" in self.skipped():
+            self.unskip(*known)   # asked for again by hand
+        self._cancelled.pop(url, None)
         self.waiting.append((url, label, visible, 0))
         self.tick()
         n = len(self.waiting)
@@ -357,8 +436,11 @@ class AutoDownloader:
         return job
 
     def owns(self, item: dict) -> bool:
-        """Captures of a page being auto-downloaded: no download window for them."""
-        return self._busy_with(item.get("pageUrl"))
+        """Captures of a page being auto-downloaded (or one you just stopped): no download window for them."""
+        url = item.get("pageUrl")
+        if any(_same_page(url, u) and time.time() - t < 600 for u, t in self._cancelled.items()):
+            return True
+        return self._busy_with(url)
 
     # ------------------------------------------------------------------ result
     def done(self, ev: dict):

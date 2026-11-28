@@ -154,6 +154,8 @@ def main():
     app.setStyle("Fusion")
     import theme
     app.setWindowIcon(theme.app_icon())
+    import window_fit
+    window_fit.install(app)   # every window <= 3/4 of the screen, resizable, with a maximize button
     if "--self-test" in sys.argv:
         self_test(sys.argv)
         return

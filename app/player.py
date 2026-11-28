@@ -56,6 +56,7 @@ KEYS = [("Space / click", "Play / pause"), ("← / →", "Back / forward 10 s"),
         ("V", "Subtitles on / off"), ("= / -", "Subtitles bigger / smaller"),
         ("Shift + ↑ / ↓", "Subtitles higher / lower"), ("Shift+S", "Screenshot"), ("B", "A-B repeat (set A, B, off)"),
         ("T", "Always on top"), ("P", "Mini player (picture-in-picture)"), ("E", "Picture: Sharpen / Anime4K on / off"),
+        ("I", "Upscaling stats: how many of the video's frames are upscaled live, sizes, GPU time"),
         ("F1 / ?", "This help")]
 SEG_COLORS = {"intro": "#7c8cff", "recap": "#9aa3b5", "credits": "#fbbf24"}
 SEG_NAMES = {"intro": "Intro", "recap": "Recap", "credits": "Credits"}
@@ -399,6 +400,9 @@ class PlayerWindow(QWidget):
         self.player.play()
         self._fill_subs()
         self._initial_subtitles()
+        if self.settings.get("player_stats"):     # stats stay on from one episode to the next
+            self.settings["player_stats"] = False
+            QTimer.singleShot(0, self.toggle_stats)
 
     # ------------------------------------------------------------------ building the window
     def _btn(self, ic, tip, fn, text=""):
@@ -429,7 +433,10 @@ class PlayerWindow(QWidget):
         row1.addWidget(self.slider, 1)
         row1.addWidget(self.dur_label)
         cv.addLayout(row1)
-        row2 = QHBoxLayout()
+        from flow_layout import FlowLayout
+        row2_w = QWidget()
+        row2_w.setAttribute(Qt.WA_TranslucentBackground, True)
+        row2 = FlowLayout(row2_w, spacing=6, vspacing=4)   # wraps to 2 lines in a small window
         self.play_btn = self._btn("pause", "Play / pause (Space)", self.toggle)
         row2.addWidget(self.play_btn)
         row2.addWidget(self._btn("prev", "Back 10 s (Left)", lambda: self.seek(-10)))
@@ -517,7 +524,7 @@ class PlayerWindow(QWidget):
         row2.addWidget(self._btn("", "Mini player - small window on top of everything, keeps playing (P)",
                                  self.toggle_pip, text="⧉"))
         row2.addWidget(self._btn("fullscreen", "Fullscreen (F / double-click)", self.toggle_fullscreen))
-        cv.addLayout(row2)
+        cv.addWidget(row2_w)
 
     def _more_menu(self) -> QMenu:
         m = QMenu(self)
@@ -575,7 +582,13 @@ class PlayerWindow(QWidget):
             self.level_actions[key] = a
         pic.addSeparator()
         pic.addAction("E = switch on / off").setEnabled(False)
+        pic.addAction("Show upscaling stats (frames upscaled live)\tI", self.toggle_stats)
+        pic.addAction("Make a 4K copy of this episode - Fast (Anime4K)", lambda: self.make_4k("fast"))
+        pic.addAction("Make a 4K copy of this episode - Best (Real-ESRGAN)", lambda: self.make_4k("best"))
         pic.addAction("Compare: live upscaling vs a 4K file...", self.open_upscale_info)
+        self.gpu_action = pic.addAction("")
+        self.gpu_action.setEnabled(False)
+        pic.aboutToShow.connect(self._gpu_line)
         self.sharp_action = self.pic_actions["sharpen"]
         m.addAction("Mini player\tP", self.toggle_pip)
         self.top_action = m.addAction("Always on top\tT")
@@ -677,6 +690,17 @@ class PlayerWindow(QWidget):
         self.help.setText(f"<h3 style='margin:0 0 8px 0'>Keyboard shortcuts</h3><table>{rows}</table>"
                           "<p style='color:#aaa'>Press F1 or click to close</p>")
         self.help.hide()
+        # upscaling stats (I): how much of the video the live picture really upscales
+        self.stats = QLabel(self)
+        self.stats.setTextFormat(Qt.RichText)
+        self.stats.setStyleSheet("background: rgba(10,10,14,0.85); color: white; border-radius: 8px; padding: 10px 14px;"
+                                 " font-size: 9.5pt; font-family: Consolas, 'Segoe UI';")
+        self.stats.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.stats.hide()
+        self._stats_samples: list[tuple] = []      # (time, received, shown) every 0.5 s, last ~10 s
+        self._stats_timer = QTimer(self)
+        self._stats_timer.setInterval(500)
+        self._stats_timer.timeout.connect(self._stats_tick)
 
     def _shortcuts(self, on_next):
         keys = [("Space", self.toggle), ("Left", lambda: self.seek(-10)), ("Right", lambda: self.seek(10)),
@@ -692,7 +716,7 @@ class PlayerWindow(QWidget):
                 ("-", lambda: self.sub_size(-2)), ("Shift+Up", lambda: self.sub_pos(+2)),
                 ("Shift+Down", lambda: self.sub_pos(-2)), ("Shift+S", self.screenshot), ("B", self.ab_repeat),
                 ("T", lambda: self.top_action.toggle()), ("F1", self.toggle_help), ("?", self.toggle_help),
-                ("P", self.toggle_pip), ("E", self.toggle_picture)]
+                ("P", self.toggle_pip), ("E", self.toggle_picture), ("I", self.toggle_stats)]
         if on_next:
             keys.append(("N", self.next_episode))
         for key, fn in keys:
@@ -1483,8 +1507,8 @@ class PlayerWindow(QWidget):
             return
         r = self.view.geometry()
         bottom = r.bottom()
-        if self._overlay and self.controls.isVisible():
-            bottom = self.controls.geometry().top()
+        if self._overlay:   # full screen: always above where the bar comes up, shown or not (the button
+            bottom -= self._bar_h()   # must not jump away while you reach for it)
         self.skip_btn.setStyleSheet(self.skip_btn.styleSheet().replace("padding: 10px 22px; font-size: 13pt",
                                                                         "padding: 4px 10px; font-size: 9pt")
                                     if self._pip else
@@ -1501,6 +1525,9 @@ class PlayerWindow(QWidget):
             self.toast.resize(w, self.toast.sizeHint().height())
             self.toast.move(r.x() + (r.width() - w) // 2, r.y() + 18)
             self.toast.raise_()
+        if self.stats.isVisible():
+            self.stats.move(r.x() + 14, r.y() + (70 if self.toast.isVisible() else 14))
+            self.stats.raise_()
         if self.help.isVisible():
             self.help.adjustSize()
             self.help.move(r.x() + (r.width() - self.help.width()) // 2, r.y() + (r.height() - self.help.height()) // 2)
@@ -1513,12 +1540,18 @@ class PlayerWindow(QWidget):
             for w in (self.pip_bar, self.pip_grip, self.pip_line):
                 w.raise_()
         if self._overlay:
-            ch = self.controls.sizeHint().height()
+            ch = self._bar_h()
             self.controls.setGeometry(0, self.height() - ch, self.width(), ch)
             self.controls.raise_()
 
+    def _bar_h(self) -> int:
+        """Height of the control bar at this window width (its buttons wrap to 2 lines when narrow)."""
+        h = self.controls.heightForWidth(self.width()) if self.controls.hasHeightForWidth() else -1
+        return h if h > 0 else self.controls.sizeHint().height()
+
     def resizeEvent(self, ev):
         super().resizeEvent(ev)
+        self._resized_at = time.monotonic()
         self._place_overlays()
 
     def eventFilter(self, obj, ev):
@@ -1560,19 +1593,27 @@ class PlayerWindow(QWidget):
     def toggle_fullscreen(self):
         if self._pip:
             self.exit_pip()
-        if self.isFullScreen():
+        if self.isFullScreen() or self._overlay:
             self.exit_fullscreen()
         else:
+            self.enter_fullscreen()
+
+    def enter_fullscreen(self):
+        if self._overlay:
+            return
+        if self._pip:
+            self.exit_pip()
+        if not hasattr(self, "_was_max_given"):
             self._was_max = self.isMaximized()
-            self.layout().removeWidget(self.controls)
-            self._overlay = True
-            self._controls_style(True)
-            self.showFullScreen()
-            self._last_mouse = QCursor.pos()
-            self._idle_since = time.monotonic()
-            self._hide_controls()
-            self._mouse_timer.start()
-            QTimer.singleShot(0, self._layout)
+        self.layout().removeWidget(self.controls)
+        self._overlay = True
+        self._controls_style(True)
+        self.showFullScreen()
+        self._last_mouse = QCursor.pos()
+        self._idle_since = time.monotonic()
+        self._hide_controls()
+        self._mouse_timer.start()
+        QTimer.singleShot(0, self._layout)
 
     def exit_fullscreen(self):
         if not self._overlay and not self.isFullScreen():
@@ -1596,7 +1637,7 @@ class PlayerWindow(QWidget):
             self.exit_fullscreen()
 
     def _reveal_zone(self) -> int:
-        return max(110, self.controls.sizeHint().height() + 40)
+        return max(110, self._bar_h() + 40)
 
     def _busy(self) -> bool:
         """Keep the controls while a menu/list is open or the seek bar is dragged."""
@@ -1706,9 +1747,59 @@ class PlayerWindow(QWidget):
             self.reported = True
             self.on_watched()
         cb = self.on_next
-        self.close()
-        if cb:
+        if not cb:
+            self.close()
+            return
+        self.player.pause()
+        state = self.window_state()
+        try:
+            cb(state)              # the next episode's window takes this one's place (full screen, size, picture)
+        except TypeError:
             cb()
+        self.close()
+
+    def window_state(self) -> dict:
+        """How this window is now, for the next episode's window: same place, full screen / maximized / mini
+        player, the Anime4K level that runs well here."""
+        st = {"geometry": self.saveGeometry(), "fullscreen": self.isFullScreen() or self._overlay,
+              "maximized": self.isMaximized() or bool(getattr(self, "_was_max", False)), "pip": self._pip,
+              "on_top": self.top_action.isChecked()}
+        if self._pip and self._pip_saved:      # the big window's place to go back to + the mini window's place
+            st["pip_geometry"] = self.saveGeometry()
+            st["geometry"], st["maximized"] = self._pip_saved[0], self._pip_saved[2]
+        if self.sharp is not None and self.sharp.anime:
+            st["a4k_now"] = self.sharp.anime
+        return st
+
+    def take_state(self, st: dict | None):
+        """Show this window the way the previous episode's window was (see window_state)."""
+        if not st:
+            self.show()
+            return
+        self.setProperty("vc_no_fit", True)
+        if st.get("a4k_now"):
+            self._a4k_now = st["a4k_now"]
+        if st.get("on_top"):
+            self.top_action.setChecked(True)
+        if st.get("pip"):
+            if st.get("geometry"):
+                self.restoreGeometry(st["geometry"])
+            self.showMaximized() if st.get("maximized") else self.show()
+            self.enter_pip()
+            if st.get("pip_geometry"):
+                self.restoreGeometry(st["pip_geometry"])
+            return
+        if st.get("geometry"):
+            self.restoreGeometry(st["geometry"])
+        if st.get("fullscreen"):
+            self._was_max = bool(st.get("maximized"))
+            self._was_max_given = True
+            self.show()
+            self.enter_fullscreen()
+        elif st.get("maximized"):
+            self.showMaximized()
+        else:
+            self.show()
 
     # ------------------------------------------------------------------ mini player (picture-in-picture)
     def toggle_pip(self):
@@ -1816,6 +1907,7 @@ class PlayerWindow(QWidget):
 
     def set_anime4k_level(self, level: str):
         self._a4k_level = level
+        self._a4k_now = ""
         self.settings["player_anime4k"] = level
         self.save_settings()
         self.set_picture("anime4k")
@@ -1826,6 +1918,116 @@ class PlayerWindow(QWidget):
             self.set_picture("normal")
         else:
             self.set_picture(self.settings.get("player_picture_last") or "anime4k")
+
+    # ------------------------------------------------------------------ upscaling stats (I)
+    def toggle_stats(self):
+        on = not self.stats.isVisible()
+        self.settings["player_stats"] = on
+        self.save_settings()
+        if on:
+            self._stats_samples = []
+            self._stats_timer.start()
+            self._stats_tick()
+            self.stats.show()
+        else:
+            self._stats_timer.stop()
+            self.stats.hide()
+        self._place_overlays()
+
+    def stats_numbers(self) -> dict:
+        """What the live picture does now: {mode, src (w, h), out (w, h), scale, recent: (shown, received),
+        total: (shown, received), gpu_ms, upload_ms, budget_ms, renderer}."""
+        import sharpen
+        s = self.sharp
+        ns = self.video.nativeSize()
+        src = (int(ns.width()), int(ns.height()))
+        d = {"mode": self.picture_name(), "src": src, "out": None, "scale": 0.0, "recent": (0, 0), "total": (0, 0),
+             "gpu_ms": 0.0, "upload_ms": 0.0, "budget_ms": 0.0, "renderer": sharpen.RENDERER, "chosen": ""}
+        if self._picture == "anime4k" and s is not None and s.anime and s.anime != self._a4k_level:
+            import anime4k
+            d["chosen"] = anime4k.MODE_NAMES.get(self._a4k_level, self._a4k_level)
+        if s is None:
+            return d
+        dpr = self.view.viewport().devicePixelRatioF() if self.view.viewport() else 1.0
+        w, h = s.size[0] * dpr, s.size[1] * dpr
+        fw, fh = s.fw or src[0], s.fh or src[1]
+        if fw and fh and w and h:
+            k = min(w / fw, h / fh)
+            d["out"], d["scale"] = (int(fw * k), int(fh * k)), k
+        d["total"] = (s.shown, s.received)
+        if self._stats_samples:
+            t0, r0, s0 = self._stats_samples[0]
+            d["recent"] = (s.shown - s0, s.received - r0)
+        d["gpu_ms"], d["upload_ms"] = s.gpu_ms(), s.average_ms()
+        try:
+            fps = float(self.player.metaData().value(QMediaMetaData.VideoFrameRate) or 0)
+        except (TypeError, ValueError):
+            fps = 0.0
+        d["budget_ms"] = 1000 / fps if fps > 1 else 1000 / 23.976
+        return d
+
+    def _stats_tick(self):
+        s = self.sharp
+        now = time.monotonic()
+        if s is not None:
+            if self._stats_samples and s.received < self._stats_samples[-1][1]:
+                self._stats_samples = []          # the picture was switched (new counters)
+            self._stats_samples.append((now, s.received, s.shown))
+            self._stats_samples = [x for x in self._stats_samples if now - x[0] <= 10.5]
+        else:
+            self._stats_samples = []
+        d = self.stats_numbers()
+
+        def pct(a, b):
+            return f"{a:,} of {b:,} ({100 * a / b:.1f}%)" if b else "-"
+        rows = [("Picture", d["mode"] + (f" (you chose {d['chosen']}; this GPU is too slow for it here)"
+                                        if d["chosen"] else ""))]
+        sw, sh = d["src"]
+        if s is None:
+            rows.append(("Frames upscaled", "none - normal picture (press E to switch Anime4K on)"))
+            rows.append(("Video", f"{sw}×{sh}" if sw else "-"))
+        else:
+            out = d["out"]
+            rows.append(("Video → screen", f"{sw}×{sh} → {out[0]}×{out[1]} (×{d['scale']:.2f})" if out else
+                         f"{sw}×{sh}"))
+            rows.append(("Upscaled, last 10 s", pct(*d["recent"])))
+            rows.append(("Upscaled since on", pct(*d["total"])))
+            if s.anime:
+                busy = d["gpu_ms"] / d["budget_ms"] * 100 if d["budget_ms"] else 0
+                rows.append(("GPU per frame", f"{d['gpu_ms']:.1f} ms of {d['budget_ms']:.1f} ms ({busy:.0f}% busy)"
+                             f" · upload {d['upload_ms']:.1f} ms"))
+            else:
+                rows.append(("Per frame", f"upload + sharpen {d['upload_ms']:.1f} ms of {d['budget_ms']:.1f} ms"))
+            if not self.player.playbackState() == QMediaPlayer.PlayingState:
+                rows.append(("", "(paused - counting while playing)"))
+        rows.append(("Drawn by", d["renderer"] or "(not known yet)"))
+        self.stats.setText("<table cellspacing=0 cellpadding=1>" + "".join(
+            f"<tr><td style='color:#9aa3b5;padding-right:12px'>{html.escape(k)}</td><td>{html.escape(v)}</td></tr>"
+            for k, v in rows) + "</table><div style='color:#777'>I to close</div>")
+        self.stats.adjustSize()
+        self._place_overlays()
+
+    def _gpu_line(self):
+        import sharpen
+        r = sharpen.RENDERER
+        if not r:
+            self.gpu_action.setText("Live picture drawn by: (switch Anime4K on to see)")
+        else:
+            cpu = any(x in r.lower() for x in ("llvmpipe", "software", "gdi generic", "warp"))
+            self.gpu_action.setText(f"Live picture drawn by: {r}" + ("  - the CPU (no GPU driver!)" if cpu else ""))
+
+    def make_4k(self, engine: str):
+        import upscale
+        if engine == "fast" and not upscale.placebo_ffmpeg():
+            self.show_toast("A Fast 4K copy needs the full ffmpeg: winget install Gyan.FFmpeg", ms=5000)
+            return
+        if "4K" in self.path.parent.name:
+            self.show_toast("This is a 4K copy already.", ms=2500)
+            return
+        upscale.jobs(self.settings, self.save_settings).add(str(self.path), engine,
+                                                             self.settings.get("player_anime4k") or "balanced")
+        self.show_toast(f"4K copy ({'Fast' if engine == 'fast' else 'Best'}) in the list - progress at the bottom of "
+                        "the main window. It goes on in the background while you watch.", ms=5000)
 
     def open_upscale_info(self):
         import upscale_dialog
@@ -1860,7 +2062,7 @@ class PlayerWindow(QWidget):
         except ImportError as e:
             self.show_toast(f"Sharpen picture is not available: {e}", ms=4000)
             return
-        anime = (level or self._a4k_level) if self._picture == "anime4k" else ""
+        anime = (level or self._a4k_now or self._a4k_level) if self._picture == "anime4k" else ""
         self.sharp = sharpen.SharpenItem(anime=anime)
         self.sharp.setZValue(1)
         self.scene.addItem(self.sharp)
@@ -1918,32 +2120,44 @@ class PlayerWindow(QWidget):
             return
         playing = self.player.playbackState() == QMediaPlayer.PlayingState
         last = getattr(s, "_seen", None)
-        s._seen = (s.received, s.shown, playing)
+        now = time.monotonic()
+        pos = self.player.position()
+        s._seen = (s.received, s.shown, playing, now, pos)
         if last is None or not playing or not last[2]:
             QTimer.singleShot(3000, self._sharpen_check)   # judge it over 3 s of playing
             return
+        # Not a fair test (the picture isn't drawn / a burst of frames): minimized, a seek or jump, a resize or
+        # full-screen switch just now. These used to look "too slow" and stepped the picture down to normal.
+        el = (now - last[3]) * 1000
+        unfair = (self.isMinimized() or not self.isVisible() or abs((pos - last[4]) - el) > 1200
+                  or now - getattr(self, "_resized_at", 0.0) < 4)
         got, shown = s.received - last[0], s.shown - last[1]
-        if got >= 24 and shown < got * sharpen.MIN_SHOWN:
+        slow_now = not unfair and got >= 24 and shown < got * sharpen.MIN_SHOWN
+        s._slow = (getattr(s, "_slow", 0) + 1) if slow_now else 0
+        if s._slow >= 3:     # slow for ~9 s in a row: really too heavy for this GPU at this size
             slow = f"{self.picture_name()} is too slow for this video here ({shown} of {got} frames shown)"
-            self._sharpen_off(quiet=True)
             levels = list(anime4k.MODES)
             if s.anime and levels.index(s.anime) > 0:
                 lower = levels[levels.index(s.anime) - 1]
+                self._sharpen_off(quiet=True)
                 self._sharpen_on(quiet=True, level=lower)
+                self._a4k_now = lower       # the next episode (same window state) starts at this level
                 self.show_toast(f"{slow} - using {anime4k.MODE_NAMES[lower]}.", ms=5000)
-            elif s.anime and self.video.nativeSize().height() <= self._limit("sharpen"):
+                return
+            if s.anime and self.video.nativeSize().height() <= self._limit("sharpen"):
+                self._sharpen_off(quiet=True)          # small video: the light Sharpen shader still helps
                 self._picture = "sharpen"
                 self._sharpen_on(quiet=True)
                 self._picture = "anime4k"
                 self.show_toast(f"{slow} - using Sharpen instead.", ms=5000)
-            else:
-                self.show_toast(f"{slow} - normal picture.", ms=5000)
-            return
+                return
+            s._slow = 0      # already the lightest level: keep it on (some dropped frames beat no upscaling)
         QTimer.singleShot(3000, self._sharpen_check)
 
     def closeEvent(self, ev):
         self._pip_timer.stop()
         self._cd_timer.stop()
+        self._stats_timer.stop()
         self.thumbs.close()
         if self.booster is not None and self.booster.active:
             self.booster.off()

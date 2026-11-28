@@ -81,14 +81,60 @@ def esrgan_exe() -> str | None:
     return None
 
 
-def video_encoder(ffmpeg: str) -> list[str]:
-    """The GPU's HEVC encoder if it works here, else x264 (tested once with a tiny clip)."""
-    key = "enc:" + ffmpeg
+def gpus() -> list[dict]:
+    """Vulkan graphics chips as ffmpeg sees them: [{index, name, kind: "discrete" / "integrated" / ...}].
+    Same order as Real-ESRGAN's -g numbers (both list them from Vulkan)."""
+    if "gpus" in _cache:
+        return _cache["gpus"]
+    found: list[dict] = []
+    ff = placebo_ffmpeg()
+    if ff:
+        import re
+        try:
+            r = _run([ff, "-hide_banner", "-v", "verbose", "-init_hw_device", "vulkan", "-f", "lavfi", "-i",
+                      "nullsrc=s=16x16:d=0.04", "-f", "null", "-"], 30)
+            for line in r.stderr.decode("utf-8", "replace").splitlines():
+                m = re.search(r"\]\s+(\d+): (.+?) \((discrete|integrated|virtual|cpu|other)\)", line)
+                if m and "selected" not in line:
+                    found.append({"index": int(m.group(1)), "name": m.group(2).strip(), "kind": m.group(3)})
+        except (OSError, subprocess.SubprocessError):
+            pass
+    _cache["gpus"] = found
+    return found
+
+
+def chosen_gpu(settings: dict | None = None) -> dict | None:
+    """The graphics chip 4K files are made on: the one picked in the 4K window, else a separate graphics card
+    (discrete) before the one built into the processor (integrated). None = no Vulkan GPU found."""
+    gs = gpus()
+    want = (settings or {}).get("upscale_gpu")
+    pick = next((g for g in gs if g["name"] == want), None)
+    if pick is None:
+        order = {"discrete": 0, "integrated": 1, "virtual": 2, "other": 3, "cpu": 4}
+        pick = min(gs, key=lambda g: (order.get(g["kind"], 5), g["index"])) if gs else None
+    return pick
+
+
+def gpu_text(g: dict | None) -> str:
+    if not g:
+        return "no Vulkan graphics chip found - 4K files can't be made here"
+    kind = {"discrete": "graphics card", "integrated": "graphics built into the processor"}.get(g["kind"], g["kind"])
+    return f"{g['name']} ({kind})" + (" - runs on the CPU, very slow" if g["kind"] == "cpu" else "")
+
+
+def video_encoder(ffmpeg: str, gpu: dict | None = None) -> list[str]:
+    """The GPU's HEVC encoder if it works here (the chosen chip's maker first), else x264 (tested once with a
+    tiny clip)."""
+    name = ((gpu or {}).get("name") or "").lower()
+    key = "enc:" + ffmpeg + ":" + name
     if key in _cache:
         return _cache[key]
     tries = [["-c:v", "hevc_qsv", "-global_quality", "22", "-preset", "medium"],
              ["-c:v", "hevc_nvenc", "-cq", "22", "-preset", "p5"],
              ["-c:v", "hevc_amf", "-quality", "quality", "-rc", "cqp", "-qp_i", "22", "-qp_p", "22"]]
+    first = 1 if ("nvidia" in name or "geforce" in name or "rtx" in name) else \
+        2 if ("amd" in name or "radeon" in name) else 0
+    tries.insert(0, tries.pop(first))
     pick = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "19"]
     for t in tries:
         try:
@@ -378,8 +424,12 @@ class Jobs(QObject):
         out = Path(j["out"])
         out.parent.mkdir(parents=True, exist_ok=True)
         part = Path(str(out) + ".part.mkv")
-        enc = video_encoder(ff)
-        cmd = [ff, "-y", "-hide_banner", "-nostats", "-init_hw_device", "vulkan", "-i", j["src"],
+        gpu = chosen_gpu(self.settings)
+        j["gpu"] = gpu_text(gpu)
+        enc = video_encoder(ff, gpu)
+        dev = "vulkan" + (f"=vk:{gpu['index']}" if gpu else "")
+        cmd = [ff, "-y", "-hide_banner", "-nostats", "-init_hw_device", dev, "-filter_hw_device", "vk",
+               "-i", j["src"],
                "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?", "-map", "0:t?",
                "-vf", f"libplacebo=w={w}:h={h}:custom_shader_path=anime4k.glsl:format=nv12",
                *enc, *self._streams(info), "-progress", "pipe:1", str(part)]
@@ -420,7 +470,10 @@ class Jobs(QObject):
         n_chunks = (total + per - 1) // per
         work = self.work / j["id"]
         work.mkdir(parents=True, exist_ok=True)
-        enc = video_encoder(ff)
+        gpu = chosen_gpu(self.settings)
+        j["gpu"] = gpu_text(gpu)
+        enc = video_encoder(ff, gpu)
+        ff_enc = ff
         j.update(total=total, h=info["h"])
         done_frames = sum(min(per, total - i * per) for i in range(n_chunks) if (work / f"seg_{i:05d}.mkv").exists())
         j["done"] = done_frames
@@ -441,7 +494,8 @@ class Jobs(QObject):
                                     "-frames:v", str(count), "-fps_mode", "passthrough", str(fin / "%06d.png")]),
                        "ffmpeg (frames)")
             p = self._popen([exe, "-i", str(fin), "-o", str(fout), "-n", "realesr-animevideov3", "-s", str(scale),
-                             "-f", "png"], cwd=str(Path(exe).parent), low=True)
+                             "-f", "png", *(["-g", str(gpu["index"])] if gpu else [])],
+                            cwd=str(Path(exe).parent), low=True)
             watch = threading.Event()
 
             def count_out(base=j["done"]):
@@ -461,7 +515,7 @@ class Jobs(QObject):
                 watch.set()
             scale_vf = [] if info["h"] * scale == h else ["-vf", f"scale={w}:{h}:flags=lanczos"]
             tmp = seg.with_suffix(".tmp.mkv")
-            self._wait(self._popen([ff, "-v", "error", "-y", "-framerate", str(fps), "-start_number", "1",
+            self._wait(self._popen([ff_enc, "-v", "error", "-y", "-framerate", str(fps), "-start_number", "1",
                                     "-i", str(fout / "%06d.png"), *scale_vf, "-pix_fmt", "nv12", *enc,
                                     str(tmp)]), "ffmpeg (encode piece)")
             os.replace(tmp, seg)

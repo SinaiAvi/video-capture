@@ -1,8 +1,10 @@
 """Auto-download page (sidebar): see and change everything auto-download does.
 
   status      schedule (from Settings), paused or not, whether Chrome's extension is answering
-  In Chrome   episode pages being tried right now (minimized / small window, how long)
-  Line        episodes waiting (asked for by hand / whole seasons): remove, move to the top, add a page
+  In Chrome   episode pages being tried right now (minimized / small window, how long): Stop one / everything
+  Downloading aniplus downloads not finished yet: Pause / Resume / Cancel (pieces deleted, not fetched again)
+  Line        episodes waiting (asked for by hand / whole seasons): remove (several at once), move to the top,
+              add a page
   Shows       shows on auto-download (their next episodes are fetched by themselves): add, remove
   Recent      what happened: started downloads (server, quality) and failures (why)
 """
@@ -48,6 +50,9 @@ class AutoPage(QWidget):
         card.addWidget(self.status)
         row = QHBoxLayout()
         self.pause_btn = self._btn(row, "Pause", self._toggle_pause)
+        self._btn(row, "Stop everything", self._stop_all,
+                  "Empty the line, close the pages being tried in Chrome and pause auto-download. Downloads "
+                  "already running go on (cancel them below).")
         self.run_btn = self._btn(row, "Run now", self._run_now,
                                  "Fetch the next episodes of the auto shows now, whatever the schedule (for an hour)")
         self._btn(row, "Settings…", self.w.open_settings, "Schedule hours, how many episodes ahead, how many at once")
@@ -55,7 +60,22 @@ class AutoPage(QWidget):
         card.addLayout(row)
 
         self.chrome = self._section(v, "In Chrome now", ["Episode", "Window", "For"])
+        crow = QHBoxLayout()
+        self._btn(crow, "Stop this one", self._stop_one, "Close its page in Chrome; nothing is downloaded from it")
+        crow.addStretch()
+        v.addLayout(crow)
+        self.dls = self._section(v, "Downloading", ["Episode", "State", "Progress"])
+        self.dls.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        drow = QHBoxLayout()
+        self._btn(drow, "Pause", lambda: self._dl_action("pause"), "Downloaded pieces are kept")
+        self._btn(drow, "Resume", lambda: self._dl_action("resume"))
+        self._btn(drow, "Cancel download", lambda: self._dl_action("cancel"),
+                  "Stop it, delete its pieces and don't fetch that episode again by itself")
+        self._btn(drow, "Cancel all", lambda: self._dl_action("cancel_all"))
+        drow.addStretch()
+        v.addLayout(drow)
         self.line = self._section(v, "Waiting in line", ["Episode page", "Tries"])
+        self.line.setSelectionMode(QAbstractItemView.ExtendedSelection)
         lrow = QHBoxLayout()
         self._btn(lrow, "Add an episode page…", self._add_page, "Paste an aniplus episode address")
         self._btn(lrow, "Move to the top", lambda: self._line_action("top"))
@@ -111,8 +131,11 @@ class AutoPage(QWidget):
         tree.setSelectionMode(QAbstractItemView.SingleSelection)
         tree.setMinimumHeight(110)
         tree.setMaximumHeight(260)
-        tree.header().setStretchLastSection(True)
-        tree.setColumnWidth(0, 420)
+        from PySide6.QtWidgets import QHeaderView
+        tree.header().setStretchLastSection(False)
+        tree.header().setSectionResizeMode(QHeaderView.ResizeToContents)
+        tree.header().setSectionResizeMode(0, QHeaderView.Stretch)   # the name fits the window's width
+        tree.setTextElideMode(Qt.ElideMiddle)
         v.addWidget(tree)
         return tree
 
@@ -154,8 +177,16 @@ class AutoPage(QWidget):
                             + "".join("<br>" + x for x in extra))
         self.pause_btn.setText("Resume" if auto.paused() else "Pause")
 
+        cj = sorted(auto.jobs.values(), key=lambda j: j["start"])
         self._fill(self.chrome, [[j["label"], "small window" if j.get("visible") else "minimized",
-                                  _ago(j["start"])] for j in sorted(auto.jobs.values(), key=lambda j: j["start"])])
+                                  _ago(j["start"])] for j in cj], data=[j["id"] for j in cj])
+        import os
+        dls = auto.downloads()
+        st_name = {"queued": "waiting", "downloading": "downloading", "paused": "paused", "failed": "failed"}
+        self._fill(self.dls, [[os.path.basename((it.get("job") or {}).get("output") or "") or
+                               it.get("pageTitle") or it.get("pageUrl", ""),
+                               st_name.get(it.get("job_state"), it.get("job_state") or ""),
+                               it.get("status") or ""] for it in dls], data=[it["id"] for it in dls])
         self._fill(self.line, [[(w[1] + "  ·  " if w[1] else "") + w[0], str(w[3] if len(w) > 3 else 0)]
                                for w in auto.waiting])
         lib = self.w.lib
@@ -176,6 +207,10 @@ class AutoPage(QWidget):
 
     def _fill(self, tree, rows, data=None):
         keep = tree.currentIndex().row()
+        chosen = {it.data(0, Qt.UserRole) for it in tree.selectedItems()} if data is not None else set()
+        many = tree.selectionMode() == QAbstractItemView.ExtendedSelection
+        if many and data is None:
+            chosen = {tree.indexOfTopLevelItem(it) for it in tree.selectedItems()}
         tree.clear()
         for k, r in enumerate(rows):
             it = QTreeWidgetItem(r)
@@ -188,6 +223,15 @@ class AutoPage(QWidget):
             it = QTreeWidgetItem(["—"])
             it.setFlags(Qt.NoItemFlags)
             tree.addTopLevelItem(it)
+        elif many and chosen:      # several picked: keep them picked across the 2 s refresh
+            for k in range(tree.topLevelItemCount()):
+                it = tree.topLevelItem(k)
+                if (it.data(0, Qt.UserRole) if data is not None else k) in chosen:
+                    it.setSelected(True)
+        elif data is not None and chosen:
+            for k in range(tree.topLevelItemCount()):
+                if tree.topLevelItem(k).data(0, Qt.UserRole) in chosen:
+                    tree.setCurrentItem(tree.topLevelItem(k))
         elif 0 <= keep < len(rows):
             tree.setCurrentItem(tree.topLevelItem(keep))
 
@@ -201,14 +245,64 @@ class AutoPage(QWidget):
         self.refresh()
 
     def _line_action(self, what):
-        k = self.line.currentIndex().row()
-        if k < 0 or k >= len(self.w.auto.waiting):
+        rows = sorted({self.line.indexOfTopLevelItem(it) for it in self.line.selectedItems()}, reverse=True)
+        rows = [k for k in rows if 0 <= k < len(self.w.auto.waiting)]
+        if not rows:
             return
-        (self.w.auto.move_waiting if what == "top" else self.w.auto.remove_waiting)(k)
+        if what == "top":
+            for n, k in enumerate(sorted(rows)):
+                self.w.auto.move_waiting(k, n)
+        else:
+            for k in rows:          # from the end, so the numbers of the others don't change
+                self.w.auto.remove_waiting(k)
+            self.w.status(f"{len(rows)} removed from the line.")
+        self.line.clearSelection()
+        self.refresh()
+
+    def _stop_one(self):
+        it = self.chrome.currentItem()
+        jid = it.data(0, Qt.UserRole) if it else None
+        if jid:
+            self.w.auto.stop_job(jid)
+            self.w.status("Stopped - its page in Chrome closes within 30 s, nothing is downloaded from it.")
+            self.refresh()
+
+    def _stop_all(self):
+        n = len(self.w.auto.waiting) + len(self.w.auto.jobs)
+        self.w.auto.stop_all()
+        self.w.status(f"Auto-download stopped and paused ({n} episodes dropped). Press Resume to go on.")
+        self.refresh()
+
+    def _dl_action(self, what):
+        auto, m = self.w.auto, self.w.m
+        dls = auto.downloads()
+        if what == "cancel_all":
+            pick = dls
+        else:
+            ids = {it.data(0, Qt.UserRole) for it in self.dls.selectedItems()}
+            pick = [it for it in dls if it["id"] in ids]
+        if not pick:
+            self.w.status("Pick a download in the list first.")
+            return
+        if what == "pause":
+            m.stop(pick)
+        elif what == "resume":
+            m.resume(pick)
+        else:
+            if what == "cancel_all" or len(pick) > 1:
+                from PySide6.QtWidgets import QMessageBox
+                if QMessageBox.question(self, "Cancel downloads", f"Cancel {len(pick)} downloads and delete what "
+                                        "they downloaded so far?") != QMessageBox.Yes:
+                    return
+            for it in pick:
+                auto.cancel_download(it)
+            self.w.status(f"{len(pick)} download(s) cancelled - those episodes aren't fetched again by themselves.")
         self.refresh()
 
     def _clear_line(self):
+        n = len(self.w.auto.waiting)
         self.w.auto.waiting.clear()
+        self.w.status(f"Line emptied ({n} episodes).")
         self.refresh()
 
     def _add_page(self):

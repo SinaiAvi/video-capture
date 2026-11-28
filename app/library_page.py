@@ -107,8 +107,10 @@ class LibraryPage(QWidget):
         self.unmatched_layout.setContentsMargins(14, 10, 14, 10)
         v.addWidget(self.unmatched_box)
 
-        # filters + row actions
-        bar = QHBoxLayout()
+        # filters + row actions (wrap to a second line in a narrow window)
+        from flow_layout import FlowLayout
+        bar_w = QWidget()
+        bar = FlowLayout(bar_w, spacing=6)
         self.filter_group = QButtonGroup(self)
         self.filter_buttons = {}
         for key, label in FILTERS:
@@ -127,7 +129,7 @@ class LibraryPage(QWidget):
         self.search.setFixedWidth(170)
         self.search.textChanged.connect(lambda _: self.refresh())
         bar.addWidget(self.search)
-        v.addLayout(bar)
+        v.addWidget(bar_w)
 
         # folder bar (only in "On this PC")
         self.folder_bar = QWidget()
@@ -145,8 +147,8 @@ class LibraryPage(QWidget):
         v.addWidget(self.folder_bar)
         self.folder_bar.hide()
 
-        actions = QHBoxLayout()
-        actions.setSpacing(2)
+        actions_w = QWidget()
+        actions = FlowLayout(actions_w, spacing=2)
         self.action_buttons = {}
         for key, label, ic, tip in ACTIONS:
             b = QToolButton()
@@ -174,7 +176,7 @@ class LibraryPage(QWidget):
             b.icon_name = ic
             actions.addWidget(b)
             self.fold_buttons[key] = b
-        v.addLayout(actions)
+        v.addWidget(actions_w)
 
         self.tree = QTreeWidget()
         self.tree.setColumnCount(5)
@@ -924,6 +926,14 @@ class LibraryPage(QWidget):
                 menu.addSeparator()
                 menu.addAction(theme.icon("clear", self.w.colors["text"], 16), "Remove from list…\tDel",
                                self.remove_selected)
+        if view != "anilist" and self.filter == "LOCAL":
+            sel = self.current_local()
+            if sel:
+                import upscale_menu
+                files = [sel["file"]] if "file" in sel else sel["files"]
+                f0 = files[0]
+                mid, ep = (self.w.lib.file_episode(f0["path"]) or (None, None)) if len(files) == 1 else (None, None)
+                upscale_menu.add_actions(menu, self, [f["path"] for f in files], self.w, mid, ep)
         if menu.isEmpty():
             return
         menu.exec(self.tree.viewport().mapToGlobal(pos))

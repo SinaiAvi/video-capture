@@ -300,7 +300,10 @@ class PhoneLink:
         media = lib.media_for(mid)
         if body.get("season"):
             total = media.get("episodes") or ((media.get("nextAiringEpisode") or {}).get("episode") or 1) - 1
-            eps = list(range(1, min(int(total or 0), 500) + 1))
+            seen = (getattr(lib, "entries", {}).get(mid) or {}).get("progress") or 0   # watched ones aren't fetched again
+            eps = list(range(seen + 1, min(int(total or 0), 500) + 1))
+            if not eps and total:
+                return {"ok": True, "message": f"Every episode out is watched already (up to {seen})."}
         else:
             eps = sorted({int(e) for e in body.get("episodes") or [] if isinstance(e, int) and 0 < e < 5000})
         if not eps:

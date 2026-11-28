@@ -180,13 +180,42 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
      fast (Restore S + Upscale S), balanced (M + M + S), high (VL + VL + M). Output matches ffmpeg's libplacebo
      run of the same files (avg diff 0.15/255, tested). Measured full screen 2880×1800 on the Arc 140T, 1080p
      episode: fast/balanced 24/24 fps (balanced ~19 ms GPU), high drops frames. The player judges every 3 s
-     while playing: < 90 % of decoded frames shown (`SharpenItem.received/shown`) → one level lower → Sharpen
-     (if < 1000 px) → normal, with a toast; the saved choice stays (it's per video).
+     while playing: < 90 % of decoded frames shown (`SharpenItem.received/shown`) **3 times in a row (~9 s)**
+     → one level lower → Sharpen (if < 1000 px); at the lightest level it STAYS ON (2026-11-28: the user saw it
+     "go back to normal after some time" - short hiccups / seeks / minimizing / resizing used to count as slow
+     and stepped it down to normal). Not judged: minimized / hidden, a position jump (seek) or < 4 s after a
+     resize / full-screen switch. The level that ran well is handed to the next episode (`_a4k_now`).
+     `sharpen.RENDERER` = GL_RENDERER (Picture menu shows "Live picture drawn by: …"; llvmpipe/WARP = CPU).
+   - **Next episode = same window state** (2026-11-28): `next_episode` → `window_state()` (geometry, full
+     screen, maximized, mini player, on top, Anime4K level) → `on_next(state)` → `gui.play_file(..., like=state)`
+     → `PlayerWindow.take_state` (`enter_fullscreen`): full screen stays full screen. The Skip / "Next episode ▶"
+     button in full screen sits at a fixed height above where the bar appears (it used to jump with the bar).
+   - **Upscaling stats** (I, or Picture menu): panel top-left - picture mode (and the level you chose if the
+     GPU stepped down), video → drawn size (×scale), frames upscaled last 10 s / since on (shown of decoded),
+     GPU ms per frame vs the frame's budget, "drawn by" GL renderer. `stats_numbers()`; setting `player_stats`
+     keeps it on for the next episode.
+   - **Window sizes** (`window_fit.py`, app-wide event filter installed in `main.py`): every window at its first
+     show is cut to **2/3** of the screen's free area (user, 2026-11-28) and centred, twice (again after the first
+     resize, when wrapping bars / compact banners have made the contents smaller); only an explicit minimum is
+     lowered, never the contents' own. Contents fit any size: button rows use `flow_layout.FlowLayout` (wrap to
+     more lines: Library filters + actions, the player's control bar - `_bar_h()` = its height at this width -,
+     the show page buttons), name columns stretch (show page episodes, Auto page lists), the show page has a
+     compact banner below 640 px high, main window minimum 560×380 (it was 1263 px wide because of the Library
+     action row and the player's bar was 1263 too). Windows frame gets resize border + min/max
+     buttons (also dialogs). Skips message boxes, frameless (mini player), full screen / maximized, property
+     `vc_no_fit` (the next-episode player). Test `tests/test_windows.py`.
    - Screenshots: Windows screen capture (`grabWindow`, PrintWindow) can't see the GL picture (shows what's
      behind / black) - set `sharp.want_grab = True` and read `sharp.grabbed` (re-draws into an FBO).
      Tests: `tests/test_player_extras.py`, `tests/test_upscale.py` (real screen, video without sound, volume 0).
-   - **4K files** (`upscale.py`, window `upscale_dialog.py` = "Better picture": More → Picture → Compare..., and
-     a show page episode's right-click "Better picture / make a 4K copy..."): three cards (live / fast file /
+   - **4K files** (`upscale.py`, window `upscale_dialog.py` = "Better picture": More → Picture → Compare...).
+     One-click (2026-11-28, `upscale_menu.py`): "Make a 4K copy - Fast / Best" in the right-click menus of show
+     page episodes (also "4K copies of all N downloaded episodes of this season"), Library → On this PC (a file or
+     a whole show), Downloads → Finished, and the player's Picture menu. Progress: `upscale_bar.py` at the
+     bottom of the main window (hidden when none; Pause / Go on, Cancel, "All 4K files…"). GPU: `upscale.gpus()`
+     (ffmpeg -v verbose Vulkan "GPU listing"), `chosen_gpu` = setting `upscale_gpu` (picker in the Better
+     picture window) else discrete before integrated; ffmpeg `-init_hw_device vulkan=vk:<n> -filter_hw_device vk`,
+     Real-ESRGAN `-g <n>`, encoder of that maker first (NVIDIA → nvenc). Here: only the Arc 140T (integrated).
+     The window: three cards (live / fast file /
      best file) with this video's wait, disk, where it works; "See the difference" makes one frame three ways
      at 4K (bicubic / Anime4K via libplacebo / Real-ESRGAN) and shows the same crop 1:1; a job list (progress,
      fps, time left, pause / go on / cancel, open, play). Jobs in `<data>/upscale_jobs.json`, one at a time in a
@@ -235,6 +264,16 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
      App ranks with `servers.py` (measures real bitrate) and queues the best with `start_now` - no window
      (`ask_download` skips pages `auto.owns`). Failures retried after 20 min, max 3/day. Show page episode
      right-click "Download automatically" and `POST /auto-try {pageUrl}` start one now. Test: `test_auto.py`.
+   **Stopping / cancelling (2026-11-28, Auto-download page):** "Stop everything" (empties the line, closes the
+     pages in Chrome, pauses), "Stop this one" (In Chrome now), a **Downloading** section (aniplus downloads not
+     finished: Pause / Resume / Cancel download / Cancel all = stop + remove + delete pieces), line rows can be
+     multi-selected. Stopped / cancelled episodes go to setting `auto_skip` ("mid:ep") so auto shows don't fetch
+     them again; asking for one again by hand clears it. App → extension: `/auto-next` also returns
+     `cancel: [job ids]` (`CaptureServer.cancel_auto`), `background.js cancelAuto` closes those windows
+     (extension 1.8.4). Captures of a stopped page open no download window for 10 min (`owns`).
+     **Whole season = from your progress on** (show page "Download the whole season automatically" and the
+     phone's `season: true`): episodes ≤ AniList progress are skipped (the user had Re:Zero S2 Part 2 watched to
+     9 and it fetched all 12); a watched one can still be fetched alone (right-click it).
    **Auto-download smarts (2026-11-25):**
    - Expired links: `_blocks(item)` - a paused / queued (not running) download whose capture `time` is > 30 min old
      (`STALE`) no longer blocks its episode (`_has_download`, `candidates`); the page is opened again, a fresh

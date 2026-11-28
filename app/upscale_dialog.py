@@ -108,6 +108,25 @@ class UpscaleDialog(QDialog):
         for card in CARDS:
             grid.addWidget(self._card(card), 1)
         root.addLayout(grid)
+        gl = QHBoxLayout()
+        gl.addWidget(QLabel("4K files are made on:"))
+        self.gpu_box = QComboBox()
+        gs = upscale.gpus()
+        cur = upscale.chosen_gpu(self.settings)
+        for g in gs:
+            self.gpu_box.addItem(upscale.gpu_text(g), g["name"])
+        if not gs:
+            self.gpu_box.addItem(upscale.gpu_text(None), "")
+        if cur:
+            self.gpu_box.setCurrentIndex(max(0, self.gpu_box.findData(cur["name"])))
+        self.gpu_box.setEnabled(len(gs) > 1)
+        self.gpu_box.setToolTip("The graphics chip (GPU) that runs Anime4K / Real-ESRGAN - never the CPU. With a "
+                                "separate graphics card it is picked first. The live player uses the chip Windows "
+                                "gives it (Settings → System → Display → Graphics).")
+        self.gpu_box.currentIndexChanged.connect(self._gpu_chosen)
+        gl.addWidget(self.gpu_box)
+        gl.addStretch(1)
+        root.addLayout(gl)
         root.addWidget(_label("Times are for this PC and get exact after its first 4K file. A 4K file only adds detail on a screen or TV bigger than "
                               "the video - on this laptop's screen live Anime4K looks the same.", "muted"))
 
@@ -197,6 +216,10 @@ class UpscaleDialog(QDialog):
         self._refresh_jobs()
         self.prev_dir = Path(tempfile.gettempdir()) / "VideoCapture-upscale-preview"
         self.resize(1240, 900)
+
+    def _gpu_chosen(self, _i: int):
+        self.settings["upscale_gpu"] = self.gpu_box.currentData() or ""
+        self.save_settings()
 
     # ------------------------------------------------------------------ cards
     def _values(self, key: str) -> dict:

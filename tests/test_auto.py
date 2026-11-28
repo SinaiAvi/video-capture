@@ -34,6 +34,11 @@ class Server:
     def offer_auto(self, job):
         self.offered.append(job)
 
+    cancelled = []
+
+    def cancel_auto(self, jid):
+        self.cancelled.append(jid)
+
 
 class M:
     items, settings, server, queued = [], {"schedule_enabled": False}, Server(), []
@@ -41,6 +46,9 @@ class M:
     active = {}
 
     keys = {}
+
+    def save_settings(self):
+        pass
 
     def key_lookup(self, url):
         return {"keyHex": self.keys.get(url), "headers": {}}
@@ -294,4 +302,33 @@ check("... with a warning", "Auto-download skipped" in w.msgs[-1] and auto.care.
 w.m.settings["min_free_gb"] = 1
 auto.tick()
 check("enough space: fetching again", len(Server.offered) > n and not auto.care.low)
+
+print("\n--- stopping by hand")
+w.m.settings.update(schedule_enabled=False, auto_paused=False)
+auto.tick()
+jid = next(iter(auto.jobs), None)
+jl = auto.jobs.get(jid) or {}
+auto.stop_job(jid)
+check("Stop this one: off the list, the extension is told to close its page",
+      jid not in auto.jobs and Server.cancelled[-1] == jid, str(Server.cancelled))
+check("... and that episode isn't fetched again by itself", (7, jl.get("ep")) not in auto.candidates()
+      and f"7:{jl.get('ep')}" in auto.skipped(), str(auto.candidates()))
+check("... late captures of the stopped page open no download window", auto.owns({"pageUrl": jl.get("url")}))
+auto.try_now(jl["url"], "again")
+check("asking for it again by hand takes it off the skip list", f"7:{jl.get('ep')}" not in auto.skipped())
+auto.waiting[:] = [("https://aniplus.co/episode/9101", "x", False, 0)]
+auto.stop_all()
+check("Stop everything: line empty, nothing in the browser, paused",
+      not auto.waiting and not auto.jobs and auto.paused())
+item = {"id": "dl1", "pageUrl": "https://aniplus.co/episode/9008", "job_state": "paused",
+        "job": {"output": str(DIR / "Rock S01E08.mkv")}}
+lib.episode_ids["9008"] = [7, 8]
+removed = []
+w.m.items = [item]
+w.m.remove = lambda items, delete_pieces=False: removed.append((items, delete_pieces)) or w.m.items.clear()
+check("downloads list for the Auto page", auto.downloads() == [item])
+auto.cancel_download(item)
+check("Cancel download: removed with its pieces deleted, episode skipped",
+      removed and removed[0][1] is True and "7:8" in auto.skipped() and not auto.downloads(), str(removed))
+auto.set_paused(False)
 finish()

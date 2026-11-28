@@ -157,8 +157,8 @@ class MainWindow(QMainWindow):
     def __init__(self, port: int | None = None, **manager_kwargs):
         super().__init__()
         self.setWindowTitle("Video Capture")
-        self.resize(1280, 720)
-        self.setMinimumSize(980, 560)
+        self.resize(1280, 720)            # (window_fit cuts it to 2/3 of the screen)
+        self.setMinimumSize(560, 380)     # button rows wrap, lists scroll: it can be made small
         self.rows: dict[str, tuple[str, QTreeWidgetItem]] = {}  # item id -> (page, row)
         self.groups: dict[tuple[str, str], QTreeWidgetItem] = {}
         self.dialogs: list[DownloadDialog] = []
@@ -368,6 +368,9 @@ class MainWindow(QMainWindow):
         self.stats_page = StatsPage(self)
         self.stack.addWidget(self.stats_page)  # index len(PAGES) + 3
         cv.addWidget(self.stack)
+        from upscale_bar import UpscaleBar
+        self.upscale_bar = UpscaleBar(self)   # 4K copies being made (hidden when none)
+        cv.addWidget(self.upscale_bar)
         self.footer = QLabel()
         self.footer.setObjectName("muted")
         cv.addWidget(self.footer)
@@ -734,7 +737,7 @@ class MainWindow(QMainWindow):
             self.notify("Anime Tracker", text, False)
 
     def play_file(self, path: str, media_id: int | None = None, episode: int | None = None,
-                  page_url: str = "", page_title: str = ""):
+                  page_url: str = "", page_title: str = "", like: dict | None = None):
         """Open the built-in player. Near the end the episode is marked watched on AniList."""
         from library import ppath
         path = ppath(path)   # one spelling per file: positions saved from any page are found from any page
@@ -769,11 +772,11 @@ class MainWindow(QMainWindow):
             elif dur and pos >= dur * 0.95:
                 lib.resume.pop(path, None)   # (a jump back to the start keeps the old spot until 30 s)
 
-        def next_ep():
+        def next_ep(state=None):
             dl = lib.downloaded(self.m.items).get(media_id, {})
             later = sorted(x for x in dl if x > (episode or 0))
             if later:
-                self.play_file(dl[later[0]], media_id, later[0])
+                self.play_file(dl[later[0]], media_id, later[0], like=state)
             else:
                 self.status("No later episode downloaded - use Watch next in Library to open it on aniplus.")
 
@@ -795,7 +798,7 @@ class MainWindow(QMainWindow):
         if not media_id:  # a file on this PC: the next episode file next to it, if any
             from player_memory import next_episode_file
             nxt = next_episode_file(Path(path))
-            next_ep = (lambda: self.play_file(str(nxt))) if nxt else None
+            next_ep = (lambda state=None: self.play_file(str(nxt), like=state)) if nxt else None
         prog = lib.progress_of(path)   # built-in player or VLC & co., whichever stopped later
         start = 0.0 if prog.get("watched") else float(prog.get("pos") or 0)
         p = PlayerWindow(path, title, self.colors, start if start > 30 else 0.0, on_watched=watched,
@@ -803,7 +806,7 @@ class MainWindow(QMainWindow):
                          settings=self.m.settings, save_settings=self.m.save_settings, segments_loader=segments)
         self.players = [x for x in self.players if isValid(x)] + [p]
         p.destroyed.connect(lambda *_: lib.save())
-        p.show()
+        p.take_state(like)   # the next episode: in the same place / full screen as the one before
 
     def _update_header(self):
         o = self.m.overall()
@@ -880,6 +883,11 @@ class MainWindow(QMainWindow):
                         label, menu)
             a.triggered.connect(lambda _=False, k=key: self.do_action(k))
             menu.addAction(a)
+        if page == "finished":
+            import upscale_menu
+            outs = [it["job"]["output"] for it in self.selected() if it.get("job") and it["job"].get("output")
+                    and Path(it["job"]["output"]).exists()]
+            upscale_menu.add_actions(menu, self, outs, self)
         menu.exec(self.trees[page].viewport().mapToGlobal(pos))
 
     def do_action(self, key: str):

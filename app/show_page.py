@@ -43,7 +43,15 @@ class _Bus(QObject):
 
     def __init__(self):
         super().__init__()
-        self.call.connect(lambda fn, v: fn(v))
+        self.call.connect(self._run)
+
+    @staticmethod
+    def _run(fn, v):
+        try:
+            fn(v)
+        except RuntimeError as e:   # the window it was for was closed meanwhile (picture arrived late)
+            if "already deleted" not in str(e):
+                raise
 
 
 class Images:
@@ -150,6 +158,24 @@ class Banner(QWidget):
 class ShowWindow(QWidget):
     """window: the MainWindow (gives .lib, .m, .colors, .play_file(), .status(), .library_page)."""
 
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self._compact(self.height() < 640)
+
+    def _compact(self, on: bool):
+        """A low window: smaller banner and cover, so the episode list keeps most of the room."""
+        if getattr(self, "_is_compact", None) == on or not hasattr(self, "banner"):
+            return
+        self._is_compact = on
+        self.banner.setMinimumHeight(108 if on else 250)
+        self.cover.setFixedSize(*((64, 90) if on else (150, 212)))
+        self.layout().setContentsMargins(*((10, 8, 10, 8) if on else (18, 16, 18, 16)))
+        self.layout().setSpacing(6 if on else 12)
+        self.title.setStyleSheet("color: white; font-size: %dpx; font-weight: 700; background: transparent;"
+                                 % (19 if on else 26))
+        lay = self.banner.layout()
+        lay.setContentsMargins(*((14, 10, 14, 10) if on else (22, 22, 22, 18)))
+
     def __init__(self, window, media_id: int):
         super().__init__(None, Qt.Window)
         self.w, self.lib, self.c = window, window.lib, window.colors
@@ -188,6 +214,7 @@ class ShowWindow(QWidget):
         bl.setSpacing(20)
         self.cover = QLabel()
         self.cover.setFixedSize(150, 212)
+        self.cover.setScaledContents(True)   # smaller in a low window (_compact)
         self.cover.setStyleSheet("border-radius: 10px; background: rgba(255,255,255,0.08);")
         bl.addWidget(self.cover, 0, Qt.AlignBottom)
         col = QVBoxLayout()
@@ -208,8 +235,11 @@ class ShowWindow(QWidget):
         self.facts.setWordWrap(True)
         self.facts.setStyleSheet("color: rgba(255,255,255,0.92); font-size: 13px; background: transparent;")
         col.addWidget(self.facts)
-        btns = QHBoxLayout()
-        btns.setSpacing(8)
+        from flow_layout import FlowLayout
+        btns_w = QWidget()
+        btns_w.setAttribute(Qt.WA_TranslucentBackground, True)
+        btns_w.setStyleSheet("background: transparent;")
+        btns = FlowLayout(btns_w, spacing=8)     # wraps in a narrow window
         self.watch_btn = QPushButton("Watch next")
         self.watch_btn.setObjectName("primary")
         self.watch_btn.clicked.connect(self.watch_next)
@@ -233,10 +263,10 @@ class ShowWindow(QWidget):
                   self.anilist_btn):
             b.setCursor(Qt.PointingHandCursor)
             btns.addWidget(b)
-        btns.addStretch()
-        col.addLayout(btns)
+        col.addWidget(btns_w)
         bl.addLayout(col, 1)
         root.addWidget(self.banner)
+        self._is_compact = None
 
         # ---- tabs
         self.tabs = QTabWidget()
@@ -603,6 +633,10 @@ class ShowWindow(QWidget):
                     128, 72, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)) if not pm.isNull() else None)
         for k, wdt in enumerate((50, 520, 80, 120, 120)):
             self.episodes.setColumnWidth(k, wdt)
+        from PySide6.QtWidgets import QHeaderView
+        hdr = self.episodes.header()      # the title column takes the room the window has - no side scrolling
+        hdr.setStretchLastSection(False)
+        hdr.setSectionResizeMode(1, QHeaderView.Stretch)
 
     def _episode_activated(self, row, _col=0):
         mid, n = self.season_mid or self.mid, row.data(0, Qt.UserRole)
@@ -633,7 +667,12 @@ class ShowWindow(QWidget):
         dl = self._downloaded(mid)
         if n in dl:
             menu.addAction("Play downloaded file", lambda: self.w.play_file(dl[n], mid, n))
-            menu.addAction("Better picture / make a 4K copy...", lambda: self._upscale(dl[n]))
+            import upscale_menu
+            upscale_menu.add_actions(menu, self, [dl[n]], self.w, mid, n)
+        if len(dl) > 1:
+            import upscale_menu
+            sub = menu.addMenu(f"4K copies of all {len(dl)} downloaded episodes of this season")
+            upscale_menu.add_actions(sub, self, [dl[k] for k in sorted(dl)], self.w)
         menu.exec(self.episodes.viewport().mapToGlobal(pos))
 
     def _upscale(self, path: str):
@@ -642,17 +681,20 @@ class ShowWindow(QWidget):
                                      colors=self.w.colors).exec()
 
     def _auto_season(self, mid: int):
-        """Every episode that is out and not on this PC yet, into the auto-download line."""
+        """Every episode that is out, not on this PC yet and not watched yet (your AniList progress), into the
+        auto-download line. A watched one can still be fetched by itself (right-click it)."""
         dl = self._downloaded(mid)
         count = self.episodes.topLevelItemCount()
-        eps = [n for n in range(1, count + 1) if n not in dl and not self.lib.not_out(mid, n)]
+        seen = (self.lib.entries.get(mid) or {}).get("progress") or 0
+        eps = [n for n in range(seen + 1, count + 1) if n not in dl and not self.lib.not_out(mid, n)]
+        skipped = f" (episodes 1-{seen} skipped: already watched)" if seen else ""
         if not eps:
-            self.w.status("Every episode that is out is already on this PC.")
+            self.w.status("Every episode that is out is already on this PC or watched." + skipped)
             return
         for n in eps:
             self._auto_one(mid, n, quiet=True)
-        self.w.status(f"{len(eps)} episodes in the auto-download line - Chrome tries the free servers for each, "
-                      "in a minimized muted window, and the best one downloads by itself.")
+        self.w.status(f"{len(eps)} episodes in the auto-download line{skipped} - Chrome tries the free servers for "
+                      "each, in a minimized muted window, and the best one downloads by itself.")
 
     def _auto_one(self, mid: int, n: int, quiet: bool = False):
         def got(url, message):

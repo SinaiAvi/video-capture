@@ -259,7 +259,11 @@ async function checkAuto() {
     let job = null;
     try {
       const r = await fetch(APP_URL + "/auto-next");
-      if (r.ok) job = (await r.json()).job;
+      if (r.ok) {
+        const d = await r.json();
+        job = d.job;
+        if (d.cancel && d.cancel.length) await cancelAuto(d.cancel);
+      }
     } catch (e) { return; }   // app not running
     if (!job) return;
     if (/^https:\/\/(www\.)?aniplus\.co\/episode\/\d+/.test(job.url || "")) await openAuto(job);
@@ -289,6 +293,21 @@ async function openAuto(job) {
   for (const id of autoWindows) if (!tracked.has(id)) chrome.windows.remove(id).catch(() => {});
   await chrome.storage.local.set({ autoWindows: autoWindows.filter((id) => tracked.has(id)) });
 })();
+
+// pages stopped in the app (Auto-download page -> Stop): close their windows, no report back
+async function cancelAuto(ids) {
+  const t = await getAutoTabs();
+  const { autoWindows = [] } = await chrome.storage.local.get("autoWindows");
+  let wins = autoWindows;
+  for (const [tabId, job] of Object.entries(t)) {
+    if (!ids.includes(job.id)) continue;
+    delete t[tabId];
+    chrome.windows.remove(job.windowId).catch(() => {});
+    wins = wins.filter((id) => id !== job.windowId);
+  }
+  await setAutoTabs(t);
+  await chrome.storage.local.set({ autoWindows: wins });
+}
 
 async function finishAuto(tabId, result) {
   const t = await getAutoTabs();

@@ -449,9 +449,13 @@ print("\n--- real aniplus pages (needs internet; skipped when offline)")
 import aniplus as real_site  # noqa: E402
 try:
     real = real_site.parse_show(real_site.fetch("https://aniplus.co/anime/1528"), 1528)
-    check("real aniplus show page readable (Frieren S2 = AniList 182255, episodes, seasons)",
-          real["anilist_id"] == 182255 and len(real["episodes"]) >= 10 and real["seasons"].get(1) == 395,
-          f"{len(real['episodes'])} episodes")
+    check("real aniplus show page readable (Frieren S2 = AniList 182255, seasons)",
+          real["anilist_id"] == 182255 and real["seasons"].get(1) == 395, str(real["name"]))
+    # (Frieren S2's episodes were taken off aniplus in 11/2026 - the episode list is checked on Black Clover S2)
+    bc = real_site.parse_show(real_site.fetch("https://aniplus.co/anime/1874"), 1874)
+    check("real aniplus episode list read (Black Clover S2: 9+ episodes, exact /episode/ links)",
+          len(bc["episodes"]) >= 9 and all("/episode/" in u for u in bc["episodes"].values()),
+          f"{len(bc['episodes'])} episodes")
     s4 = real_site.parse_show(real_site.fetch("https://aniplus.co/anime/1723"), 1723)
     check("real Slime S4 page: no anilistId, but name, group and season 4 (what the name match uses)",
           s4["season"] == 4 and "Slime" in (s4["group"] or "") and s4["seasons"].get(1) == 495, str(s4["name"]))

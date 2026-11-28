@@ -120,7 +120,8 @@ class _Handler(BaseHTTPRequestHandler):
                 job = self.server.auto_jobs.pop(0)
             except IndexError:
                 job = None
-            return self._reply(200, {"job": job})
+            cancel, self.server.auto_cancel = self.server.auto_cancel, []   # pages you stopped: close them
+            return self._reply(200, {"job": job, "cancel": cancel})
         if self.path == "/hidden":
             # URLs the app decided are not worth showing (single-quality parts of a
             # master playlist, ads) so the extension popup can hide them too.
@@ -179,6 +180,7 @@ class CaptureServer:
         self._httpd.hidden = frozenset()
         self._httpd.auto_jobs = []
         self._httpd.auto_polled = 0.0
+        self._httpd.auto_cancel = []
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
 
     @property
@@ -189,6 +191,14 @@ class CaptureServer:
     def offer_auto(self, job: dict):
         """{id, url} for the extension to open (it polls /auto-next every 30 s; several can wait)."""
         self._httpd.auto_jobs.append(job)
+
+    def cancel_auto(self, job_id: str):
+        """Stop an auto-download page: not offered yet -> dropped; open in the browser -> the extension closes
+        its window at its next ask (within 30 s)."""
+        before = len(self._httpd.auto_jobs)
+        self._httpd.auto_jobs = [j for j in self._httpd.auto_jobs if j.get("id") != job_id]
+        if len(self._httpd.auto_jobs) == before:
+            self._httpd.auto_cancel = self._httpd.auto_cancel + [job_id]
 
     def set_hidden(self, urls):
         self._httpd.hidden = frozenset(urls)  # swapped atomically; read by handler threads

@@ -27,6 +27,7 @@ from PySide6.QtWidgets import QGraphicsObject
 BUDGET_MS = 14.0           # average CPU time per frame (copy + upload) above which Sharpen is not smooth
 MAX_SOURCE_HEIGHT = 1000   # 1080p and up are sharp already - Sharpen is offered for smaller videos
 ANIME4K_MAX_HEIGHT = 1100  # Anime4K: up to 1080p (it still helps 1080p on a bigger screen)
+RENDERER = ""            # GL_RENDERER of the player's OpenGL picture (set on first paint)
 MIN_SHOWN = 0.9            # fewer decoded frames than this reach the screen = too slow (judged over ~3 s)
 
 VERTEX = """
@@ -258,8 +259,14 @@ class SharpenItem(QGraphicsObject):
                 self.failed = "no OpenGL"
                 return
             f = ctx.functions()
-            if self.prog is None and not self._setup():
-                return
+            if self.prog is None:
+                global RENDERER
+                try:
+                    RENDERER = (f.glGetString(0x1F01) or "")   # GL_RENDERER: which graphics chip draws it
+                except Exception:  # noqa: BLE001
+                    pass
+                if not self._setup():
+                    return
             fb = dev.defaultFramebufferObject() if hasattr(dev, "defaultFramebufferObject") else \
                 ctx.defaultFramebufferObject()
             if self._new or not self.src:
