@@ -1,0 +1,155 @@
+"""4K 144 files (upscale.py engine "smooth": RIFE in-between frames + Anime4K), Auto 4K for a series
+(auto_download.auto_4k, upscale_menu.queue) and the screen's refresh rate (display_hz.py)."""
+import os
+import subprocess
+import time
+from pathlib import Path
+
+from helpers import check, find_tool, finish, fresh_dir
+
+D = fresh_dir("smooth")
+os.environ["VC_DATA_DIR"] = str(D / "data")
+
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+app = QApplication([])
+import display_hz  # noqa: E402
+import upscale  # noqa: E402
+import upscale_menu  # noqa: E402
+
+FF = find_tool("ffmpeg")
+
+# ---------------------------------------------------------------- the plan (which frame shows when)
+# drawn on twos: new pictures at 0, 2, 4 -> each pair moves over 2 frames (12 outputs, each RIFE frame twice)
+p = upscale.smooth_plan(7, 6, {0, 2, 4}, set(), 6)
+check("twos: new pictures + look-ahead go to RIFE", p["keys"] == [0, 2, 4, 6], p["keys"])
+check("twos: the motion is spread over both frames (each in-between shown 2x at 144)",
+      p["slots"][:12] == [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5] and len(p["slots"]) == 36, p["slots"][:12])
+p = upscale.smooth_plan(4, 3, {0}, set(), 6)
+check("threes: spread over 3 frames", p["slots"][:18] == [s // 3 for s in range(18)], p["slots"])
+p = upscale.smooth_plan(9, 8, {0, 8}, set(), 6)
+check("a long hold stays still, then moves in the last frame",
+      p["slots"][:42] == [0] * 42 and p["slots"][42:48] == [0, 1, 2, 3, 4, 5], p["slots"])
+p = upscale.smooth_plan(5, 4, {0, 1, 2, 3}, {2}, 6)
+check("a scene cut is never blended", p["slots"][6:12] == [6] * 6 and p["slots"][12] == 12, p["slots"][:18])
+p = upscale.smooth_plan(4, 4, {0, 1, 2, 3}, set(), 5)
+check("last piece (nothing after): the last picture is held, 120 Hz = 5 per frame",
+      len(p["slots"]) == 20 and p["slots"][-5:] == [15] * 5, p["slots"])
+kept, cuts = upscale.smooth_marks("[showinfo@dup @ 0000020] n:   2 pts:     17 pts_time:0.70\n"
+                                  "[metadata@cut @ 0000021] frame:8    pts:8       pts_time:0.33\n"
+                                  "[metadata@cut @ 0000021] lavfi.scene_score=0.012000\n"
+                                  "[metadata@cut @ 0000021] frame:9    pts:9       pts_time:0.37\n"
+                                  "[metadata@cut @ 0000021] lavfi.scene_score=0.640000\n"
+                                  "[Parsed_null_1 @ 1] n: 4 pts: 3")
+check("frames pass read (new pictures, cuts)", kept == {17} and cuts == {9}, (kept, cuts))
+check("120 Hz setting = 5 frames each, else 6", upscale.smooth_mult({"smooth_hz": 120}) == 5
+      and upscale.smooth_mult({}) == 6)
+check("file name", upscale.out_path(r"C:\x\Show S01E01.mkv", "smooth").name == "Show S01E01 [4K 144].mkv")
+
+# ---------------------------------------------------------------- the screen's refresh rate
+check("24 fps fits 144 / 120 / 48 Hz evenly, not 60", display_hz.evenly(144, 23.976) and display_hz.evenly(120, 23.976)
+      and display_hz.evenly(48, 23.976) and not display_hz.evenly(60, 23.976))
+check("119 Hz (= 119.88) fits 23.976 fps", display_hz.evenly(119, 23.976))
+check("pick: the highest even rate", display_hz.pick_for(23.976, [60, 120, 144, 165]) == 144
+      and display_hz.pick_for(23.976, [60, 120]) == 120 and display_hz.pick_for(29.97, [60, 75]) == 60)
+check("pick: none even -> the highest", display_hz.pick_for(23.976, [60, 75]) == 75)
+d = display_hz.describe(None, 23.976)
+check("this screen read (Hz now, its best, rates)", d["hz"] > 0 and d["best"] >= d["hz"] and d["hz"] in d["rates"], d)
+
+# ---------------------------------------------------------------- a real 4K 144 file (tiny, drawn on twos)
+tools_ok = bool(upscale.rife_exe() and upscale.placebo_ffmpeg())
+check("RIFE + ffmpeg with libplacebo here", tools_ok, (upscale.rife_exe(), upscale.placebo_ffmpeg()))
+src = D / "lib" / "Show" / "Show S01E01.mkv"
+src.parent.mkdir(parents=True)
+subprocess.run([FF, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=12,fps=24000/1001",
+                "-f", "lavfi", "-i", "sine=f=440", "-t", "2.5", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", str(src)], check=True)
+if tools_ok:
+    upscale.CHUNK_S = 1.0                     # 3 pieces: look-ahead between pieces, resumable
+    settings = {"smooth_hz": 144}
+    J = upscale.Jobs(data_dir=D / "data", settings=settings)
+    j = J.add(str(src), "smooth", "fast", mult=upscale.smooth_mult(settings))
+    t0 = time.time()
+    while j["status"] in ("queued", "running") and time.time() - t0 < 900:
+        app.processEvents()
+        time.sleep(0.2)
+    out = Path(j["out"])
+    check("4K 144 file made", j["status"] == "done" and out.exists(), j.get("error"))
+    if out.exists():
+        r = subprocess.run([find_tool("ffprobe"), "-v", "error", "-count_frames", "-show_entries",
+                            "stream=codec_type,width,height,avg_frame_rate,nb_read_frames", "-of", "compact", str(out)],
+                           capture_output=True, text=True)
+        txt = r.stdout
+        rate = next(x.split("avg_frame_rate=")[1].split("|")[0] for x in txt.splitlines() if "video" in x)
+        num, den = (int(v) for v in rate.split("/"))
+        check("4K, 143.86 fps, sound kept", "width=3840|height=2160" in txt and abs(num / den - 143.856) < 0.3
+              and "codec_type=audio" in txt, txt)
+        frames = int(next(x.split("nb_read_frames=")[1].split("|")[0] for x in txt.splitlines() if "video" in x))
+        check("6 frames for every source frame", abs(frames - 60 * 6) <= 6, frames)
+        u = subprocess.run([FF, "-v", "error", "-i", str(out), "-vf", "scale=320:-2,mpdecimate", "-f", "null", "-",
+                            "-stats"], capture_output=True, text=True)
+        uniq = [x for x in u.stderr.replace("\r", "\n").split("\n") if x.startswith("frame=")]
+        n = int(uniq[-1].split("=")[1].split()[0]) if uniq else 0
+        check("motion really smoother: far more different pictures than the 30 drawn ones", n >= 120, n)
+    check("no pieces left behind", not any((D / "data" / "upscale").glob("*/seg_*")))
+    check("speed remembered", "smooth_720" in (settings.get("upscale_speed") or {}), settings.get("upscale_speed"))
+
+# ---------------------------------------------------------------- Auto 4K for a series
+import auto_download  # noqa: E402
+
+queued = []
+
+
+class FakeJobs:
+    def add(self, src, engine, level="balanced", mult=6, limit=0):
+        queued.append((Path(src).name, engine, mult))
+
+
+upscale._jobs = FakeJobs()
+upscale.rife_exe = lambda: "x"
+
+
+class M:
+    settings = {"auto_4k": {"21": "smooth"}, "smooth_hz": 120}
+
+    def save_settings(self):
+        pass
+
+
+class Lib:
+    def file_episode(self, path):
+        return (21, 3) if "Show" in path else (99, 1)
+
+
+class W:
+    m = M()
+    lib = Lib()
+
+
+class Fake:
+    w = W()
+    lib = W.lib
+    records = []
+
+    def _record(self, *a):
+        self.records.append(a)
+
+
+f = Fake()
+ep2 = D / "lib" / "Show" / "Show S01E02.mkv"
+ep2.write_bytes(b"x")
+other = D / "lib" / "Other S01E01.mkv"
+other.write_bytes(b"x")
+auto_download.AutoDownloader.auto_4k(f, {"job": {"output": str(ep2)}})
+auto_download.AutoDownloader.auto_4k(f, {"job": {"output": str(other)}})
+check("Auto 4K: a finished episode of that series goes into the list (4K 120 here), others don't",
+      queued == [("Show S01E02.mkv", "smooth", 5)], queued)
+check("Auto 4K: shown on the Auto-download page", f.records and "4K copy" in f.records[0][1], f.records)
+queued.clear()
+four = D / "lib" / "Show" / "4K" / "Show S01E01 [4K Anime4K].mkv"
+four.parent.mkdir(exist_ok=True)
+four.write_bytes(b"x")
+added = upscale_menu.queue(M.settings, lambda: None, [str(four), str(src)], "smooth")
+check("queue: skips 4K files themselves and ones that have that copy", added == ([] if tools_ok else [str(src)]),
+      added)
+finish()

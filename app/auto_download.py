@@ -26,6 +26,7 @@ Smarts:
 """
 
 import os
+from pathlib import Path
 import re
 import threading
 import time
@@ -124,6 +125,8 @@ class AutoDownloader:
 
     def download_finished(self, item: dict, outcome: str, payload):
         """From the manager: a download ended (done / failed / paused)."""
+        if outcome == "done":
+            self.auto_4k(item)
         if "aniplus.co" not in (item.get("pageUrl") or ""):
             return
         if outcome == "done":
@@ -132,6 +135,26 @@ class AutoDownloader:
             m = REFUSED.search(str(payload or ""))
             if m:
                 self.refused(f"download refused ({m.group(0)})")
+
+    def auto_4k(self, item: dict):
+        """A finished episode of a show with "Auto 4K" on: its 4K copy goes into the list (made in the background)."""
+        try:
+            path = (item.get("job") or {}).get("output") or ""
+            s = self.w.m.settings
+            if not path or not s.get("auto_4k"):
+                return
+            got = self.lib.file_episode(path)
+            engine = (s.get("auto_4k") or {}).get(str(got[0])) if got else None
+            if not engine:
+                return
+            import upscale_menu
+            if upscale_menu.queue(s, self.w.m.save_settings, [path], engine):
+                self._record(Path(path).name, f"4K copy ({upscale_menu.NAMES.get(engine, engine)}) in the list", True)
+                bar = getattr(self.w, "upscale_bar", None)
+                if bar is not None:
+                    bar.refresh()
+        except Exception:  # noqa: BLE001 - never breaks the download
+            log.exception("auto 4K")
 
     def paused(self) -> bool:
         return bool(self.w.m.settings.get("auto_paused"))

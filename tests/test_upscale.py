@@ -136,6 +136,11 @@ check("stats: video size -> drawn size", st["out"] and st["out"][1] > st["src"][
 check("stats: GPU time per frame and the frame budget", st["gpu_ms"] > 0 and 30 < st["budget_ms"] < 50,
       f"{st['gpu_ms']:.1f} / {st['budget_ms']:.1f} ms")
 check("stats panel shown with the numbers", w.stats.isVisible() and "Upscaled, last 10 s" in w.stats.text())
+check("stats: the screen's Hz and the video's frame rate", "Screen" in w.stats.text() and " Hz" in w.stats.text()
+      and "fps" in w.stats.text(), w.stats.text()[-300:])
+w._gpu_line()
+check("Picture menu: the screen's Hz, switch to its best, match the video", w.hz_action.text().startswith("Screen: ")
+      and w.hz_best_action.text() and "Hz" in w.hz_auto_action.text(), (w.hz_action.text(), w.hz_best_action.text()))
 w.toggle_stats()
 check("I again: hidden", not w.stats.isVisible())
 w.player.pause()

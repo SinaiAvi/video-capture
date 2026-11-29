@@ -3,6 +3,7 @@ going through the comparison window. Several files at once = one job each, made 
 
   Make a 4K copy - Fast (Anime4K, ~14 min an episode)
   Make a 4K copy - Best (Real-ESRGAN, ~18 h an episode)
+  Make a 4K 144 copy - smooth motion (RIFE + Anime4K, for a 144 Hz / 120 Hz screen)
   Play the 4K copy                (when there is one)
   Compare / 4K options…           (the Better picture window)
 """
@@ -20,22 +21,33 @@ def _est(engine: str, paths: list[str], settings: dict) -> str:
         e = upscale.estimate(engine, info["h"] or 1080, info["duration"] or 1440, settings.get("upscale_speed"))
         each = upscale.nice_time(e["seconds"])
     except Exception:  # noqa: BLE001 - only a hint
-        each = "~14 min" if engine == "fast" else "~18 h"
+        each = {"fast": "~14 min", "best": "~18 h"}.get(engine, "many hours")
     return each + (" each" if len(paths) > 1 else "")
+
+
+NAMES = {"fast": "Fast (Anime4K)", "best": "Best (Real-ESRGAN)", "smooth": "4K 144 (smooth motion)"}
+
+
+def queue(settings: dict, save, paths: list[str], engine: str) -> list[str]:
+    """Add 4K copies of these files to the list (not 4K files themselves, not ones that have that copy already).
+    Returns the files added."""
+    todo = [p for p in paths if p and "4K" not in Path(p).parent.name and not upscale.out_path(p, engine).exists()]
+    if todo:
+        jobs = upscale.jobs(settings, save)
+        level = settings.get("player_anime4k") or "balanced"
+        for p in todo:
+            jobs.add(p, engine, level, mult=upscale.smooth_mult(settings))
+    return todo
 
 
 def make(window, paths: list[str], engine: str):
     """Queue 4K copies of these files (skips 4K files themselves and ones that already have that copy)."""
     s, save = window.m.settings, window.m.save_settings
-    todo = [p for p in paths if "4K" not in Path(p).parent.name and not upscale.out_path(p, engine).exists()]
+    todo = queue(s, save, paths, engine)
     if not todo:
-        window.status("They have a 4K copy already (in the 4K folder next to the episode).")
+        window.status("They have that 4K copy already (in the 4K folder next to the episode).")
         return
-    jobs = upscale.jobs(s, save)
-    level = s.get("player_anime4k") or "balanced"
-    for p in todo:
-        jobs.add(p, engine, level)
-    name = "Fast (Anime4K)" if engine == "fast" else "Best (Real-ESRGAN)"
+    name = NAMES.get(engine, engine)
     window.status(f"4K copy {name}: {len(todo)} in the list - progress at the bottom of the window "
                   f"(made on {upscale.gpu_text(upscale.chosen_gpu(s))}).")
     if hasattr(window, "upscale_bar"):
@@ -58,12 +70,16 @@ def add_actions(menu, parent, paths: list[str], window, mid: int | None = None, 
                           lambda: make(window, paths, "best"))
     if not upscale.esrgan_exe():
         best.setEnabled(False)
+    hz = 120 if upscale.smooth_mult(s) == 5 else 144
+    smooth = menu.addAction(f"Make a 4K {hz} copy{n} - smooth motion (RIFE + Anime4K, {_est('smooth', paths, s)})",
+                            lambda: make(window, paths, "smooth"))
+    smooth.setToolTip(f"In-between frames for a {hz} Hz screen, then 4K. Slow: best on a big graphics card.")
+    if not (upscale.rife_exe() and upscale.placebo_ffmpeg()):
+        smooth.setEnabled(False)
     if len(paths) == 1:
-        for eng in ("fast", "best"):
-            out = upscale.out_path(paths[0], eng)
-            if out.exists():
-                menu.addAction(f"Play the 4K copy ({out.stem.rsplit('[', 1)[-1].rstrip(']')})",
-                               lambda o=str(out): window.play_file(o, mid, ep))
+        for eng, out in upscale.copies(paths[0]).items():
+            menu.addAction(f"Play the 4K copy ({out.stem.rsplit('[', 1)[-1].rstrip(']')})",
+                           lambda o=str(out): window.play_file(o, mid, ep))
 
         def compare():
             import upscale_dialog

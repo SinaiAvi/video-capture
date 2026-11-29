@@ -585,9 +585,20 @@ class PlayerWindow(QWidget):
         pic.addAction("Show upscaling stats (frames upscaled live)\tI", self.toggle_stats)
         pic.addAction("Make a 4K copy of this episode - Fast (Anime4K)", lambda: self.make_4k("fast"))
         pic.addAction("Make a 4K copy of this episode - Best (Real-ESRGAN)", lambda: self.make_4k("best"))
+        pic.addAction("Make a 4K 144 copy of this episode - smooth motion (RIFE + Anime4K)",
+                      lambda: self.make_4k("smooth"))
         pic.addAction("Compare: live upscaling vs a 4K file...", self.open_upscale_info)
         self.gpu_action = pic.addAction("")
         self.gpu_action.setEnabled(False)
+        pic.addSeparator()
+        self.hz_action = pic.addAction("")
+        self.hz_action.setEnabled(False)
+        self.hz_best_action = pic.addAction("", self.screen_best_hz)
+        self.hz_auto_action = pic.addAction("Full screen: switch the screen to the Hz that fits the video "
+                                            "(back after)")
+        self.hz_auto_action.setCheckable(True)
+        self.hz_auto_action.setChecked(bool(self.settings.get("player_auto_hz")))
+        self.hz_auto_action.toggled.connect(self._auto_hz_toggled)
         pic.aboutToShow.connect(self._gpu_line)
         self.sharp_action = self.pic_actions["sharpen"]
         m.addAction("Mini player\tP", self.toggle_pip)
@@ -1609,6 +1620,7 @@ class PlayerWindow(QWidget):
         self._overlay = True
         self._controls_style(True)
         self.showFullScreen()
+        QTimer.singleShot(300, self._match_hz)
         self._last_mouse = QCursor.pos()
         self._idle_since = time.monotonic()
         self._hide_controls()
@@ -1620,6 +1632,7 @@ class PlayerWindow(QWidget):
             return
         self._mouse_timer.stop()
         self._overlay = False
+        self._hz_restore()
         self._set_cursor(True)
         self._controls_style(False)
         self.layout().addWidget(self.controls)
@@ -1752,6 +1765,8 @@ class PlayerWindow(QWidget):
             return
         self.player.pause()
         state = self.window_state()
+        if state.get("hz_back"):
+            self._handing_over, self._hz_back = True, None
         try:
             cb(state)              # the next episode's window takes this one's place (full screen, size, picture)
         except TypeError:
@@ -1769,6 +1784,8 @@ class PlayerWindow(QWidget):
             st["geometry"], st["maximized"] = self._pip_saved[0], self._pip_saved[2]
         if self.sharp is not None and self.sharp.anime:
             st["a4k_now"] = self.sharp.anime
+        if getattr(self, "_hz_back", None) and st["fullscreen"]:
+            st["hz_back"] = self._hz_back           # the next episode goes back to it (no flicker in between)
         return st
 
     def take_state(self, st: dict | None):
@@ -1777,6 +1794,8 @@ class PlayerWindow(QWidget):
             self.show()
             return
         self.setProperty("vc_no_fit", True)
+        if st.get("hz_back"):
+            self._hz_back = tuple(st["hz_back"])
         if st.get("a4k_now"):
             self._a4k_now = st["a4k_now"]
         if st.get("on_top"):
@@ -2001,13 +2020,103 @@ class PlayerWindow(QWidget):
             if not self.player.playbackState() == QMediaPlayer.PlayingState:
                 rows.append(("", "(paused - counting while playing)"))
         rows.append(("Drawn by", d["renderer"] or "(not known yet)"))
+        hz = self.hz_info()
+        fps = self.video_fps()
+        rows.append(("Screen", hz["text"] + (f" · video {fps:.3f} fps" if fps else "")))
+        if hz["best"] > hz["hz"]:
+            rows.append(("", f"⚠ below its best: More → Picture → Switch this screen to {hz['best']} Hz"))
         self.stats.setText("<table cellspacing=0 cellpadding=1>" + "".join(
             f"<tr><td style='color:#9aa3b5;padding-right:12px'>{html.escape(k)}</td><td>{html.escape(v)}</td></tr>"
             for k, v in rows) + "</table><div style='color:#777'>I to close</div>")
         self.stats.adjustSize()
         self._place_overlays()
 
+    # ------------------------------------------------------------------ the screen's refresh rate (Hz)
+    def _screen_dev(self) -> str | None:
+        sc = self.screen()
+        return sc.name() if sc is not None else None
+
+    def video_fps(self) -> float:
+        try:
+            fps = float(self.player.metaData().value(QMediaMetaData.VideoFrameRate) or 0)
+        except (TypeError, ValueError):
+            fps = 0.0
+        if fps <= 1 and getattr(self, "_probe_fps", None) is None:
+            try:
+                import upscale
+                self._probe_fps = float(upscale.probe(str(self.path))["fps"])
+            except Exception:  # noqa: BLE001
+                self._probe_fps = 0.0
+        return fps if fps > 1 else (getattr(self, "_probe_fps", 0.0) or 0.0)
+
+    def hz_info(self) -> dict:
+        import display_hz
+        try:
+            return display_hz.describe(self._screen_dev(), self.video_fps())
+        except Exception:  # noqa: BLE001 - only shows
+            return {"hz": 0, "best": 0, "rates": [], "even": False, "pick": None, "text": "unknown"}
+
+    def _hz_lines(self):
+        d = self.hz_info()
+        self.hz_action.setText(f"Screen: {d['text']}")
+        if d["best"] > d["hz"]:
+            self.hz_best_action.setText(f"Switch this screen to {d['best']} Hz (its best - kept in Windows)")
+            self.hz_best_action.setEnabled(True)
+        else:
+            self.hz_best_action.setText(f"This screen runs at its best rate ({d['hz']} Hz)" if d["hz"] else
+                                        "Screen refresh rate: unknown")
+            self.hz_best_action.setEnabled(False)
+
+    def screen_best_hz(self):
+        """The button: the highest rate Windows offers here (= what the screen and the cable can do), kept."""
+        import display_hz
+        d = self.hz_info()
+        if not d["best"] or d["best"] <= d["hz"]:
+            return
+        ok, why = display_hz.set_hz(self._screen_dev(), d["best"], keep=True)
+        self.show_toast(f"Screen switched to {d['best']} Hz." if ok else f"Couldn't switch to {d['best']} Hz: {why}",
+                        ms=4000)
+
+    def _auto_hz_toggled(self, on: bool):
+        self.settings["player_auto_hz"] = bool(on)
+        self.save_settings()
+        if on and (self.isFullScreen() or self._overlay):
+            self._match_hz()
+        elif not on:
+            self._hz_restore()
+
+    def _match_hz(self):
+        """Full screen + "switch the Hz" on: the rate that shows the video evenly (24 fps -> 144 / 120 Hz),
+        until full screen ends (not saved in Windows)."""
+        if not self.settings.get("player_auto_hz"):
+            return
+        import display_hz
+        d = self.hz_info()
+        if not d["pick"] or d["pick"] == d["hz"]:
+            return
+        dev = self._screen_dev()
+        ok, why = display_hz.set_hz(dev, d["pick"], keep=False)
+        if ok:
+            if not getattr(self, "_hz_back", None):
+                self._hz_back = (dev, d["hz"])
+                self.settings["hz_restore"] = [dev, d["hz"]]     # if the app is closed before going back
+                self.save_settings()
+            self.show_toast(f"Screen at {d['pick']} Hz for this video (back to {self._hz_back[1]} Hz after).",
+                            ms=3000)
+        else:
+            self.show_toast(f"Couldn't switch the screen to {d['pick']} Hz: {why}", ms=4000)
+
+    def _hz_restore(self):
+        back = getattr(self, "_hz_back", None)
+        self._hz_back = None
+        if back:
+            import display_hz
+            display_hz.set_hz(back[0], int(back[1]), keep=False)
+            self.settings.pop("hz_restore", None)
+            self.save_settings()
+
     def _gpu_line(self):
+        self._hz_lines()
         import sharpen
         r = sharpen.RENDERER
         if not r:
@@ -2018,15 +2127,20 @@ class PlayerWindow(QWidget):
 
     def make_4k(self, engine: str):
         import upscale
-        if engine == "fast" and not upscale.placebo_ffmpeg():
+        if engine == "smooth" and not upscale.rife_exe():
+            self.show_toast("RIFE is missing (tools\\rife).", ms=4000)
+            return
+        if engine in ("fast", "smooth") and not upscale.placebo_ffmpeg():
             self.show_toast("A Fast 4K copy needs the full ffmpeg: winget install Gyan.FFmpeg", ms=5000)
             return
         if "4K" in self.path.parent.name:
             self.show_toast("This is a 4K copy already.", ms=2500)
             return
         upscale.jobs(self.settings, self.save_settings).add(str(self.path), engine,
-                                                             self.settings.get("player_anime4k") or "balanced")
-        self.show_toast(f"4K copy ({'Fast' if engine == 'fast' else 'Best'}) in the list - progress at the bottom of "
+                                                             self.settings.get("player_anime4k") or "balanced",
+                                                             mult=upscale.smooth_mult(self.settings))
+        name = {"fast": "Fast", "best": "Best", "smooth": "4K 144, smooth"}.get(engine, engine)
+        self.show_toast(f"4K copy ({name}) in the list - progress at the bottom of "
                         "the main window. It goes on in the background while you watch.", ms=5000)
 
     def open_upscale_info(self):
@@ -2168,6 +2282,8 @@ class PlayerWindow(QWidget):
             self._sync_stop.set()
         if self.on_position and not self._closing:
             self.on_position(self.player.position() / 1000, self.player.duration() / 1000)
+        if not getattr(self, "_handing_over", False):
+            self._hz_restore()
         self._closing = True   # stop() jumps to 0:00 - that must not overwrite where you stopped
         if self.sharp is not None:   # no more frames into the GL picture while the window goes away
             try:

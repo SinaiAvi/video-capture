@@ -64,6 +64,10 @@ wallpapers.search = lambda q, kind, quality: [{"id": "w1", "url": "u", "thumb": 
 
 class M:
     items = []
+    settings = {}
+
+    def save_settings(self):
+        pass
 
 
 class W:
@@ -107,6 +111,13 @@ check("wallpapers searched when the tab opens", pump(lambda: win.wall_list.count
 lib.set_progress(11, 3)
 win.refresh()
 check("list changes show up (progress)", "3/3" in win.status_btn.text(), win.status_btn.text())
+check("Auto 4K button on the banner", win.a4k_btn.isVisibleTo(win) and win.a4k_btn.text() == "✨ Auto 4K",
+      win.a4k_btn.text())
+win.set_auto_4k(11, "smooth")
+check("Auto 4K on: saved for this show, shown on the button", M.settings.get("auto_4k") == {"11": "smooth"}
+      and "4K 144" in win.a4k_btn.text(), (M.settings, win.a4k_btn.text()))
+win.set_auto_4k(11, "")
+check("Auto 4K off", M.settings.get("auto_4k") == {} and win.a4k_btn.text() == "✨ Auto 4K")
 win.open(13)
 check("opening a movie from the list, Back returns", win.mid == 13 and win.back_btn.isVisibleTo(win))
 win.go_back()

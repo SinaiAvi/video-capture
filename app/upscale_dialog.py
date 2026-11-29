@@ -39,6 +39,12 @@ CARDS = [
      "works": "Any player: TV, phone, VLC, other PCs.",
      "watching": "Nothing extra - it's a normal 4K video.",
      "later": "Fixed. Can be paused, goes on after closing the app.", "button": "Make 4K file"},
+    {"key": "smooth", "title": "4K 144 file · Smooth", "sub": "RIFE in-between frames + Anime4K, made once",
+     "picture": "Anime4K 4K, and motion as smooth as a 144 Hz (or 120 Hz) screen can show. Fast moves can "
+                "warp a little.",
+     "works": "A 144 Hz / 120 Hz screen; any player that keeps up with 4K at 144 fps.",
+     "watching": "Nothing extra to calculate - but 6x the frames of a normal video.",
+     "later": "Fixed. Can be paused, goes on after closing the app.", "button": "Make 4K 144 file"},
 ]
 ROWS = [("Picture", "picture"), ("Wait before watching", "wait"), ("Disk space", "disk"), ("Works in", "works"),
         ("While watching", "watching"), ("Later", "later")]
@@ -233,7 +239,7 @@ class UpscaleDialog(QDialog):
         est = upscale.estimate(key, h, dur, sp)
         src = "measured" if est["measured"] else "estimate"
         wait = f"About {upscale.nice_time(est['seconds'])} for this episode ({est['fps']:.1f} frames/s, {src})."
-        if key == "best":
+        if key in ("best", "smooth"):
             wait += " The PC must stay on."
         return {"wait": wait, "disk": f"About {round(est['mb'])} MB for this episode (4K HEVC).", "live_ms": ""}
 
@@ -271,6 +277,11 @@ class UpscaleDialog(QDialog):
         elif card["key"] == "fast":
             if not upscale.placebo_ffmpeg():
                 why = "Needs the full ffmpeg: winget install Gyan.FFmpeg"
+        elif card["key"] == "smooth":
+            if not upscale.placebo_ffmpeg():
+                why = "Needs the full ffmpeg: winget install Gyan.FFmpeg"
+            elif not upscale.rife_exe():
+                why = "RIFE is missing (tools\\rife)."
         elif not upscale.esrgan_exe():
             why = "Real-ESRGAN is missing (tools\\realesrgan)."
         if not why and card["key"] != "live" and self.info["h"] >= 2000:
@@ -299,7 +310,8 @@ class UpscaleDialog(QDialog):
                 self.on_use_live(level)
             self.buttons["live"].setText("On - used in the player")
             return
-        self.jobs.add(self.src, key, self.settings.get("player_anime4k") or "balanced")
+        self.jobs.add(self.src, key, self.settings.get("player_anime4k") or "balanced",
+                      mult=upscale.smooth_mult(self.settings))
         self.buttons[key].setText("Added below")
 
     # ------------------------------------------------------------------ preview

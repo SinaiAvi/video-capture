@@ -184,6 +184,14 @@ class MainWindow(QMainWindow):
         import upscale   # 4K copies (upscale.py): say when one is ready; go on with unfinished ones
         upscale.on_finished.append(lambda p: self.status(f"4K copy ready: {Path(p).name}"))
         QTimer.singleShot(10_000, lambda: upscale.resume_pending(self.m.settings, self.m.save_settings))
+        back = self.m.settings.pop("hz_restore", None)   # a player closed while the screen's Hz was switched
+        if back:
+            try:
+                import display_hz
+                display_hz.set_hz(back[0], int(back[1]), keep=False)
+                self.m.save_settings()
+            except Exception:  # noqa: BLE001
+                pass
         self.players = []
         self.colors = theme.DARK if setting(self.m.settings, "theme") == "dark" else theme.LIGHT
         self.tray = TrayIcon("Video Capture")

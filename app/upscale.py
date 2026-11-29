@@ -14,6 +14,15 @@
 The copy goes to "<episode folder>/4K/<name> [4K Anime4K].mkv" (or [4K Real-ESRGAN]) (the library scan skips "4K" folders so it isn't a
 second copy of the episode), with all audio / subtitle / font streams of the original and its sidecar
 subtitle files. Jobs are kept in <data>/upscale_jobs.json; one runs at a time, in a background thread.
+
+  smooth  "4K 144": smooth motion + Anime4K in one file, for a 144 Hz (or 120 Hz) screen. RIFE (rife-v4.6,
+        rife-ncnn-vulkan, MIT, app/tools/rife) makes the in-between frames at the video's own size, then
+        Anime4K (libplacebo) makes it 4K, then the GPU encoder. Anime is drawn "on twos / threes" (here 55-65 %
+        of the frames are new pictures), so repeated frames are dropped first (mpdecimate) and the motion is
+        spread over the real time between new pictures - interpolating between two identical frames would do
+        nothing and then jump. A picture held longer than 3 frames is a pause (still, then the motion of one
+        frame); a scene cut is never blended (ffmpeg scene score). Pieces of 5 s like Real-ESRGAN (resumable).
+        Arc 140T: ~2 RIFE frames/s at 1080p = many hours per episode; a big graphics card is far faster.
 """
 
 from __future__ import annotations
@@ -39,10 +48,16 @@ TARGET_H = 2160
 CHUNK_S = 5.0          # Real-ESRGAN piece length (5 s at 24 fps = 120 frames, ~1.2 GB of 4K PNGs at most)
 JOBS_FILE = "upscale_jobs.json"
 SUB_EXT = (".srt", ".ass", ".ssa", ".vtt")
-ENGINES = {"fast": "Fast 4K file (Anime4K)", "best": "Best 4K file (Real-ESRGAN)"}
-# speeds measured on this PC (Intel Arc 140T) - replaced by real job speeds as they come in (settings)
-DEFAULT_FPS = {("fast", 720): 60.0, ("fast", 1080): 42.0, ("best", 720): 1.0, ("best", 1080): 0.53}
+ENGINES = {"fast": "Fast 4K file (Anime4K)", "best": "Best 4K file (Real-ESRGAN)",
+           "smooth": "4K 144 file (smooth motion + Anime4K)"}
+ENGINE_TAG = {"fast": "4K Anime4K", "best": "4K Real-ESRGAN", "smooth": "4K 144"}
+# speeds (source frames a second) measured on this PC (Intel Arc 140T) - replaced by real job speeds
+DEFAULT_FPS = {("fast", 720): 60.0, ("fast", 1080): 42.0, ("best", 720): 1.0, ("best", 1080): 0.53,
+               ("smooth", 720): 1.2, ("smooth", 1080): 0.5}
 MB_PER_MIN = 15.0      # 4K HEVC at the quality used here, about the same for both engines
+SMOOTH_MB_PER_MIN = 45.0
+MAX_GAP = 3            # smooth: a picture held longer than this many frames is a pause, not slow motion
+SCENE_CUT = 0.3        # smooth: ffmpeg scene score above this = a cut (never blended)
 
 
 def _run(cmd, timeout=60, **kw) -> subprocess.CompletedProcess:
@@ -71,6 +86,19 @@ def placebo_ffmpeg() -> str | None:
             continue
     _cache["placebo"] = found
     return found
+
+
+def rife_exe() -> str | None:
+    for d in (PROGRAM_DIR / "tools" / "rife", SOURCE_DIR / "tools" / "rife"):
+        exe = d / "rife-ncnn-vulkan.exe"
+        if exe.exists() and (d / "rife-v4.6").is_dir():
+            return str(exe)
+    return None
+
+
+def smooth_mult(settings: dict | None = None) -> int:
+    """Frames per source frame for 4K 144 files: 6 (24 -> 144 fps) or 5 (24 -> 120 fps), setting smooth_hz."""
+    return 5 if int((settings or {}).get("smooth_hz") or 144) == 120 else 6
 
 
 def esrgan_exe() -> str | None:
@@ -178,7 +206,12 @@ def out_size(w: int, h: int) -> tuple[int, int]:
 
 def out_path(src: str, engine: str = "fast") -> Path:
     p = Path(src)
-    return p.parent / "4K" / f"{p.stem} [4K {'Anime4K' if engine == 'fast' else 'Real-ESRGAN'}].mkv"
+    return p.parent / "4K" / f"{p.stem} [{ENGINE_TAG.get(engine, ENGINE_TAG['best'])}].mkv"
+
+
+def copies(src: str) -> dict[str, Path]:
+    """The 4K copies that exist of this episode: {engine: path}."""
+    return {e: out_path(src, e) for e in ENGINES if out_path(src, e).exists()}
 
 
 def estimate(engine: str, height: int, duration: float, speeds: dict | None = None) -> dict:
@@ -189,8 +222,8 @@ def estimate(engine: str, height: int, duration: float, speeds: dict | None = No
     measured = fps is not None
     fps = fps or DEFAULT_FPS[(engine, near)]
     frames = duration * 23.976
-    return {"fps": fps, "seconds": frames / fps if fps else 0, "mb": duration / 60 * MB_PER_MIN,
-            "measured": measured}
+    mb = SMOOTH_MB_PER_MIN if engine == "smooth" else MB_PER_MIN
+    return {"fps": fps, "seconds": frames / fps if fps else 0, "mb": duration / 60 * mb, "measured": measured}
 
 
 def nice_time(sec: float) -> str:
@@ -242,13 +275,17 @@ class Jobs(QObject):
             tmp.write_text(json.dumps(self.jobs, indent=1, ensure_ascii=False), encoding="utf-8")
             os.replace(tmp, self.file)
 
-    def add(self, src: str, engine: str, level: str = "balanced") -> Job:
+    def add(self, src: str, engine: str, level: str = "balanced", mult: int = 6, limit: int = 0) -> Job:
         with self.lock:
             for j in self.jobs:
                 if j["src"] == src and j["engine"] == engine and j["status"] in ("queued", "running", "paused"):
                     return j
             j = Job(id=uuid.uuid4().hex[:10], src=src, out=str(out_path(src, engine)), engine=engine, level=level,
                     status="queued", done=0, total=0, fps=0.0, error="", added=time.time(), finished=0)
+            if engine == "smooth":
+                j["mult"] = mult
+            if limit:
+                j["limit"] = limit
             self.jobs.append(j)
             self.save()
         self.changed.emit()
@@ -339,6 +376,8 @@ class Jobs(QObject):
             try:
                 if j["engine"] == "fast":
                     self._fast(j)
+                elif j["engine"] == "smooth":
+                    self._smooth(j)
                 else:
                     self._best(j)
                 with self.lock:
@@ -537,6 +576,174 @@ class Jobs(QObject):
                                 "-c:v", "copy", *self._streams(info), str(part)], cwd=str(work)), "ffmpeg (join)")
         self._finish(j, part)
         shutil.rmtree(work, ignore_errors=True)
+
+
+    # ------------------------------------------------------------------ smooth: RIFE + Anime4K in pieces
+    def _smooth(self, j: Job):
+        import anime4k
+        exe = rife_exe()
+        if not exe:
+            raise RuntimeError("RIFE is missing (tools/rife)")
+        ff = placebo_ffmpeg()
+        if not ff:
+            raise RuntimeError("no ffmpeg with libplacebo here - install the full build: winget install Gyan.FFmpeg")
+        info = probe(j["src"])
+        if not info["h"]:
+            raise RuntimeError("can't read the video")
+        fps, total, mult = info["fps"], info["frames"], int(j.get("mult") or 6)
+        if j.get("limit"):                                   # (tests / samples: only the first N frames)
+            total = min(total, int(j["limit"]))
+        w, h = out_size(info["w"], info["h"])
+        per = max(1, int(round(CHUNK_S * fps)))
+        n_chunks = (total + per - 1) // per
+        work = self.work / j["id"]
+        work.mkdir(parents=True, exist_ok=True)
+        (work / "anime4k.glsl").write_text(anime4k.mode_source(j.get("level") or "balanced"), encoding="utf-8")
+        gpu = chosen_gpu(self.settings)
+        j["gpu"] = gpu_text(gpu)
+        enc = video_encoder(ff, gpu)
+        dev = "vulkan" + (f"=vk:{gpu['index']}" if gpu else "")
+        model = str(Path(exe).parent / "rife-v4.6")
+        j.update(total=total, h=info["h"], out_fps=float(fps * mult))
+        j["done"] = sum(min(per, total - i * per) for i in range(n_chunks) if (work / f"seg_{i:05d}.mkv").exists())
+        self.changed.emit()
+        t0, start_done = time.time(), j["done"]
+        for i in range(n_chunks):
+            seg = work / f"seg_{i:05d}.mkv"
+            if seg.exists():
+                continue
+            first = i * per
+            count = min(per, total - first)
+            ahead = 1 if first + count < info["frames"] else 0   # the next piece's first frame ends the last motion
+            fin, kin, kout, seq = (work / d for d in ("in", "kin", "kout", "seq"))
+            for d in (fin, kin, kout, seq):
+                shutil.rmtree(d, ignore_errors=True)
+                d.mkdir()
+            seek = [] if first == 0 else ["-ss", f"{(first - 0.5) / fps:.4f}"]
+            graph = (f"[0:v]trim=end_frame={count + ahead},setpts=N,split=3[a][b][c];"
+                     f"[b]mpdecimate,showinfo@dup[bo];[c]select='gte(scene\\,0)',metadata@cut=print:key=lavfi.scene_score[co]")
+            log = self._wait(self._popen([ff, "-hide_banner", "-v", "info", "-y", *seek, "-i", j["src"],
+                                          "-filter_complex", graph, "-map", "[a]", "-fps_mode", "passthrough",
+                                          str(fin / "%06d.png"), "-map", "[bo]", "-f", "null", "-",
+                                          "-map", "[co]", "-f", "null", "-"]), "ffmpeg (frames)")
+            have = len(os.listdir(fin))
+            if not have:
+                raise RuntimeError(f"no frames read at {first / fps:.0f} s")
+            kept, cuts = smooth_marks(log)
+            plan = smooth_plan(have, min(count, have), kept, cuts, mult)
+            for n, k in enumerate(plan["keys"]):
+                os.replace(fin / f"{k + 1:06d}.png", kin / f"{n + 1:08d}.png")
+            nk = len(plan["keys"])
+            j["new_pictures"] = j.get("new_pictures", 0) + len(kept)
+            j["frames_seen"] = j.get("frames_seen", 0) + min(count, have)
+            if nk > 1:
+                p = self._popen([exe, "-i", str(kin), "-o", str(kout), "-m", model, "-n", str(nk * mult),
+                                 *(["-g", str(gpu["index"])] if gpu else [])], cwd=str(Path(exe).parent), low=True)
+                watch = threading.Event()
+
+                def count_out(base=j["done"], want=nk * mult):
+                    while not watch.wait(2):
+                        try:
+                            got = sum(1 for _ in os.scandir(kout))
+                        except OSError:
+                            continue
+                        j["done"] = base + int(count * 0.95 * got / want)
+                        el = time.time() - t0
+                        j["fps"] = (j["done"] - start_done) / el if el > 5 else 0.0
+                        self.changed.emit()
+
+                threading.Thread(target=count_out, daemon=True).start()
+                try:
+                    self._wait(p, "RIFE")
+                finally:
+                    watch.set()
+                name = lambda o: kout / f"{o + 1:08d}.png"      # noqa: E731
+            else:
+                name = lambda o: kin / "00000001.png"            # noqa: E731
+            for s_, o in enumerate(plan["slots"]):
+                try:
+                    os.link(name(o), seq / f"{s_ + 1:07d}.png")
+                except OSError:
+                    shutil.copyfile(name(o), seq / f"{s_ + 1:07d}.png")
+            tmp = seg.with_suffix(".tmp.mkv")
+            self._wait(self._popen([ff, "-v", "error", "-y", "-init_hw_device", dev, "-filter_hw_device", "vk",
+                                    "-framerate", str(fps * mult), "-start_number", "1", "-i", str(seq / "%07d.png"),
+                                    "-vf", f"libplacebo=w={w}:h={h}:custom_shader_path=anime4k.glsl:format=nv12",
+                                    *enc, str(tmp)], cwd=str(work)), "ffmpeg (Anime4K + encode piece)")
+            os.replace(tmp, seg)
+            j["done"] = sum(min(per, total - k * per) for k in range(i + 1) if (work / f"seg_{k:05d}.mkv").exists())
+            el = time.time() - t0
+            j["fps"] = (j["done"] - start_done) / el if el > 5 else 0.0
+            with self.lock:
+                self.save()
+            self.changed.emit()
+        for d in ("in", "kin", "kout", "seq"):
+            shutil.rmtree(work / d, ignore_errors=True)
+        lst = work / "list.txt"
+        lst.write_text("".join(f"file 'seg_{i:05d}.mkv'\n" for i in range(n_chunks)), encoding="utf-8")
+        out = Path(j["out"])
+        out.parent.mkdir(parents=True, exist_ok=True)
+        part = Path(str(out) + ".part.mkv")
+        cut = ["-t", f"{total / fps:.3f}"] if total < info["frames"] else []
+        self._wait(self._popen([ff, "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", "list.txt",
+                                "-i", j["src"], "-map", "0:v", "-map", "1:a?", "-map", "1:s?", "-map", "1:t?",
+                                "-c:v", "copy", *self._streams(info), *cut, str(part)], cwd=str(work)), "ffmpeg (join)")
+        self._finish(j, part)
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def smooth_marks(log: str) -> tuple[set, set]:
+    """From the frames pass: (frames that are new pictures, frames that start a new scene), 0-based in the piece."""
+    import re
+    kept, cuts, pts = set(), set(), None
+    for line in log.splitlines():
+        m = re.search(r"\[showinfo@dup @[^\]]*\]\s*n:\s*\d+\s+pts:\s*(\d+)", line)
+        if m:
+            kept.add(int(m.group(1)))
+            continue
+        m = re.search(r"\[metadata@cut @[^\]]*\]\s*frame:\s*\d+\s+pts:\s*(\d+)", line)
+        if m:
+            pts = int(m.group(1))
+            continue
+        m = re.search(r"\[metadata@cut @[^\]]*\]\s*lavfi\.scene_score=([\d.]+)", line)
+        if m and pts is not None and float(m.group(1)) > SCENE_CUT:
+            cuts.add(pts)
+    return kept, cuts
+
+
+def smooth_plan(have: int, count: int, kept: set, cuts: set, mult: int) -> dict:
+    """Which frames go to RIFE and which RIFE output fills each of the piece's count*mult output frames.
+
+    keys: source frames (0-based) given to RIFE, in order (the new pictures + the first frame + the look-ahead
+    frame). RIFE's output o is at position o/mult between keys[o // mult] and the next key. Each key pair is
+    placed in real time: a picture held g frames (g <= MAX_GAP) moves over all g frames; held longer = still,
+    then the motion of one frame; ending in a scene cut = still (no blend). slots: the RIFE output (index)
+    shown in each output frame - the latest one that has started by then."""
+    keys = sorted({0} | {k for k in (kept | cuts) if 0 <= k < min(have, count)})
+    if have > count:
+        keys.append(count)                     # the look-ahead frame (next piece's first) closes the last gap
+    events = []                                 # (time in source frames, RIFE output)
+    for p, ka in enumerate(keys):
+        base = p * mult
+        if p + 1 >= len(keys):
+            events.append((ka, base))
+            break
+        kb = keys[p + 1]
+        g = kb - ka
+        if kb in cuts:
+            events.append((ka, base))
+        elif g <= MAX_GAP:
+            events += [(ka + g * s / mult, base + s) for s in range(mult)]
+        else:
+            events.append((ka, base))
+            events += [(kb - 1 + s / mult, base + s) for s in range(1, mult)]
+    slots, e = [], 0
+    for s in range(count * mult):
+        t = s / mult + 1e-6
+        while e + 1 < len(events) and events[e + 1][0] <= t:
+            e += 1
+        slots.append(events[e][1])
+    return {"keys": keys, "slots": slots}
 
 
 _jobs: Jobs | None = None

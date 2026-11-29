@@ -227,6 +227,29 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
        `app/tools/realesrgan`, 10 MB, copied by build.py): 5 s pieces (frames → PNG → ESRGAN x2/x3/x4 →
        HEVC piece), concat + original audio/subs/fonts. ~1 fps 720p, ~0.5 fps 1080p here (10-18 h an episode),
        below-normal priority; survives pause / app restart (finished pieces kept).
+     * smooth = **"4K 144"** (2026-11-29; user's goal: 4K + 144 Hz together on the future PC, RTX 2080 Ti, a
+       4K 144 Hz monitor - needs DisplayPort, the 2080 Ti's HDMI is 2.0 = 4K 60). One pre-made file: live
+       144 fps interpolation at 4K isn't possible on that card. RIFE `rife-v4.6` (rife-ncnn-vulkan 20221029,
+       MIT, git-ignored `app/tools/rife`, only exe + v4.6 model kept, ~18 MB) at the video's own size, then
+       Anime4K (libplacebo) → 4K, GPU HEVC. Per 5 s piece: one ffmpeg pass writes PNGs + `mpdecimate`
+       (showinfo@dup = new pictures; the user's episodes: 55-65 % of frames are new, drawn on twos/threes) +
+       scene scores (metadata@cut, > 0.3 = cut) → `smooth_plan`: RIFE gets only the new pictures (+ the next
+       piece's first frame), dir mode `-n keys*mult` (output o at o/mult between keys); each pair is placed in
+       real time (held ≤ 3 frames → motion spread over them, longer = still then one frame of motion, a cut is
+       never blended), every output frame = the latest started RIFE frame. `mult` 6 (144) or 5 (120, setting
+       `smooth_hz`). Arc 140T: ~2 RIFE frames/s at 1080p (first run ever is slow: shader compile) → many hours
+       an episode; ~45 MB/min (estimate). Output `[4K 144].mkv`, 143.86 fps.
+     * **Auto 4K per series** (show page banner "✨ Auto 4K" menu: Off / Fast / Best / 4K 144, setting
+       `auto_4k` {AniList id: engine}): choosing one queues the downloaded episodes you haven't watched;
+       every later finished download of that show (`AutoDownloader.auto_4k` via `finish_hooks`,
+       `lib.file_episode`) is queued too. "Download the whole season and make 4K copies" = that + auto season.
+     * Screen refresh rate (`display_hz.py`, Win32 EnumDisplaySettings / ChangeDisplaySettingsEx; Windows lists
+       only modes screen + cable can do): Picture menu "Screen: N Hz (can do M)", "Switch this screen to M Hz"
+       (kept in Windows), "Full screen: switch the screen to the Hz that fits the video" (`player_auto_hz`;
+       highest rate that's an exact multiple of the fps, e.g. 24 → 144/120; back on leaving full screen /
+       closing; handed to the next episode; `hz_restore` setting puts it back at app start after a crash).
+       Stats panel (I) shows the screen line too. This laptop: 2880×1800, rates 24-120, runs at 120 (WMI said 60
+       - wrong, `display_hz` reads the real mode).
      * Output `<episode folder>\4K\<name> [4K Anime4K|Real-ESRGAN].mkv` + sidecar subtitles; the library scan
        skips folders named `4K` (`local_library.scan`). Speeds of finished jobs → setting `upscale_speed`.
      * Tried on the user's real 1080p episode (Spy×Family S02E05): live levels, the 3-way preview, speeds.
@@ -359,6 +382,8 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
 - **Installed copy**: `%LOCALAPPDATA%\Programs\Video Capture\VideoCapture.exe`; Desktop + Start-menu
   shortcuts point there. Update = stop `VideoCapture` process (closing only hides to tray!), then
   `robocopy "dist\Video Capture" "%LOCALAPPDATA%\Programs\Video Capture" /MIR`, start the exe.
+  Killing the app (Stop-Process) leaves a running 4K job's tool (realesrgan / rife / ffmpeg) alive, writing into
+  the same work folder as the resumed job: stop those orphans too (parent = the old PID).
 - Extension: loaded unpacked in the browser (user reloads it after changes; current version **1.6.0**).
 - Gotcha: closing the window minimizes to tray. Starting the exe again now sends `POST /show` to the running
   copy and exits (several copies used to run at once and overwrite each other's `library.json`).
