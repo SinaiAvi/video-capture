@@ -430,5 +430,5 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
   player ("streamer") features.
 
 ## Git
-Branch `anime-suite` (only branch, repo created here). `.gitignore` keeps out personal data, ffmpeg,
+Branch `anime-suite` (repo created here). Remote: private GitHub repo `SinaiAvi/video-capture` (remote URL names the SinaiAvi account; this PC's Git has another saved account too). `.gitignore` keeps out personal data, ffmpeg,
 build/dist, test output. Author is set in the repo-local git config. No remote.
