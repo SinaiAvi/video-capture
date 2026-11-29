@@ -66,6 +66,31 @@ check("copy -> the episode's own file (any extension)", upscale.original_of(str(
 check("not a copy -> None", upscale.original_of(str(pk)) is None
       and upscale.original_of(str(pk.parent / "4K" / "Other [4K Anime4K].mkv")) is None)
 
+# ---------------------------------------------------------------- estimates for THIS PC's graphics chip
+f, known = upscale.gpu_factor({"name": "NVIDIA GeForce RTX 2080 Ti", "kind": "discrete"})
+check("RTX 2080 Ti: known, ~3.9x the laptop's Arc 140T", known and 3.5 < f < 4.3, f)
+check("Arc 140T itself = 1x", abs(upscale.gpu_factor({"name": "Intel(R) Arc(TM) 140T GPU (16GB)",
+                                                       "kind": "integrated"})[0] - 1) < 0.01)
+check("unknown card ~2x, unknown built-in ~0.8x (rough)",
+      upscale.gpu_factor({"name": "Mystery GPU", "kind": "discrete"}) == (2.0, False)
+      and upscale.gpu_factor({"name": "Mystery iGPU", "kind": "integrated"}) == (0.8, False))
+real_chosen = upscale.chosen_gpu
+upscale.chosen_gpu = lambda s=None: {"name": "NVIDIA GeForce RTX 2080 Ti", "kind": "discrete", "index": 0}
+e = upscale.estimate("best", 1080, 1440, settings={})
+check("estimate on the 2080 Ti: scaled + says so", abs(e["fps"] - 0.53 * f) < 0.01 and not e["measured"]
+      and "2080 Ti" in e["basis"], e)
+e = upscale.estimate("best", 1080, 1440, settings={"upscale_speed": {"best_1080": 0.4},
+                                                   "upscale_speed_gpu": "Intel(R) Arc(TM) 140T GPU (16GB)"})
+check("speeds measured on another chip aren't used", not e["measured"] and e["fps"] > 1, e)
+e = upscale.estimate("best", 1080, 1440, settings={"upscale_speed": {"best_1080": 2.5},
+                                                   "upscale_speed_gpu": "NVIDIA GeForce RTX 2080 Ti"})
+check("speeds measured on this chip are used", e["measured"] and e["fps"] == 2.5 and "measured" in e["basis"], e)
+check("every engine has estimates (720 / 1080)", all((k, n) in upscale.DEFAULT_FPS for k in upscale.ENGINES
+                                                     for n in (720, 1080)))
+check("4K 144 Best is the slowest", upscale.DEFAULT_FPS[("smooth_best", 1080)] < upscale.DEFAULT_FPS[("best", 1080)]
+      and upscale.DEFAULT_FPS[("smooth_best", 1080)] < upscale.DEFAULT_FPS[("smooth", 1080)])
+upscale.chosen_gpu = real_chosen
+
 # ---------------------------------------------------------------- the screen's refresh rate
 check("24 fps fits 144 / 120 / 48 Hz evenly, not 60", display_hz.evenly(144, 23.976) and display_hz.evenly(120, 23.976)
       and display_hz.evenly(48, 23.976) and not display_hz.evenly(60, 23.976))
@@ -113,6 +138,35 @@ if tools_ok:
         check("motion really smoother: far more different pictures than the 30 drawn ones", n >= 120, n)
     check("no pieces left behind", not any((D / "data" / "upscale").glob("*/seg_*")))
     check("speed remembered", "smooth_720" in (settings.get("upscale_speed") or {}), settings.get("upscale_speed"))
+    check("speed remembered for this graphics chip", settings.get("upscale_speed_gpu")
+          == (upscale.chosen_gpu(settings) or {}).get("name"), settings.get("upscale_speed_gpu"))
+
+    # ---- 4K 144 Best: RIFE, then Real-ESRGAN on the pictures shown
+    if upscale.esrgan_exe():
+        j = J.add(str(src), "smooth_best", "fast", mult=upscale.smooth_mult(settings))
+        t0 = time.time()
+        while j["status"] in ("queued", "running") and time.time() - t0 < 1500:
+            app.processEvents()
+            time.sleep(0.2)
+        outb = Path(j["out"])
+        check("4K 144 Best file made", j["status"] == "done" and outb.exists()
+              and outb.name == "Show S01E01 [4K 144 Best].mkv", (j.get("error"), outb.name))
+        if outb.exists():
+            r = subprocess.run([find_tool("ffprobe"), "-v", "error", "-count_frames", "-show_entries",
+                                "stream=codec_type,width,height,avg_frame_rate,nb_read_frames", "-of", "compact",
+                                str(outb)], capture_output=True, text=True)
+            vline = next(x for x in r.stdout.splitlines() if "video" in x)
+            num, den = (int(v) for v in vline.split("avg_frame_rate=")[1].split("|")[0].split("/"))
+            check("4K 144 Best: 3840x2160, 143.86 fps, 6 frames per source frame, sound kept",
+                  "width=3840|height=2160" in vline and abs(num / den - 143.856) < 0.3
+                  and abs(int(vline.split("nb_read_frames=")[1].split("|")[0]) - 360) <= 6
+                  and "codec_type=audio" in r.stdout, r.stdout)
+        check("4K 144 Best: its speed remembered too", "smooth_best_720" in (settings.get("upscale_speed") or {}),
+              settings.get("upscale_speed"))
+        check("both 144 copies listed; a 120 Hz+ screen plays the Best one first",
+              set(upscale.copies(str(src))) >= {"smooth", "smooth_best"}
+              and upscale.pick_copy(str(src), 144).name.endswith("[4K 144 Best].mkv"), upscale.copies(str(src)))
+        check("a copy maps back to its episode", upscale.original_of(str(outb)) == src)
 
 # ---------------------------------------------------------------- Auto 4K for a series
 import auto_download  # noqa: E402

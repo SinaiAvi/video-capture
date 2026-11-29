@@ -45,6 +45,12 @@ CARDS = [
      "works": "A 144 Hz / 120 Hz screen; any player that keeps up with 4K at 144 fps.",
      "watching": "Nothing extra to calculate - but 6x the frames of a normal video.",
      "later": "Fixed. Can be paused, goes on after closing the app.", "button": "Make 4K 144 file"},
+    {"key": "smooth_best", "title": "4K 144 file · Best", "sub": "RIFE in-between frames + Real-ESRGAN, made once",
+     "picture": "The Best (Real-ESRGAN) picture with 144 Hz (or 120 Hz) motion. Fast moves can warp a little.",
+     "works": "A 144 Hz / 120 Hz screen; any player that keeps up with 4K at 144 fps.",
+     "watching": "Nothing extra to calculate - but 6x the frames of a normal video.",
+     "later": "Fixed. The slowest to make: meant for a big graphics card. Can be paused.",
+     "button": "Make 4K 144 Best file"},
 ]
 ROWS = [("Picture", "picture"), ("Wait before watching", "wait"), ("Disk space", "disk"), ("Works in", "works"),
         ("While watching", "watching"), ("Later", "later")]
@@ -108,11 +114,16 @@ class UpscaleDialog(QDialog):
             root.addWidget(_label("This video is 4K already - there is nothing to gain here.", "muted"))
 
         # ------------------------------------------------------------ the three options
-        grid = QHBoxLayout()
+        grid = QGridLayout()              # live + the 4K files on top, the 144 fps files below
         grid.setSpacing(12)
         self.buttons: dict[str, QPushButton] = {}
-        for card in CARDS:
-            grid.addWidget(self._card(card), 1)
+        for i, card in enumerate(CARDS):
+            if card["key"] in ("smooth", "smooth_best"):
+                grid.addWidget(self._card(card), 1, 0 if card["key"] == "smooth" else 1)
+            else:
+                grid.addWidget(self._card(card), 0, i)
+        for c in range(3):
+            grid.setColumnStretch(c, 1)
         root.addLayout(grid)
         gl = QHBoxLayout()
         gl.addWidget(QLabel("4K files are made on:"))
@@ -221,7 +232,7 @@ class UpscaleDialog(QDialog):
         self.timer.start(700)
         self._refresh_jobs()
         self.prev_dir = Path(tempfile.gettempdir()) / "VideoCapture-upscale-preview"
-        self.resize(1240, 900)
+        self.resize(1240, 980)
 
     def _gpu_chosen(self, _i: int):
         self.settings["upscale_gpu"] = self.gpu_box.currentData() or ""
@@ -230,16 +241,15 @@ class UpscaleDialog(QDialog):
     # ------------------------------------------------------------------ cards
     def _values(self, key: str) -> dict:
         h, dur = self.info["h"] or 1080, self.info["duration"] or 1440
-        sp = self.settings.get("upscale_speed") or {}
         if key == "live":
             # measured full screen on this PC (Arc 140T, 2880x1800), Balanced: 720p ~5 ms, 1080p ~19 ms of 41
             ms = {720: "about 5 ms of the 41 ms a frame has", 1080: "about 19 ms of the 41 ms a frame has; "
                   "High quality is too heavy for 1080p here and steps down by itself"}[720 if h <= 800 else 1080]
             return {"wait": "None - starts at once.", "disk": "None.", "live_ms": ms}
-        est = upscale.estimate(key, h, dur, sp)
-        src = "measured" if est["measured"] else "estimate"
-        wait = f"About {upscale.nice_time(est['seconds'])} for this episode ({est['fps']:.1f} frames/s, {src})."
-        if key in ("best", "smooth"):
+        est = upscale.estimate(key, h, dur, settings=self.settings)
+        fr = f"{est['fps']:.1f}" if est["fps"] >= 1 else f"{est['fps']:.2f}"
+        wait = f"About {upscale.nice_time(est['seconds'])} for this episode ({fr} frames/s, {est['basis']})."
+        if key in ("best", "smooth", "smooth_best"):
             wait += " The PC must stay on."
         return {"wait": wait, "disk": f"About {round(est['mb'])} MB for this episode (4K HEVC).", "live_ms": ""}
 
@@ -282,6 +292,11 @@ class UpscaleDialog(QDialog):
                 why = "Needs the full ffmpeg: winget install Gyan.FFmpeg"
             elif not upscale.rife_exe():
                 why = "RIFE is missing (tools\\rife)."
+        elif card["key"] == "smooth_best":
+            if not upscale.rife_exe():
+                why = "RIFE is missing (tools\\rife)."
+            elif not upscale.esrgan_exe():
+                why = "Real-ESRGAN is missing (tools\\realesrgan)."
         elif not upscale.esrgan_exe():
             why = "Real-ESRGAN is missing (tools\\realesrgan)."
         if not why and card["key"] != "live" and self.info["h"] >= 2000:

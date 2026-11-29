@@ -500,7 +500,7 @@ class PhoneLink:
             return str(c) if c else f
         if f and not original and self.w.m.settings.get("play_4k", True):
             import upscale
-            c = upscale.pick_copy(f, hz, skip=("smooth",) if no_smooth else ())
+            c = upscale.pick_copy(f, hz, skip=upscale.SMOOTH if no_smooth else ())
             if c:
                 return str(c)
         return f

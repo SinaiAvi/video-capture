@@ -37,7 +37,8 @@ DETAIL_DAYS = 1
 UA = "VideoCapture/1.3 (Anime Tracker; Windows)"
 
 
-AUTO_4K_NAMES = {"fast": "Fast (Anime4K)", "best": "Best (Real-ESRGAN)", "smooth": "4K 144 (smooth)"}
+AUTO_4K_NAMES = {"fast": "Fast (Anime4K)", "best": "Best (Real-ESRGAN)", "smooth": "4K 144 (smooth)",
+                 "smooth_best": "4K 144 Best (smooth + Real-ESRGAN)"}
 
 
 def auto_4k_of(settings: dict, mid) -> str:
@@ -702,6 +703,8 @@ class ShowWindow(QWidget):
             a.setCheckable(True)
             a.setChecked(key == cur)
             if key == "smooth" and not (upscale.rife_exe() and upscale.placebo_ffmpeg()):
+                a.setEnabled(False)
+            if key == "smooth_best" and not (upscale.rife_exe() and upscale.esrgan_exe()):
                 a.setEnabled(False)
             if key == "fast" and not upscale.placebo_ffmpeg():
                 a.setEnabled(False)

@@ -588,6 +588,8 @@ class PlayerWindow(QWidget):
         pic.addAction("Make a 4K copy of this episode - Best (Real-ESRGAN)", lambda: self.make_4k("best"))
         pic.addAction("Make a 4K 144 copy of this episode - smooth motion (RIFE + Anime4K)",
                       lambda: self.make_4k("smooth"))
+        pic.addAction("Make a 4K 144 Best copy of this episode - smooth motion + Real-ESRGAN (slowest)",
+                      lambda: self.make_4k("smooth_best"))
         pic.addAction("Compare: live upscaling vs a 4K file...", self.open_upscale_info)
         self.gpu_action = pic.addAction("")
         self.gpu_action.setEnabled(False)
@@ -2146,7 +2148,7 @@ class PlayerWindow(QWidget):
 
     def make_4k(self, engine: str):
         import upscale
-        if engine == "smooth" and not upscale.rife_exe():
+        if engine in upscale.SMOOTH and not upscale.rife_exe():
             self.show_toast("RIFE is missing (tools\\rife).", ms=4000)
             return
         if engine in ("fast", "smooth") and not upscale.placebo_ffmpeg():
@@ -2161,7 +2163,8 @@ class PlayerWindow(QWidget):
         upscale.jobs(self.settings, self.save_settings).add(str(self.src), engine,
                                                              self.settings.get("player_anime4k") or "balanced",
                                                              mult=upscale.smooth_mult(self.settings))
-        name = {"fast": "Fast", "best": "Best", "smooth": "4K 144, smooth"}.get(engine, engine)
+        name = {"fast": "Fast", "best": "Best", "smooth": "4K 144, smooth",
+                "smooth_best": "4K 144 Best, smooth"}.get(engine, engine)
         self.show_toast(f"4K copy ({name}) in the list - progress at the bottom of "
                         "the main window. It goes on in the background while you watch.", ms=5000)
 

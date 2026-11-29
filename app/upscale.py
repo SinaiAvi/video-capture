@@ -50,11 +50,33 @@ JOBS_FILE = "upscale_jobs.json"
 SUB_EXT = (".srt", ".ass", ".ssa", ".vtt")
 VIDEO_EXT = (".mkv", ".mp4", ".avi", ".webm", ".m4v", ".mov", ".ts", ".wmv")
 ENGINES = {"fast": "Fast 4K file (Anime4K)", "best": "Best 4K file (Real-ESRGAN)",
-           "smooth": "4K 144 file (smooth motion + Anime4K)"}
-ENGINE_TAG = {"fast": "4K Anime4K", "best": "4K Real-ESRGAN", "smooth": "4K 144"}
-# speeds (source frames a second) measured on this PC (Intel Arc 140T) - replaced by real job speeds
+           "smooth": "4K 144 file (smooth motion + Anime4K)",
+           "smooth_best": "4K 144 Best file (smooth motion + Real-ESRGAN)"}
+ENGINE_TAG = {"fast": "4K Anime4K", "best": "4K Real-ESRGAN", "smooth": "4K 144", "smooth_best": "4K 144 Best"}
+SMOOTH = ("smooth", "smooth_best")      # the 144 / 120 fps engines (RIFE in-between frames)
+# speeds (source frames a second) measured on the development laptop (Intel Arc 140T, BASE_GPU below); on other
+# graphics chips scaled by gpu_factor(); replaced by real job speeds once a job ran on this PC's chip.
+# smooth_best: RIFE, then Real-ESRGAN on the ~3.6 different pictures a source frame becomes (60 % new x 6).
 DEFAULT_FPS = {("fast", 720): 60.0, ("fast", 1080): 42.0, ("best", 720): 1.0, ("best", 1080): 0.53,
-               ("smooth", 720): 1.2, ("smooth", 1080): 0.5}
+               ("smooth", 720): 1.2, ("smooth", 1080): 0.5, ("smooth_best", 720): 0.22, ("smooth_best", 1080): 0.11}
+# graphics chips: (name contains, FP32 TFLOPS, memory GB/s). Speed ~ sqrt(compute x memory) next to BASE_GPU.
+BASE_GPU = (4.6, 120.0)                 # Intel Arc 140T (Core Ultra 200H), shared LPDDR5x
+GPU_SPECS = [
+    ("RTX 5090", 104.8, 1792), ("RTX 5080", 56.3, 960), ("RTX 5070 Ti", 43.9, 896), ("RTX 5070", 30.9, 672),
+    ("RTX 5060", 19.2, 448), ("RTX 4090", 82.6, 1008), ("RTX 4080", 48.7, 717), ("RTX 4070 Ti", 40.1, 504),
+    ("RTX 4070", 29.1, 504), ("RTX 4060 Ti", 22.1, 288), ("RTX 4060", 15.1, 272), ("RTX 3090", 35.6, 936),
+    ("RTX 3080", 29.8, 760), ("RTX 3070", 20.3, 448), ("RTX 3060 Ti", 16.2, 448), ("RTX 3060", 12.7, 360),
+    ("RTX 3050", 9.1, 224), ("RTX 2080 Ti", 13.4, 616), ("RTX 2080 SUPER", 11.2, 496), ("RTX 2080", 10.1, 448),
+    ("RTX 2070", 7.5, 448), ("RTX 2060", 6.5, 336), ("GTX 1080 Ti", 11.3, 484), ("GTX 1080", 8.9, 320),
+    ("GTX 1070", 6.5, 256), ("GTX 1660", 5.0, 192), ("GTX 1650", 3.0, 128), ("RX 7900 XTX", 61.4, 960),
+    ("RX 7900", 51.5, 800), ("RX 7800", 37.3, 624), ("RX 7700", 35.2, 432), ("RX 7600", 21.8, 288),
+    ("RX 6900", 23.0, 512), ("RX 6800", 16.2, 512), ("RX 6700", 13.2, 384), ("RX 6600", 8.9, 224),
+    ("Radeon 890M", 11.9, 120), ("Radeon 880M", 9.4, 120), ("Radeon 780M", 8.9, 120), ("Radeon 760M", 6.5, 120),
+    ("Arc B580", 13.7, 456), ("Arc B570", 11.0, 380), ("Arc A770", 19.7, 560), ("Arc A750", 17.2, 512),
+    ("Arc A380", 4.2, 186), ("Arc(TM) 140T", 4.6, 120), ("Arc 140T", 4.6, 120), ("Arc(TM) 130T", 4.0, 120),
+    ("Arc(TM) 140V", 4.0, 136), ("Arc(TM) 130V", 3.4, 136), ("Arc(TM) Graphics", 4.5, 120),
+    ("Iris(R) Xe", 2.2, 68), ("UHD Graphics", 0.8, 50),
+]
 MB_PER_MIN = 15.0      # 4K HEVC at the quality used here, about the same for both engines
 SMOOTH_MB_PER_MIN = 45.0
 MAX_GAP = 3            # smooth: a picture held longer than this many frames is a pause, not slow motion
@@ -217,9 +239,9 @@ def copies(src: str) -> dict[str, Path]:
 
 def pick_copy(src: str, hz: float = 0, skip: tuple = ()) -> Path | None:
     """The 4K copy to play instead of `src` (None = none made yet). A screen of 100 Hz or more gets the
-    smooth 4K 144 copy first; otherwise Best (Real-ESRGAN) before Fast (Anime4K), smooth last."""
+    smooth 4K 144 copies first (Best, then Anime4K); otherwise Best (Real-ESRGAN) before Fast (Anime4K), 144 last."""
     have = copies(src)
-    order = ["smooth", "best", "fast"] if hz >= 100 else ["best", "fast", "smooth"]
+    order = ["smooth_best", "smooth", "best", "fast"] if hz >= 100 else ["best", "fast", "smooth_best", "smooth"]
     return next((have[e] for e in order if e in have and e not in skip), None)
 
 
@@ -239,16 +261,55 @@ def original_of(path: str) -> Path | None:
     return None
 
 
-def estimate(engine: str, height: int, duration: float, speeds: dict | None = None) -> dict:
-    """{fps, seconds, mb, measured} for a video of that height and length."""
+def gpu_factor(g: dict | None) -> tuple[float, bool]:
+    """How fast this graphics chip makes 4K files next to the development laptop's Arc 140T (DEFAULT_FPS):
+    (factor, known chip). Unknown: a graphics card ~2x, built-in graphics ~0.8x, CPU ~0.03x."""
+    import math
+    if not g:
+        return 0.03, False
+    name = g.get("name") or ""
+    spec = next(((tf, bw) for key, tf, bw in GPU_SPECS if key.lower() in name.lower()), None)
+    if spec is None:
+        return {"discrete": 2.0, "integrated": 0.8, "cpu": 0.03}.get(g.get("kind"), 1.0), False
+    return math.sqrt(spec[0] / BASE_GPU[0] * spec[1] / BASE_GPU[1]), True
+
+
+def speeds_for(settings: dict | None) -> dict:
+    """Speeds measured by real jobs - only if they were measured on the graphics chip used now."""
+    s = settings or {}
+    sp = s.get("upscale_speed") or {}
+    on = s.get("upscale_speed_gpu")
+    g = chosen_gpu(s)
+    if on and g and on != g["name"]:
+        return {}
+    return sp
+
+
+def estimate(engine: str, height: int, duration: float, speeds: dict | None = None,
+             settings: dict | None = None) -> dict:
+    """{fps, seconds, mb, measured, basis} for a video of that height and length. With [settings]: real job speeds
+    on this PC's graphics chip if any, else the laptop's speeds scaled to this chip (gpu_factor)."""
     near = 720 if height <= 800 else 1080
     key = f"{engine}_{near}"
+    if settings is not None:
+        speeds = speeds_for(settings)
     fps = (speeds or {}).get(key)
     measured = fps is not None
-    fps = fps or DEFAULT_FPS[(engine, near)]
+    basis = "measured on this PC"
+    if not measured:
+        fps = DEFAULT_FPS[(engine, near)]
+        if settings is not None:
+            g = chosen_gpu(settings)
+            f, known = gpu_factor(g)
+            fps *= f
+            basis = (f"estimate for {g['name'] if g else 'this PC'}" +
+                     ("" if known else " (unknown chip - rough)") + " - exact after the first job")
+        else:
+            basis = "estimate"
     frames = duration * 23.976
-    mb = SMOOTH_MB_PER_MIN if engine == "smooth" else MB_PER_MIN
-    return {"fps": fps, "seconds": frames / fps if fps else 0, "mb": duration / 60 * mb, "measured": measured}
+    mb = SMOOTH_MB_PER_MIN if engine in SMOOTH else MB_PER_MIN
+    return {"fps": fps, "seconds": frames / fps if fps else 0, "mb": duration / 60 * mb, "measured": measured,
+            "basis": basis}
 
 
 def nice_time(sec: float) -> str:
@@ -307,7 +368,7 @@ class Jobs(QObject):
                     return j
             j = Job(id=uuid.uuid4().hex[:10], src=src, out=str(out_path(src, engine)), engine=engine, level=level,
                     status="queued", done=0, total=0, fps=0.0, error="", added=time.time(), finished=0)
-            if engine == "smooth":
+            if engine in SMOOTH:
                 j["mult"] = mult
             if limit:
                 j["limit"] = limit
@@ -401,7 +462,7 @@ class Jobs(QObject):
             try:
                 if j["engine"] == "fast":
                     self._fast(j)
-                elif j["engine"] == "smooth":
+                elif j["engine"] in SMOOTH:
                     self._smooth(j)
                 else:
                     self._best(j)
@@ -425,8 +486,13 @@ class Jobs(QObject):
         if j.get("fps"):
             near = 720 if j.get("h", 1080) <= 800 else 1080
             sp = dict(self.settings.get("upscale_speed") or {})
+            g = chosen_gpu(self.settings)
+            if g and self.settings.get("upscale_speed_gpu") not in (None, g["name"]):
+                sp = {}                             # another graphics chip now: its own speeds
             sp[f"{j['engine']}_{near}"] = round(j["fps"], 2)
             self.settings["upscale_speed"] = sp
+            if g:
+                self.settings["upscale_speed_gpu"] = g["name"]
             try:
                 self.save_settings()
             except Exception:  # noqa: BLE001
@@ -609,7 +675,11 @@ class Jobs(QObject):
         exe = rife_exe()
         if not exe:
             raise RuntimeError("RIFE is missing (tools/rife)")
-        ff = placebo_ffmpeg()
+        best = j["engine"] == "smooth_best"        # Real-ESRGAN on the pictures shown instead of Anime4K
+        esr = esrgan_exe() if best else None
+        if best and not esr:
+            raise RuntimeError("Real-ESRGAN is missing (tools/realesrgan)")
+        ff = placebo_ffmpeg() or (find_tool("ffmpeg") if best else None)
         if not ff:
             raise RuntimeError("no ffmpeg with libplacebo here - install the full build: winget install Gyan.FFmpeg")
         info = probe(j["src"])
@@ -629,6 +699,8 @@ class Jobs(QObject):
         enc = video_encoder(ff, gpu)
         dev = "vulkan" + (f"=vk:{gpu['index']}" if gpu else "")
         model = str(Path(exe).parent / "rife-v4.6")
+        esr_scale = next((s for s in (2, 3, 4) if info["h"] * s >= TARGET_H), 4)
+        rife_share = 0.25 if best else 0.95        # progress: RIFE, then (Best) Real-ESRGAN
         j.update(total=total, h=info["h"], out_fps=float(fps * mult))
         j["done"] = sum(min(per, total - i * per) for i in range(n_chunks) if (work / f"seg_{i:05d}.mkv").exists())
         self.changed.emit()
@@ -640,8 +712,8 @@ class Jobs(QObject):
             first = i * per
             count = min(per, total - first)
             ahead = 1 if first + count < info["frames"] else 0   # the next piece's first frame ends the last motion
-            fin, kin, kout, seq = (work / d for d in ("in", "kin", "kout", "seq"))
-            for d in (fin, kin, kout, seq):
+            fin, kin, kout, seq, kref, kup = (work / d for d in ("in", "kin", "kout", "seq", "kref", "kup"))
+            for d in (fin, kin, kout, seq, kref, kup):
                 shutil.rmtree(d, ignore_errors=True)
                 d.mkdir()
             seek = [] if first == 0 else ["-ss", f"{(first - 0.5) / fps:.4f}"]
@@ -672,7 +744,7 @@ class Jobs(QObject):
                             got = sum(1 for _ in os.scandir(kout))
                         except OSError:
                             continue
-                        j["done"] = base + int(count * 0.95 * got / want)
+                        j["done"] = base + int(count * rife_share * got / want)
                         el = time.time() - t0
                         j["fps"] = (j["done"] - start_done) / el if el > 5 else 0.0
                         self.changed.emit()
@@ -685,16 +757,52 @@ class Jobs(QObject):
                 name = lambda o: kout / f"{o + 1:08d}.png"      # noqa: E731
             else:
                 name = lambda o: kin / "00000001.png"            # noqa: E731
+            if best:   # Real-ESRGAN only on the pictures the 144 fps file shows (not on held repeats)
+                used = sorted(set(plan["slots"]))
+                for o in used:
+                    try:
+                        os.link(name(o), kref / f"{o + 1:08d}.png")
+                    except OSError:
+                        shutil.copyfile(name(o), kref / f"{o + 1:08d}.png")
+                p = self._popen([esr, "-i", str(kref), "-o", str(kup), "-n", "realesr-animevideov3",
+                                 "-s", str(esr_scale), "-f", "png", *(["-g", str(gpu["index"])] if gpu else [])],
+                                cwd=str(Path(esr).parent), low=True)
+                watch = threading.Event()
+
+                def count_up(base=j["done"] - int(count * rife_share) if nk > 1 else j["done"], want=len(used)):
+                    while not watch.wait(2):
+                        try:
+                            got = sum(1 for _ in os.scandir(kup))
+                        except OSError:
+                            continue
+                        j["done"] = base + int(count * (rife_share + (0.95 - rife_share) * got / max(1, want)))
+                        el = time.time() - t0
+                        j["fps"] = (j["done"] - start_done) / el if el > 5 else 0.0
+                        self.changed.emit()
+
+                threading.Thread(target=count_up, daemon=True).start()
+                try:
+                    self._wait(p, "Real-ESRGAN")
+                finally:
+                    watch.set()
+                name = lambda o: kup / f"{o + 1:08d}.png"          # noqa: E731
             for s_, o in enumerate(plan["slots"]):
                 try:
                     os.link(name(o), seq / f"{s_ + 1:07d}.png")
                 except OSError:
                     shutil.copyfile(name(o), seq / f"{s_ + 1:07d}.png")
             tmp = seg.with_suffix(".tmp.mkv")
-            self._wait(self._popen([ff, "-v", "error", "-y", "-init_hw_device", dev, "-filter_hw_device", "vk",
-                                    "-framerate", str(fps * mult), "-start_number", "1", "-i", str(seq / "%07d.png"),
-                                    "-vf", f"libplacebo=w={w}:h={h}:custom_shader_path=anime4k.glsl:format=nv12",
-                                    *enc, str(tmp)], cwd=str(work)), "ffmpeg (Anime4K + encode piece)")
+            if best:
+                scale_vf = [] if info["h"] * esr_scale == h else ["-vf", f"scale={w}:{h}:flags=lanczos"]
+                self._wait(self._popen([ff, "-v", "error", "-y", "-framerate", str(fps * mult), "-start_number", "1",
+                                        "-i", str(seq / "%07d.png"), *scale_vf, "-pix_fmt", "nv12", *enc, str(tmp)],
+                                       cwd=str(work)), "ffmpeg (encode piece)")
+            else:
+                self._wait(self._popen([ff, "-v", "error", "-y", "-init_hw_device", dev, "-filter_hw_device", "vk",
+                                        "-framerate", str(fps * mult), "-start_number", "1",
+                                        "-i", str(seq / "%07d.png"),
+                                        "-vf", f"libplacebo=w={w}:h={h}:custom_shader_path=anime4k.glsl:format=nv12",
+                                        *enc, str(tmp)], cwd=str(work)), "ffmpeg (Anime4K + encode piece)")
             os.replace(tmp, seg)
             j["done"] = sum(min(per, total - k * per) for k in range(i + 1) if (work / f"seg_{k:05d}.mkv").exists())
             el = time.time() - t0
@@ -702,7 +810,7 @@ class Jobs(QObject):
             with self.lock:
                 self.save()
             self.changed.emit()
-        for d in ("in", "kin", "kout", "seq"):
+        for d in ("in", "kin", "kout", "seq", "kref", "kup"):
             shutil.rmtree(work / d, ignore_errors=True)
         lst = work / "list.txt"
         lst.write_text("".join(f"file 'seg_{i:05d}.mkv'\n" for i in range(n_chunks)), encoding="utf-8")

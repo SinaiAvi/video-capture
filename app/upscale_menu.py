@@ -4,6 +4,8 @@ going through the comparison window. Several files at once = one job each, made 
   Make a 4K copy - Fast (Anime4K, ~14 min an episode)
   Make a 4K copy - Best (Real-ESRGAN, ~18 h an episode)
   Make a 4K 144 copy - smooth motion (RIFE + Anime4K, for a 144 Hz / 120 Hz screen)
+  Make a 4K 144 Best copy - smooth motion + Real-ESRGAN (the slowest, for a big graphics card)
+  (estimates: this PC's graphics chip - upscale.estimate(settings=))
   Play the 4K copy                (when there is one)
   Compare / 4K options…           (the Better picture window)
 """
@@ -18,14 +20,15 @@ import upscale
 def _est(engine: str, paths: list[str], settings: dict) -> str:
     try:
         info = upscale.probe(paths[0])
-        e = upscale.estimate(engine, info["h"] or 1080, info["duration"] or 1440, settings.get("upscale_speed"))
+        e = upscale.estimate(engine, info["h"] or 1080, info["duration"] or 1440, settings=settings)
         each = upscale.nice_time(e["seconds"])
     except Exception:  # noqa: BLE001 - only a hint
         each = {"fast": "~14 min", "best": "~18 h"}.get(engine, "many hours")
     return each + (" each" if len(paths) > 1 else "")
 
 
-NAMES = {"fast": "Fast (Anime4K)", "best": "Best (Real-ESRGAN)", "smooth": "4K 144 (smooth motion)"}
+NAMES = {"fast": "Fast (Anime4K)", "best": "Best (Real-ESRGAN)", "smooth": "4K 144 (smooth motion)",
+         "smooth_best": "4K 144 Best (smooth motion + Real-ESRGAN)"}
 
 
 def queue(settings: dict, save, paths: list[str], engine: str) -> list[str]:
@@ -76,6 +79,13 @@ def add_actions(menu, parent, paths: list[str], window, mid: int | None = None, 
     smooth.setToolTip(f"In-between frames for a {hz} Hz screen, then 4K. Slow: best on a big graphics card.")
     if not (upscale.rife_exe() and upscale.placebo_ffmpeg()):
         smooth.setEnabled(False)
+    sbest = menu.addAction(f"Make a 4K {hz} Best copy{n} - smooth motion + Real-ESRGAN "
+                           f"({_est('smooth_best', paths, s)})", lambda: make(window, paths, "smooth_best"))
+    sbest.setToolTip(f"The best picture and {hz} Hz motion: RIFE in-between frames, then Real-ESRGAN on every "
+                     "picture shown. The slowest - meant for a big graphics card.")
+    if not (upscale.rife_exe() and upscale.esrgan_exe()):
+        sbest.setEnabled(False)
+    menu.addAction(f"Estimates for {upscale.gpu_text(upscale.chosen_gpu(s))}").setEnabled(False)
     if len(paths) == 1:
         have = upscale.copies(paths[0])
         for eng, out in have.items():

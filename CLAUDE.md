@@ -251,6 +251,14 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
        episode's own file; a copy opened by name maps back via `upscale.original_of`. 4K menus also have
        "Play the original". Phone: `/api/file` sends the copy too (`?hz=` = phone screen, `?original=1` when
        the phone can't decode it), with ETag + If-Range so a resumed "Save to phone" never mixes two files.
+     * **4K 144 Best** (engine `smooth_best`, tag `[4K 144 Best]`, 2026-11-29): `_smooth` with RIFE, then
+       Real-ESRGAN only on the pictures the plan shows (`kref` -> `kup`, scale 2-4x, lanczos to 3840x2160), no
+       Anime4K. `SMOOTH = ("smooth", "smooth_best")`; pick_copy: 100 Hz+ screens get it first.
+     * **Estimates for the PC the app runs on**: `DEFAULT_FPS` = the Arc 140T laptop; `gpu_factor(gpu)` =
+       sqrt(TFLOPS ratio x memory-bandwidth ratio) from `GPU_SPECS` (unknown card 2x, built-in 0.8x);
+       `estimate(..., settings=)` uses real job speeds only if measured on the chosen chip
+       (`upscale_speed_gpu`), and says "estimate for <chip> - exact after the first job" / "measured on this PC".
+       RTX 2080 Ti ~3.9x the laptop. Better picture window: 5 cards (2 rows).
      * **TV / devices without a camera** (2026-11-29, phone app on the user's Google TV): `/api/ping` (no code),
        `POST /api/pair` + `GET /api/pair/<id>` (no code; the PC shows "Link a device - Allow?" (`_ask_pair`, parent =
        main window so closing it never quits a tray-hidden app); on Allow the device gets `link()` once; 3 min,
