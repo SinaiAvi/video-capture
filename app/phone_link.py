@@ -93,6 +93,31 @@ def addresses() -> list[str]:
     return sorted(ips, key=rank)
 
 
+_public_cache: dict = {}
+
+
+def public_networks(max_age: float = 20.0) -> list[str]:
+    """Networks this PC is on that Windows calls "Public" (not Tailscale). Windows Firewall's rule for Video
+    Capture usually allows only Private networks (the "Allow access?" box's default), so on these the TV / phone
+    can't connect - they need to be set to Private, or reached through Tailscale."""
+    now = time.time()
+    if now - _public_cache.get("t", 0) < max_age:
+        return _public_cache["v"]
+    names: list[str] = []
+    if os.name == "nt":
+        import subprocess
+        try:
+            r = subprocess.run(["powershell", "-NoProfile", "-Command",
+                                "Get-NetConnectionProfile | Where-Object { $_.NetworkCategory -eq 'Public' -and "
+                                "$_.InterfaceAlias -notlike '*Tailscale*' } | ForEach-Object { $_.Name }"],
+                               capture_output=True, text=True, timeout=10, creationflags=0x08000000)
+            names = [x.strip() for x in r.stdout.splitlines() if x.strip()]
+        except (OSError, subprocess.SubprocessError):
+            pass
+    _public_cache.update(t=now, v=names)
+    return names
+
+
 def pair_link(token: str, hosts: list[str], port: int = PORT, name: str = "") -> str:
     """What the QR code holds; the phone opens it (camera app or the in-app scanner)."""
     return (f"animetracker://pc-link?n={quote(name or socket.gethostname())}&p={port}"
@@ -212,6 +237,18 @@ class PhoneLink:
         self.httpd, self.error = httpd, ""
         threading.Thread(target=httpd.serve_forever, daemon=True, name="phone-link").start()
         log.info("phone link: listening on port %d (%s)", self.port, ", ".join(addresses()))
+        threading.Thread(target=self._warn_public, daemon=True).start()
+
+    def _warn_public(self):
+        pubs = public_networks()
+        if pubs:
+            log.info("phone link: public network(s) %s - Windows Firewall blocks the phone / TV there", pubs)
+            msg = (f"Phone / TV link: \"{', '.join(pubs)}\" is a Public network for Windows, so the firewall "
+                   "blocks the TV and phone on it (Tailscale still works). At home, set it to Private.")
+            try:
+                self.ui.run(lambda: self.w.status(msg))
+            except Exception:  # noqa: BLE001
+                pass
 
     def stop(self):
         if self.httpd:
@@ -764,6 +801,23 @@ def settings_card(link: PhoneLink):
     lay.addWidget(on)
     state = muted("")
     lay.addWidget(state)
+    pub_row = QHBoxLayout()
+    pub = muted("")
+    pub.setStyleSheet("color: #e5a54b;")
+    pub_btn = QPushButton("Make it Private…")
+    pub_btn.setToolTip("Opens Windows' Wi-Fi settings: pick this network → Network profile type → Private")
+    pub_row.addWidget(pub, 1)
+    pub_row.addWidget(pub_btn)
+    pub_box = QFrame()
+    pub_box.setLayout(pub_row)
+    lay.addWidget(pub_box)
+
+    def open_network_settings():
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        QDesktopServices.openUrl(QUrl("ms-settings:network-wifi"))
+        _public_cache.clear()
+    pub_btn.clicked.connect(open_network_settings)
     row = QHBoxLayout()
     pic = QLabel()
     pic.setFixedSize(236, 236)
@@ -792,7 +846,8 @@ def settings_card(link: PhoneLink):
         "in to both with the same account (free personal plan). The PC gets an address like "
         "<b>100.x.y.z</b> - it appears above once Tailscale runs; scan the code again so the phone knows it. "
         "Keep Tailscale on in the phone's VPN switch. The phone tries the home address first, then Tailscale."
-        "<br><b>Windows Firewall:</b> when Windows asks, allow Video Capture on <b>private</b> networks "
+        "<br><b>Windows Firewall:</b> when Windows asks, allow Video Capture on <b>private</b> networks, and mark "
+        "your home Wi-Fi as Private in Windows (a Public network blocks the TV / phone) "
         "(and public too if the phone can't connect through Tailscale). The pairing code protects every request; "
         "at home the files travel unencrypted over your Wi-Fi, through Tailscale they are encrypted."))
 
@@ -807,6 +862,12 @@ def settings_card(link: PhoneLink):
         else:
             state.setText("Off - the phone can't reach this PC.")
         box.setVisible(link.enabled)
+        pubs = public_networks() if link.enabled else []
+        pub_box.setVisible(bool(pubs))
+        if pubs:
+            pub.setText(f"<b>⚠ \"{', '.join(pubs)}\" is a Public network for Windows</b> - Windows Firewall blocks "
+                        "the TV / phone on it (they can still come in through Tailscale). On your home network: "
+                        "set it to <b>Private</b> once.")
         if not link.enabled:
             return
         ips = addresses()

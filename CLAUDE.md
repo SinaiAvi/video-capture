@@ -259,6 +259,10 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
        `estimate(..., settings=)` uses real job speeds only if measured on the chosen chip
        (`upscale_speed_gpu`), and says "estimate for <chip> - exact after the first job" / "measured on this PC".
        RTX 2080 Ti ~3.9x the laptop. Better picture window: 5 cards (2 rows).
+     * **Public networks**: Windows' "Allow access?" box makes the inbound rule for **Private** only, so on a
+       Wi-Fi Windows calls Public the TV / phone are blocked (Tailscale = Private, works). `public_networks()`
+       (Get-NetConnectionProfile) -> warning + "Make it Private…" (ms-settings:network-wifi) in Settings → Phone
+       and a status line when the link starts. The app never changes the firewall itself.
      * **TV / devices without a camera** (2026-11-29, phone app on the user's Google TV): `/api/ping` (no code),
        `POST /api/pair` + `GET /api/pair/<id>` (no code; the PC shows "Link a device - Allow?" (`_ask_pair`, parent =
        main window so closing it never quits a tray-hidden app); on Allow the device gets `link()` once; 3 min,
