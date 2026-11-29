@@ -399,6 +399,15 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
 - IMDb ids: Trakt search (official) first, IMDb suggestion JSON as fallback (flaky TLS resets → retries).
 
 ## Build / run / test / install
+- **Work moved to the user's desktop PC (RTX 2080 Ti) on 2026-11-30.** Fresh PC: Python 3.14,
+  `python -m pip install -r requirements.txt`, `winget install Gyan.FFmpeg` (full build = libplacebo for the Fast
+  / 4K 144 engines), git-ignored pieces from the laptop's transfer kit ("Anime suite - move to PC": `app/tools`
+  (RIFE + Real-ESRGAN), `app/ffmpeg` (essentials build bundled by build.py), `tests/media`, the app data
+  `%LOCALAPPDATA%\VideoCapture` without the AniList / Trakt logins - DPAPI, laptop-only: sign in again). Same
+  `phone_token` in settings.json = the phone / TV find the new PC on the home network by themselves
+  (rediscover); away from home they need the new PC's Tailscale address (scan the QR once). On the 2080 Ti
+  (discrete) RIFE / Real-ESRGAN use their default threads; estimates scale ~3.9x the laptop until measured.
+  Open item: the laptop's Re:Zero S2E15 Best job (paused, 14,963 / 39,562) is NOT moved - remake it on the PC.
 - Run from source: `python app\main.py` (needs `PySide6-Essentials` + `PySide6-Addons` 6.12, Python 3.14).
 - Tests: `python tests\run_all.py` (or single `python -X utf8 tests\test_<x>.py`): naming, engine, manager,
   extension (real Edge), gui, library, franchise, trakt, local, player (subtitle sync + player window), auto, disk (clean-up, wake, auto subtitles), phone, exe. Offline fakes; a few live checks

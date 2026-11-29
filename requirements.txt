@@ -1,0 +1,8 @@
+# Video Capture - Python packages (Python 3.14). Install: python -m pip install -r requirements.txt
+PySide6-Essentials==6.12.0
+PySide6-Addons==6.12.0
+numpy==2.5.2
+onnxruntime==1.32.0
+pillow==12.3.0
+# building the exe (python build.py):
+pyinstaller==6.22.3
