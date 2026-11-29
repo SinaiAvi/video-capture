@@ -251,6 +251,11 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
        episode's own file; a copy opened by name maps back via `upscale.original_of`. 4K menus also have
        "Play the original". Phone: `/api/file` sends the copy too (`?hz=` = phone screen, `?original=1` when
        the phone can't decode it), with ETag + If-Range so a resumed "Save to phone" never mixes two files.
+     * **TV / devices without a camera** (2026-11-29, phone app on the user's Google TV): `/api/ping` (no code),
+       `POST /api/pair` + `GET /api/pair/<id>` (no code; the PC shows "Link a device - Allow?" (`_ask_pair`, parent =
+       main window so closing it never quits a tray-hidden app); on Allow the device gets `link()` once; 3 min,
+       5 requests / 10 min per address), `GET /api/anilist` (code) = the PC's AniList token+user for devices with
+       no browser. `/api/file?smooth=0` = never the 4K 144 copy (TVs decode 4K only to 60).
      * Screen refresh rate (`display_hz.py`, Win32 EnumDisplaySettings / ChangeDisplaySettingsEx; Windows lists
        only modes screen + cable can do): Picture menu "Screen: N Hz (can do M)", "Switch this screen to M Hz"
        (kept in Windows), "Full screen: switch the screen to the Hz that fits the video" (`player_auto_hz`;

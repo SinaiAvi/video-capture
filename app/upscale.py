@@ -215,12 +215,12 @@ def copies(src: str) -> dict[str, Path]:
     return {e: out_path(src, e) for e in ENGINES if out_path(src, e).exists()}
 
 
-def pick_copy(src: str, hz: float = 0) -> Path | None:
+def pick_copy(src: str, hz: float = 0, skip: tuple = ()) -> Path | None:
     """The 4K copy to play instead of `src` (None = none made yet). A screen of 100 Hz or more gets the
     smooth 4K 144 copy first; otherwise Best (Real-ESRGAN) before Fast (Anime4K), smooth last."""
     have = copies(src)
     order = ["smooth", "best", "fast"] if hz >= 100 else ["best", "fast", "smooth"]
-    return next((have[e] for e in order if e in have), None)
+    return next((have[e] for e in order if e in have and e not in skip), None)
 
 
 def original_of(path: str) -> Path | None:

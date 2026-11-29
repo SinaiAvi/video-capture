@@ -227,11 +227,52 @@ check("resume of the same file -> 206 with the rest", tag and r["code"] == 206 a
 r = call("/api/file/7/2", tok, headers={"Range": "bytes=10-", "If-Range": '"other-file"'})
 check("resume of another file (copy made meanwhile) -> 200 whole, never mixed", r["code"] == 200
       and r["body"] == K4.read_bytes())
+d = js(call("/api/downloaded", tok))
+check("episode list says which 4K copies exist (player's version menu)", d["shows"]["7"]["2"].get("copies")
+      == {"fast": 10000, "smooth": 6000} and d.get("play4k") is True, d["shows"]["7"]["2"])
+check("?copy=smooth / fast / original -> exactly that file", call("/api/file/7/2?copy=smooth", tok)["body"]
+      == SM.read_bytes() and call("/api/file/7/2?hz=120&copy=fast", tok)["body"] == K4.read_bytes()
+      and call("/api/file/7/2?copy=original", tok)["body"] == VIDEO.read_bytes())
+check("?copy= a copy that isn't there -> the original", call("/api/file/7/2?copy=best", tok)["body"] == VIDEO.read_bytes())
 w.m.settings["play_4k"] = False
 check("setting off -> the original", call("/api/file/7/2", tok)["body"] == VIDEO.read_bytes())
 w.m.settings.pop("play_4k")
 import shutil  # noqa: E402
 shutil.rmtree(K4.parent)
+
+print("\n--- a TV pairs without the QR code (asks, Allow on the PC), gets AniList from the PC")
+r = call("/api/ping")
+check("ping without the code: 'this is a Video Capture PC' (nothing else)", r["code"] == 200
+      and js(r).get("app") == "video-capture" and set(js(r)) == {"app", "name"}, js(r))
+check("everything else still needs the code", call("/api/downloaded")["code"] == 401
+      and call("/api/anilist")["code"] == 401)
+asked = []
+link.ask_pair = lambda device, ip, answer: asked.append((device, ip, answer))
+r = call("/api/pair", method="POST", body={"device": "Living room TV"})
+rid = js(r).get("request")
+check("pair request -> the PC asks 'Allow?'", r["code"] == 200 and rid and asked and asked[0][0] == "Living room TV",
+      (js(r), asked))
+check("waiting until the PC answers (no link yet)", js(call(f"/api/pair/{rid}")) == {"state": "waiting"})
+asked[0][2](True)
+r = js(call(f"/api/pair/{rid}"))
+check("allowed -> the same link the QR code holds (with the code)", r.get("state") == "ok"
+      and r.get("link", "").startswith("animetracker://pc-link?") and f"&t={tok}" in r["link"], r)
+check("the link is handed over only once", js(call(f"/api/pair/{rid}")) == {"state": "expired"})
+call("/api/pair", method="POST", body={"device": "Kid's TV"})
+rid2 = js(call("/api/pair", method="POST", body={"device": "Kid's TV"})).get("request")
+asked[-1][2](False)
+check("don't allow -> denied, no link", js(call(f"/api/pair/{rid2}")) == {"state": "denied"})
+check("unknown request -> expired", js(call("/api/pair/abcdefghijkl")) == {"state": "expired"})
+for _ in range(5):
+    r = call("/api/pair", method="POST", body={"device": "spam"})
+check("too many pairing requests from one address -> 429", r["code"] == 429, r["code"])
+link._pair_tries.clear()
+check("PC not signed in to AniList -> 404", call("/api/anilist", tok)["code"] == 404)
+Lib.token, Lib.user = "anilist-token-x", {"id": 5, "name": "me"}
+r = js(call("/api/anilist", tok))
+check("AniList sign-in handed to a linked device", r == {"token": "anilist-token-x", "user": {"id": 5, "name": "me"}}, r)
+r = call("/api/file/7/2?hz=120&smooth=0", tok)
+check("?smooth=0 (a TV that can't decode 4K 144) still plays", r["code"] == 200)
 
 print("\n--- resume position shared with the phone")
 V = str(VIDEO)

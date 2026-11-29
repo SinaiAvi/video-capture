@@ -6,17 +6,24 @@ forwarding). Off until switched on in Settings → Phone. Every request needs th
 `settings.json` `phone_token`), shown as a QR code in Settings; the phone scans it once.
 
     GET  /api/hello                 {"app": "video-capture", "api": 1, "name": <PC name>}
-    GET  /api/downloaded            {"shows": {"<AniList id>": {"<episode>": {"size": bytes, "name": file}}},
+    GET  /api/downloaded            {"shows": {"<AniList id>": {"<episode>": {"size": bytes, "name": file,
+                                     "copies": {"fast": bytes, ...} (4K copies, if any)}}}, "play4k": setting,
                                      "busy": [{"id", "ep", "state": "line"|"chrome"|"downloading", "progress"}]}
     GET  /api/status                auto-download: paused, Chrome seen, in Chrome now, line, history
     POST /api/download              {"id": <AniList id>, "episodes": [3, 4]} or {"id": .., "season": true}
                                     -> into the auto-download line (best free server, no window)
     GET  /api/file/<id>/<episode>   the downloaded file (HTTP range requests -> the phone can seek); its 4K copy
                                     when there is one (setting play_4k, upscale.pick_copy with ?hz=<phone's Hz>),
-                                    ?original=1 = the episode's own file. ETag + If-Range: a resumed copy never
+                                    ?original=1 = the episode's own file, ?smooth=0 = never the 4K 144 one,
+                                    ?copy=fast|best|smooth|original = that one (the player's version menu). ETag + If-Range: a resumed copy never
                                     mixes two files.
     GET  /api/position/<id>/<ep>    where that file was stopped (PC player, VLC & co., or the phone): pos, dur, updated
     POST /api/position              {"id", "ep", "pos", "dur", "final"} from the phone's player -> resume on the PC
+    GET  /api/anilist               the PC's AniList sign-in {token, user} (a TV has no browser to sign in)
+  Without the code (a TV finding and pairing with the PC - no camera for the QR code):
+    GET  /api/ping                  {"app": "video-capture", "name": <PC name>}: "is this a Video Capture PC?"
+    POST /api/pair                  {"device": "Living room TV"} -> {"request": id}; the PC asks "Allow?"
+    GET  /api/pair/<id>             {"state": "waiting"|"denied"|"expired"|"ok", "link": pc-link (once, if ok)}
     GET  /api/link/<id>/<ep>        the exact aniplus episode page (Library.watch_link): {url, exact, message}
     GET  /api/intro/<id>/<ep>?len=s intro / recap / credits times (AniSkip by MAL id, intros.py): {segments}
 
@@ -48,6 +55,8 @@ MAX_BODY = 64 * 1024
 BAD_LIMIT = 20          # wrong codes from one address within BAD_WINDOW -> locked out for BAD_WINDOW
 BAD_WINDOW = 600
 CHUNK = 256 * 1024
+PAIR_WAIT = 180         # a pairing request waits this long for "Allow" on the PC
+PAIR_LIMIT = 5          # pairing requests from one address within BAD_WINDOW
 
 
 def new_token() -> str:
@@ -146,6 +155,9 @@ class PhoneLink:
         self.last_phone = ""
         self._bad: dict[str, list[float]] = {}
         self._pages: dict[str, tuple] = {}   # aniplus episode page id -> (AniList id, episode) asked by the phone
+        self._pairs: dict[str, dict] = {}    # pairing requests (TV): id -> {state, device, ip, t}
+        self._pair_tries: dict[str, list[float]] = {}
+        self.ask_pair = self._ask_pair       # (device, ip, answer(bool)) - shows "Allow?" on the PC (tests replace it)
 
     # ------------------------------------------------------------------ settings
     @property
@@ -225,6 +237,69 @@ class PhoneLink:
         bad.append(now)
         return False
 
+    # ------------------------------------------------------------------ pairing without a camera (TV)
+    def pair_request(self, ip: str, device: str) -> dict:
+        """A TV asks to link: the PC shows "Allow?"; on yes the TV gets the same link the QR code holds."""
+        now = time.time()
+        tries = [t for t in self._pair_tries.get(ip, []) if now - t < BAD_WINDOW]
+        if len(tries) >= PAIR_LIMIT:
+            return {"error": "too many pairing requests - wait 10 minutes"}
+        self._pair_tries[ip] = tries + [now]
+        for k, p in list(self._pairs.items()):
+            if now - p["t"] > PAIR_WAIT or (p["ip"] == ip and p["state"] == "waiting"):
+                if p["state"] == "waiting":
+                    p["state"] = "expired"
+                if now - p["t"] > PAIR_WAIT * 2:
+                    self._pairs.pop(k, None)
+        device = (device or "A device").strip()[:60] or "A device"
+        rid = secrets.token_urlsafe(12)
+        self._pairs[rid] = {"state": "waiting", "device": device, "ip": ip, "t": now}
+
+        def answer(ok: bool, rid=rid):
+            p = self._pairs.get(rid)
+            if p and p["state"] == "waiting" and time.time() - p["t"] <= PAIR_WAIT:
+                p["state"] = "ok" if ok else "denied"
+                log.info("phone link: pairing %s from %s: %s", p["device"], ip, p["state"])
+        self.ask_pair(device, ip, answer)
+        return {"request": rid}
+
+    def pair_state(self, rid: str) -> dict:
+        p = self._pairs.get(rid)
+        if not p:
+            return {"state": "expired"}
+        if p["state"] == "waiting" and time.time() - p["t"] > PAIR_WAIT:
+            p["state"] = "expired"
+        if p["state"] == "ok":
+            self._pairs.pop(rid, None)   # the link is handed over once
+            return {"state": "ok", "link": self.link()}
+        return {"state": p["state"]}
+
+    def _ask_pair(self, device: str, ip: str, answer):
+        from PySide6.QtWidgets import QMessageBox
+        box = QMessageBox(QMessageBox.Question, "Link a device",
+                          f"\"{device}\" ({ip}) wants to link with this PC.\n\n"
+                          "It will see your downloads, play them, ask for downloads and use the AniList "
+                          "account this PC is signed in with.\n\nAllow it?",
+                          QMessageBox.Yes | QMessageBox.No, self.w if hasattr(self.w, "isVisible") else None)
+        box.button(QMessageBox.Yes).setText("Allow")
+        box.button(QMessageBox.No).setText("Don't allow")
+        box.setAttribute(Qt.WA_DeleteOnClose)
+        box.setWindowFlag(Qt.WindowStaysOnTopHint)
+        box.finished.connect(lambda r: answer(r == QMessageBox.Yes))
+        self._pair_box = box   # keep it alive (no parent window: Python would drop it at once)
+        box.show()
+        box.raise_()
+        box.activateWindow()
+        try:
+            self.w.notify("Video Capture", f"{device} wants to link with this PC - Allow?", False)
+        except Exception:   # noqa: BLE001
+            pass
+
+    def anilist(self) -> dict:
+        lib = self.w.lib
+        tok, user = getattr(lib, "token", None), getattr(lib, "user", None)
+        return {"token": tok, "user": user} if tok and user else {}
+
     # ------------------------------------------------------------------ answers (UI thread)
     def hello(self) -> dict:
         return {"app": "video-capture", "api": 1, "name": socket.gethostname()}
@@ -235,6 +310,7 @@ class PhoneLink:
         return (int(known[0]), int(known[1])) if known else (None, None)
 
     def downloaded(self) -> dict:
+        import upscale
         shows = {}
         for mid, eps in self.w.lib.downloaded(self.w.m.items).items():
             row = {}
@@ -244,9 +320,12 @@ class PhoneLink:
                 except OSError:
                     continue
                 row[str(ep)] = {"size": size, "name": Path(path).name}
+                have = upscale.copies(path)   # the player can pick: original or one of these
+                if have:
+                    row[str(ep)]["copies"] = {e: p.stat().st_size for e, p in have.items() if p.exists()}
             if row:
                 shows[str(mid)] = row
-        return {"shows": shows, "busy": self._busy()}
+        return {"shows": shows, "busy": self._busy(), "play4k": bool(self.settings.get("play_4k", True))}
 
     def _busy(self) -> list[dict]:
         out, seen = [], set()
@@ -410,12 +489,18 @@ class PhoneLink:
     def file_for(self, mid: int, ep: int) -> str | None:
         return self.w.lib.downloaded(self.w.m.items).get(mid, {}).get(ep)
 
-    def play_file_for(self, mid: int, ep: int, hz: float = 0, original: bool = False) -> str | None:
-        """The file the phone plays: the episode's 4K copy when there is one (like the PC's player)."""
+    def play_file_for(self, mid: int, ep: int, hz: float = 0, original: bool = False,
+                      no_smooth: bool = False, copy: str = "") -> str | None:
+        """The file the phone plays: the episode's 4K copy when there is one (like the PC's player).
+        no_smooth = the device can't decode 4K at 144 fps (most TVs): never the 4K 144 copy."""
         f = self.file_for(mid, ep)
+        if f and copy and not original:
+            import upscale
+            c = upscale.copies(f).get(copy)
+            return str(c) if c else f
         if f and not original and self.w.m.settings.get("play_4k", True):
             import upscale
-            c = upscale.pick_copy(f, hz)
+            c = upscale.pick_copy(f, hz, skip=("smooth",) if no_smooth else ())
             if c:
                 return str(c)
         return f
@@ -485,9 +570,20 @@ class _Handler(BaseHTTPRequestHandler):
         self.do_GET()
 
     def do_GET(self):
+        path = urlparse(self.path).path
+        if path == "/api/ping":   # no code: a TV looking for the PC on its network
+            return self._json(200, {"app": "video-capture", "name": socket.gethostname()})
+        m = re.fullmatch(r"/api/pair/([A-Za-z0-9_-]{8,40})", path)
+        if m:
+            r = self._ui(lambda: self.link.pair_state(m.group(1)))
+            return r is not None and self._json(200, r)
         if not self._auth():
             return
-        path = urlparse(self.path).path
+        if path == "/api/anilist":
+            r = self._ui(self.link.anilist)
+            if r is None:
+                return
+            return self._json(200, r) if r else self._json(404, {"error": "the PC isn't signed in to AniList"})
         if path == "/api/hello":
             return self._json(200, self.link.hello())
         if path == "/api/downloaded":
@@ -528,7 +624,9 @@ class _Handler(BaseHTTPRequestHandler):
             except ValueError:
                 hz = 0.0
             orig = (q.get("original") or ["0"])[0] == "1"
-            f = self._ui(lambda: self.link.play_file_for(mid, ep, hz, orig) or "")
+            no144 = (q.get("smooth") or ["1"])[0] == "0"
+            copy = (q.get("copy") or [""])[0]   # the player picked one: original / fast / best / smooth
+            f = self._ui(lambda: self.link.play_file_for(mid, ep, hz, orig or copy == "original", no144, copy) or "")
             if f is None:
                 return
             if not f or not os.path.isfile(f):
@@ -537,9 +635,20 @@ class _Handler(BaseHTTPRequestHandler):
         self._json(404, {"error": "not found"})
 
     def do_POST(self):
+        path = urlparse(self.path).path
+        if path == "/api/pair":   # no code yet: that's what pairing gets
+            try:
+                length = min(int(self.headers.get("Content-Length", "0")), 4096)
+                body = json.loads(self.rfile.read(length) or b"{}") if length > 0 else {}
+            except (ValueError, UnicodeDecodeError):
+                body = {}
+            ip = self.client_address[0]
+            r = self._ui(lambda: self.link.pair_request(ip, str((body or {}).get("device") or "")))
+            if r is None:
+                return
+            return self._json(429 if "error" in r else 200, r)
         if not self._auth():
             return
-        path = urlparse(self.path).path
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
