@@ -166,6 +166,12 @@ def chosen_gpu(settings: dict | None = None) -> dict | None:
     return pick
 
 
+def ncnn_threads(g: dict | None) -> list[str]:
+    """RIFE / Real-ESRGAN threads (load:process:save). Built-in graphics: one frame at a time - the default
+    1:2:2 can lose frames there (Vulkan errors), and it isn't faster on a small chip."""
+    return [] if g and g.get("kind") == "discrete" else ["-j", "1:1:1"]
+
+
 def gpu_text(g: dict | None) -> str:
     if not g:
         return "no Vulkan graphics chip found - 4K files can't be made here"
@@ -498,6 +504,30 @@ class Jobs(QObject):
             except Exception:  # noqa: BLE001
                 pass
 
+    def _check_frames(self, cmd: list, out: Path, want: int, what: str, cwd: str):
+        """RIFE / Real-ESRGAN can end "successfully" with frames missing (Vulkan errors like vkCreateFence -4 when
+        they work on several frames at once - seen on Intel Arc after a driver hiccup). Count what they wrote; if
+        short, do it again one frame at a time (-j 1:1:1); still short = the job fails instead of a broken file."""
+        def count():
+            try:
+                return sum(1 for _ in os.scandir(out))
+            except OSError:
+                return 0
+        if count() >= want:
+            return
+        got = count()
+        for f in list(os.scandir(out)):
+            os.unlink(f.path)
+        retry = [a for a in cmd]
+        if "-j" in retry:
+            retry[retry.index("-j") + 1] = "1:1:1"
+        else:
+            retry += ["-j", "1:1:1"]
+        self._wait(self._popen(retry, cwd=cwd, low=True), what + " (again, one frame at a time)")
+        if count() < want:
+            raise RuntimeError(f"{what} wrote only {count()} of {want} frames (first try {got}) - "
+                               "the graphics driver may need a restart (Win+Ctrl+Shift+B)")
+
     def _popen(self, cmd, cwd=None, low=False) -> subprocess.Popen:
         if self.stop.is_set():
             raise Stopped()
@@ -627,9 +657,9 @@ class Jobs(QObject):
                 if i == n_chunks - 1:   # the count was an estimate: the video ended a few frames earlier
                     break
                 raise RuntimeError(f"no frames read at {first / fps:.0f} s")
-            p = self._popen([exe, "-i", str(fin), "-o", str(fout), "-n", "realesr-animevideov3", "-s", str(scale),
-                             "-f", "png", *(["-g", str(gpu["index"])] if gpu else [])],
-                            cwd=str(Path(exe).parent), low=True)
+            ecmd = [exe, "-i", str(fin), "-o", str(fout), "-n", "realesr-animevideov3", "-s", str(scale),
+                    "-f", "png", *(["-g", str(gpu["index"])] if gpu else []), *ncnn_threads(gpu)]
+            p = self._popen(ecmd, cwd=str(Path(exe).parent), low=True)
             watch = threading.Event()
 
             def count_out(base=j["done"]):
@@ -647,6 +677,7 @@ class Jobs(QObject):
                 self._wait(p, "Real-ESRGAN")
             finally:
                 watch.set()
+            self._check_frames(ecmd, fout, sum(1 for _ in os.scandir(fin)), "Real-ESRGAN", str(Path(exe).parent))
             scale_vf = [] if info["h"] * scale == h else ["-vf", f"scale={w}:{h}:flags=lanczos"]
             tmp = seg.with_suffix(".tmp.mkv")
             self._wait(self._popen([ff_enc, "-v", "error", "-y", "-framerate", str(fps), "-start_number", "1",
@@ -747,8 +778,9 @@ class Jobs(QObject):
             j["new_pictures"] = j.get("new_pictures", 0) + len(kept)
             j["frames_seen"] = j.get("frames_seen", 0) + min(count, have)
             if nk > 1:
-                p = self._popen([exe, "-i", str(kin), "-o", str(kout), "-m", model, "-n", str(nk * mult),
-                                 *(["-g", str(gpu["index"])] if gpu else [])], cwd=str(Path(exe).parent), low=True)
+                rcmd = [exe, "-i", str(kin), "-o", str(kout), "-m", model, "-n", str(nk * mult),
+                        *(["-g", str(gpu["index"])] if gpu else []), *ncnn_threads(gpu)]
+                p = self._popen(rcmd, cwd=str(Path(exe).parent), low=True)
                 watch = threading.Event()
 
                 def count_out(base=j["done"], want=nk * mult):
@@ -767,6 +799,7 @@ class Jobs(QObject):
                     self._wait(p, "RIFE")
                 finally:
                     watch.set()
+                self._check_frames(rcmd, kout, nk * mult, "RIFE", str(Path(exe).parent))
                 name = lambda o: kout / f"{o + 1:08d}.png"      # noqa: E731
             else:
                 name = lambda o: kin / "00000001.png"            # noqa: E731
@@ -777,9 +810,10 @@ class Jobs(QObject):
                         os.link(name(o), kref / f"{o + 1:08d}.png")
                     except OSError:
                         shutil.copyfile(name(o), kref / f"{o + 1:08d}.png")
-                p = self._popen([esr, "-i", str(kref), "-o", str(kup), "-n", "realesr-animevideov3",
-                                 "-s", str(esr_scale), "-f", "png", *(["-g", str(gpu["index"])] if gpu else [])],
-                                cwd=str(Path(esr).parent), low=True)
+                ucmd = [esr, "-i", str(kref), "-o", str(kup), "-n", "realesr-animevideov3",
+                        "-s", str(esr_scale), "-f", "png", *(["-g", str(gpu["index"])] if gpu else []),
+                        *ncnn_threads(gpu)]
+                p = self._popen(ucmd, cwd=str(Path(esr).parent), low=True)
                 watch = threading.Event()
 
                 def count_up(base=j["done"] - int(count * rife_share) if nk > 1 else j["done"], want=len(used)):
@@ -798,6 +832,7 @@ class Jobs(QObject):
                     self._wait(p, "Real-ESRGAN")
                 finally:
                     watch.set()
+                self._check_frames(ucmd, kup, len(used), "Real-ESRGAN", str(Path(esr).parent))
                 name = lambda o: kup / f"{o + 1:08d}.png"          # noqa: E731
             for s_, o in enumerate(plan["slots"]):
                 try:

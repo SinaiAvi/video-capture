@@ -91,6 +91,29 @@ check("4K 144 Best is the slowest", upscale.DEFAULT_FPS[("smooth_best", 1080)] <
       and upscale.DEFAULT_FPS[("smooth_best", 1080)] < upscale.DEFAULT_FPS[("smooth", 1080)])
 upscale.chosen_gpu = real_chosen
 
+# ---------------------------------------------------------------- RIFE / Real-ESRGAN losing frames
+import sys  # noqa: E402
+fake = D / "fake_ncnn.py"   # writes 3 of 5 frames with several threads, all 5 one frame at a time (like RIFE did)
+fake.write_text("import sys, pathlib\nout = pathlib.Path(sys.argv[1])\nn = 5 if '1:1:1' in sys.argv else 3\n"
+                "for i in range(n):\n    (out / f'{i:08d}.png').write_bytes(b'x')\n", encoding="utf-8")
+fo = D / "fake_out"
+fo.mkdir()
+Jc = upscale.Jobs(data_dir=D / "data_chk", settings={})
+(fo / "a.png").write_bytes(b"x")
+for i in range(2):
+    (fo / f"{i:08d}.png").write_bytes(b"x")
+Jc._check_frames([sys.executable, str(fake), str(fo)], fo, 5, "RIFE", str(D))
+check("frames missing after RIFE -> done again one frame at a time, all there",
+      sorted(p.name for p in fo.iterdir()) == [f"{i:08d}.png" for i in range(5)], sorted(p.name for p in fo.iterdir()))
+try:
+    Jc._check_frames([sys.executable, str(fake), str(fo), "-j", "1:2:2"], fo, 7, "RIFE", str(D))
+    ok = False
+except RuntimeError as e:
+    ok = "only 5 of 7" in str(e)
+check("still missing -> the job fails (no broken file)", ok)
+check("built-in graphics: one frame at a time; a graphics card: the default",
+      upscale.ncnn_threads({"kind": "integrated"}) == ["-j", "1:1:1"] and upscale.ncnn_threads({"kind": "discrete"}) == [])
+
 # ---------------------------------------------------------------- the screen's refresh rate
 check("24 fps fits 144 / 120 / 48 Hz evenly, not 60", display_hz.evenly(144, 23.976) and display_hz.evenly(120, 23.976)
       and display_hz.evenly(48, 23.976) and not display_hz.evenly(60, 23.976))
