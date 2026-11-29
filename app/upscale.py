@@ -623,6 +623,10 @@ class Jobs(QObject):
             self._wait(self._popen([ff, "-v", "error", "-y", *seek, "-i", j["src"], "-map", "0:v:0",
                                     "-frames:v", str(count), "-fps_mode", "passthrough", str(fin / "%06d.png")]),
                        "ffmpeg (frames)")
+            if not any(fin.iterdir()):
+                if i == n_chunks - 1:   # the count was an estimate: the video ended a few frames earlier
+                    break
+                raise RuntimeError(f"no frames read at {first / fps:.0f} s")
             p = self._popen([exe, "-i", str(fin), "-o", str(fout), "-n", "realesr-animevideov3", "-s", str(scale),
                              "-f", "png", *(["-g", str(gpu["index"])] if gpu else [])],
                             cwd=str(Path(exe).parent), low=True)
@@ -658,7 +662,8 @@ class Jobs(QObject):
         for d in ("in", "out"):
             shutil.rmtree(work / d, ignore_errors=True)
         lst = work / "list.txt"
-        lst.write_text("".join(f"file 'seg_{i:05d}.mkv'\n" for i in range(n_chunks)), encoding="utf-8")
+        lst.write_text("".join(f"file 'seg_{i:05d}.mkv'\n" for i in range(n_chunks)
+                               if (work / f"seg_{i:05d}.mkv").exists()), encoding="utf-8")
         out = Path(j["out"])
         out.parent.mkdir(parents=True, exist_ok=True)
         part = Path(str(out) + ".part.mkv")
@@ -686,6 +691,12 @@ class Jobs(QObject):
         if not info["h"]:
             raise RuntimeError("can't read the video")
         fps, total, mult = info["fps"], info["frames"], int(j.get("mult") or 6)
+        # a 60 (or 50 / 30) fps file of 24 fps anime (repeated frames): back to 23.976 first, else 6x = 360 fps
+        resample = ""
+        if fps > 31:
+            fps = Fraction(24000, 1001)
+            total = int(info["duration"] * fps)
+            resample = f"fps={fps.numerator}/{fps.denominator},"
         if j.get("limit"):                                   # (tests / samples: only the first N frames)
             total = min(total, int(j["limit"]))
         w, h = out_size(info["w"], info["h"])
@@ -717,7 +728,7 @@ class Jobs(QObject):
                 shutil.rmtree(d, ignore_errors=True)
                 d.mkdir()
             seek = [] if first == 0 else ["-ss", f"{(first - 0.5) / fps:.4f}"]
-            graph = (f"[0:v]trim=end_frame={count + ahead},setpts=N,split=3[a][b][c];"
+            graph = (f"[0:v]{resample}trim=end_frame={count + ahead},setpts=N,split=3[a][b][c];"
                      f"[b]mpdecimate,showinfo@dup[bo];[c]select='gte(scene\\,0)',metadata@cut=print:key=lavfi.scene_score[co]")
             log = self._wait(self._popen([ff, "-hide_banner", "-v", "info", "-y", *seek, "-i", j["src"],
                                           "-filter_complex", graph, "-map", "[a]", "-fps_mode", "passthrough",
@@ -725,6 +736,8 @@ class Jobs(QObject):
                                           "-map", "[co]", "-f", "null", "-"]), "ffmpeg (frames)")
             have = len(os.listdir(fin))
             if not have:
+                if i == n_chunks - 1:   # the count was an estimate: the video ended a few frames earlier
+                    break
                 raise RuntimeError(f"no frames read at {first / fps:.0f} s")
             kept, cuts = smooth_marks(log)
             plan = smooth_plan(have, min(count, have), kept, cuts, mult)
@@ -813,7 +826,8 @@ class Jobs(QObject):
         for d in ("in", "kin", "kout", "seq", "kref", "kup"):
             shutil.rmtree(work / d, ignore_errors=True)
         lst = work / "list.txt"
-        lst.write_text("".join(f"file 'seg_{i:05d}.mkv'\n" for i in range(n_chunks)), encoding="utf-8")
+        lst.write_text("".join(f"file 'seg_{i:05d}.mkv'\n" for i in range(n_chunks)
+                               if (work / f"seg_{i:05d}.mkv").exists()), encoding="utf-8")
         out = Path(j["out"])
         out.parent.mkdir(parents=True, exist_ok=True)
         part = Path(str(out) + ".part.mkv")

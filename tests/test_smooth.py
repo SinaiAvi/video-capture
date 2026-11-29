@@ -168,6 +168,43 @@ if tools_ok:
               and upscale.pick_copy(str(src), 144).name.endswith("[4K 144 Best].mkv"), upscale.copies(str(src)))
         check("a copy maps back to its episode", upscale.original_of(str(outb)) == src)
 
+# ---------------------------------------------------------------- 60 fps files (24 fps anime with repeated frames)
+if tools_ok and upscale.esrgan_exe():
+    s60 = D / "lib" / "Show60" / "Show60 S01E01.mkv"
+    s60.parent.mkdir(parents=True)
+    # 2.0 s of video, 2.1 s of sound: the length says 126 frames, there are 120 -> the last piece is empty
+    subprocess.run([FF, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=12,fps=60", "-f", "lavfi",
+                    "-i", "sine=f=440", "-t:v", "2.0", "-t:a", "2.1", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-shortest", str(s60)], check=True)
+    subprocess.run([FF, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=12,fps=60", "-f", "lavfi",
+                    "-i", "sine=f=440", "-map", "0:v", "-map", "1:a", "-t", "2.0", "-c:v", "libx264",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", str(s60.with_name("tmp.mkv"))], check=True)
+    subprocess.run([FF, "-v", "error", "-y", "-i", str(s60.with_name("tmp.mkv")), "-f", "lavfi", "-i",
+                    "anullsrc=r=48000:cl=stereo", "-map", "0:v", "-filter_complex",
+                    "[0:a][1:a]concat=n=2:v=0:a=1,atrim=end=2.1[a]", "-map", "[a]", "-c:v", "copy", "-c:a", "aac",
+                    str(s60)], check=True)
+    i60 = upscale.probe(str(s60))
+    check("test file: 60 fps, the length promises more frames than there are", i60["fps"] == 60
+          and i60["frames"] > 120, i60)
+    for eng in ("best", "smooth"):
+        j = J.add(str(s60), eng, "fast", mult=6)
+        t0 = time.time()
+        while j["status"] in ("queued", "running") and time.time() - t0 < 900:
+            app.processEvents()
+            time.sleep(0.2)
+        check(f"60 fps file, {eng}: done although the last piece is empty", j["status"] == "done", j.get("error"))
+        if Path(j["out"]).exists():
+            r = subprocess.run([find_tool("ffprobe"), "-v", "error", "-count_frames", "-select_streams", "v:0",
+                                "-show_entries", "stream=avg_frame_rate,nb_read_frames", "-of", "compact",
+                                j["out"]], capture_output=True, text=True).stdout
+            n = int(r.split("nb_read_frames=")[1].split("|")[0].strip())
+            num, den = (int(v) for v in r.split("avg_frame_rate=")[1].split("|")[0].strip().split("/"))
+            if eng == "best":
+                check("60 fps Best: all 120 frames, 60 fps", n == 120 and num / den == 60, r)
+            else:
+                check("60 fps 4K 144: back to 24 first -> 143.86 fps (not 360), 6 x 48 frames",
+                      abs(num / den - 143.856) < 0.3 and abs(n - 288) <= 12, r)
+
 # ---------------------------------------------------------------- Auto 4K for a series
 import auto_download  # noqa: E402
 
