@@ -42,6 +42,28 @@ class DEVMODEW(ctypes.Structure):
                 ("dmPanningWidth", wintypes.DWORD), ("dmPanningHeight", wintypes.DWORD)]
 
 
+class _MONITORINFOEXW(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD), ("szDevice", wintypes.WCHAR * 32)]
+
+
+def device_of_window(hwnd: int) -> str | None:
+    """The Windows display device a window is (mostly) on, e.g. DISPLAY2; None = unknown."""
+    if sys.platform != "win32" or not hwnd:
+        return None
+    try:
+        u = ctypes.windll.user32
+        u.MonitorFromWindow.restype = wintypes.HMONITOR
+        u.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        mon = u.MonitorFromWindow(hwnd, 2)   # MONITOR_DEFAULTTONEAREST
+        mi = _MONITORINFOEXW()
+        mi.cbSize = ctypes.sizeof(_MONITORINFOEXW)
+        u.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
+        return mi.szDevice if mon and u.GetMonitorInfoW(mon, ctypes.byref(mi)) else None
+    except (OSError, AttributeError):
+        return None
+
+
 def _mode(dev: str | None, i: int) -> DEVMODEW | None:
     if sys.platform != "win32":
         return None

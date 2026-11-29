@@ -48,6 +48,7 @@ TARGET_H = 2160
 CHUNK_S = 5.0          # Real-ESRGAN piece length (5 s at 24 fps = 120 frames, ~1.2 GB of 4K PNGs at most)
 JOBS_FILE = "upscale_jobs.json"
 SUB_EXT = (".srt", ".ass", ".ssa", ".vtt")
+VIDEO_EXT = (".mkv", ".mp4", ".avi", ".webm", ".m4v", ".mov", ".ts", ".wmv")
 ENGINES = {"fast": "Fast 4K file (Anime4K)", "best": "Best 4K file (Real-ESRGAN)",
            "smooth": "4K 144 file (smooth motion + Anime4K)"}
 ENGINE_TAG = {"fast": "4K Anime4K", "best": "4K Real-ESRGAN", "smooth": "4K 144"}
@@ -212,6 +213,30 @@ def out_path(src: str, engine: str = "fast") -> Path:
 def copies(src: str) -> dict[str, Path]:
     """The 4K copies that exist of this episode: {engine: path}."""
     return {e: out_path(src, e) for e in ENGINES if out_path(src, e).exists()}
+
+
+def pick_copy(src: str, hz: float = 0) -> Path | None:
+    """The 4K copy to play instead of `src` (None = none made yet). A screen of 100 Hz or more gets the
+    smooth 4K 144 copy first; otherwise Best (Real-ESRGAN) before Fast (Anime4K), smooth last."""
+    have = copies(src)
+    order = ["smooth", "best", "fast"] if hz >= 100 else ["best", "fast", "smooth"]
+    return next((have[e] for e in order if e in have), None)
+
+
+def original_of(path: str) -> Path | None:
+    """`Show\\4K\\Show S01E01 [4K Anime4K].mkv` -> `Show\\Show S01E01.<ext>` if it's there, else None."""
+    p = Path(path)
+    if p.parent.name != "4K":
+        return None
+    stem = p.stem
+    tag = next((t for t in ENGINE_TAG.values() if stem.endswith(f" [{t}]")), None)
+    if not tag:
+        return None
+    stem = stem[:-len(f" [{tag}]")]
+    for f in sorted(p.parent.parent.glob(glob.escape(stem) + ".*")):
+        if f.is_file() and f.suffix.lower() in VIDEO_EXT:
+            return f
+    return None
 
 
 def estimate(engine: str, height: int, duration: float, speeds: dict | None = None) -> dict:

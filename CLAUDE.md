@@ -243,6 +243,14 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
        `auto_4k` {AniList id: engine}): choosing one queues the downloaded episodes you haven't watched;
        every later finished download of that show (`AutoDownloader.auto_4k` via `finish_hooks`,
        `lib.file_episode`) is queued too. "Download the whole season and make 4K copies" = that + auto season.
+     * **The 4K copy plays first** (2026-11-29, user: "playing ... a video that has a 4k copy should start it
+       and not original. in both phone and pc"). Setting `play_4k` (default on; Picture menu toggle).
+       `upscale.pick_copy(src, hz)`: screen ≥ 100 Hz → smooth 4K 144 first, else Best > Fast > smooth.
+       `gui.play_file` is the one door: it swaps in the copy (PC: the screen's best rate from `display_hz.rates`)
+       but keeps watched / resume / next episode / player memory (`PlayerWindow(source=)` = `self.src`) on the
+       episode's own file; a copy opened by name maps back via `upscale.original_of`. 4K menus also have
+       "Play the original". Phone: `/api/file` sends the copy too (`?hz=` = phone screen, `?original=1` when
+       the phone can't decode it), with ETag + If-Range so a resumed "Save to phone" never mixes two files.
      * Screen refresh rate (`display_hz.py`, Win32 EnumDisplaySettings / ChangeDisplaySettingsEx; Windows lists
        only modes screen + cable can do): Picture menu "Screen: N Hz (can do M)", "Switch this screen to M Hz"
        (kept in Windows), "Full screen: switch the screen to the Hz that fits the video" (`player_auto_hz`;

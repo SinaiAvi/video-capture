@@ -208,6 +208,31 @@ check("parse_range edge cases", phone_link.parse_range(None, 10) is None and pho
       == (2, 9) and phone_link.parse_range("bytes=0-99", 10) == (0, 9) and phone_link.parse_range("bytes=x", 10)
       == (-1, -1) and phone_link.parse_range("bytes=-0", 10) == (-1, -1))
 
+print("\n--- the 4K copy is what the phone plays")
+K4 = DIR / "4K" / "Rock S01E02 [4K Anime4K].mkv"
+K4.parent.mkdir(exist_ok=True)
+K4.write_bytes(b"4K" * 5000)
+SM = DIR / "4K" / "Rock S01E02 [4K 144].mkv"
+SM.write_bytes(b"SM" * 3000)
+r = call("/api/file/7/2", tok)
+check("4K copy sent instead of the episode (60 Hz phone: not the 144 one)", r["code"] == 200
+      and r["body"] == K4.read_bytes(), len(r["body"]))
+r = call("/api/file/7/2?hz=120", tok)
+check("120 Hz phone: the smooth 4K 144 copy", r["body"] == SM.read_bytes(), len(r["body"]))
+r = call("/api/file/7/2?hz=120&original=1", tok)
+check("?original=1 -> the episode's own file (phone can't decode the 4K one)", r["body"] == VIDEO.read_bytes())
+tag = call("/api/file/7/2", tok)["headers"].get("ETag")
+r = call("/api/file/7/2", tok, headers={"Range": "bytes=10-", "If-Range": tag})
+check("resume of the same file -> 206 with the rest", tag and r["code"] == 206 and r["body"] == K4.read_bytes()[10:])
+r = call("/api/file/7/2", tok, headers={"Range": "bytes=10-", "If-Range": '"other-file"'})
+check("resume of another file (copy made meanwhile) -> 200 whole, never mixed", r["code"] == 200
+      and r["body"] == K4.read_bytes())
+w.m.settings["play_4k"] = False
+check("setting off -> the original", call("/api/file/7/2", tok)["body"] == VIDEO.read_bytes())
+w.m.settings.pop("play_4k")
+import shutil  # noqa: E402
+shutil.rmtree(K4.parent)
+
 print("\n--- resume position shared with the phone")
 V = str(VIDEO)
 w.lib.local_progress[V] = {"pos": 480.0, "dur": 1400.0, "updated": 1000, "player": "VLC"}

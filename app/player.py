@@ -266,10 +266,11 @@ class LinePickDialog(QDialog):
 class PlayerWindow(QWidget):
     def __init__(self, path: str, title: str = "", colors: dict | None = None, resume: float = 0.0,
                  on_watched=None, on_position=None, on_next=None, settings: dict | None = None,
-                 save_settings=None, segments_loader=None, memory_file=None):
+                 save_settings=None, segments_loader=None, memory_file=None, source: str = ""):
         super().__init__()
         self.setAttribute(Qt.WA_DeleteOnClose)
-        self.path = Path(path)
+        self.path = Path(path)                          # the file shown (maybe its 4K copy)
+        self.src = Path(source) if source else self.path  # the episode's own file: choices, 4K copies
         self.colors = colors or theme.DARK
         self.on_watched, self.on_position, self.on_next = on_watched, on_position, on_next
         self.settings = settings if settings is not None else {}
@@ -278,8 +279,8 @@ class PlayerWindow(QWidget):
             from paths import DATA_DIR
             memory_file = DATA_DIR / "player.json"
         self.memory = PlayerMemory(memory_file)
-        self.mem_file = self.memory.file(self.path)
-        self.mem_show = self.memory.show(self.path)
+        self.mem_file = self.memory.file(self.src)
+        self.mem_show = self.memory.show(self.src)
         # intro / recap / credits times from AniSkip / IntroDB: segments_loader(duration_sec) -> [segments]
         self.segments_loader = segments_loader
         self.segments: list = []
@@ -599,6 +600,11 @@ class PlayerWindow(QWidget):
         self.hz_auto_action.setCheckable(True)
         self.hz_auto_action.setChecked(bool(self.settings.get("player_auto_hz")))
         self.hz_auto_action.toggled.connect(self._auto_hz_toggled)
+        pic.addSeparator()
+        self.play4k_action = pic.addAction("Play the 4K copy when an episode has one (PC and phone)")
+        self.play4k_action.setCheckable(True)
+        self.play4k_action.setChecked(self.settings.get("play_4k", True))
+        self.play4k_action.toggled.connect(self._play4k_toggled)
         pic.aboutToShow.connect(self._gpu_line)
         self.sharp_action = self.pic_actions["sharpen"]
         m.addAction("Mini player\tP", self.toggle_pip)
@@ -955,13 +961,17 @@ class PlayerWindow(QWidget):
     def _audio_chosen(self, i: int):
         self.player.setActiveAudioTrack(i)
         tracks = self.player.audioTracks()
-        self.memory.remember(self.path, audio=i)
+        self.memory.remember(self.src, audio=i)
         if 0 <= i < len(tracks) and _lang(tracks[i]):
-            self.memory.remember_show(self.path, audio_lang=_lang(tracks[i]))
+            self.memory.remember_show(self.src, audio_lang=_lang(tracks[i]))
 
     # ------------------------------------------------------------------ choosing subtitles
     def _initial_subtitles(self):
-        for f in find_subtitle_files(self.path):  # same-name files next to the video
+        files = find_subtitle_files(self.path)  # same-name files next to the video (and the episode, for a 4K copy)
+        if self.src != self.path:
+            files += [f for f in find_subtitle_files(self.src)
+                      if Path(f).name[len(self.src.stem):] not in {Path(g).name[len(self.path.stem):] for g in files}]
+        for f in files:
             self.load_subtitle_file(f, select=False)
         want = self.mem_file.get("sub")
         if want:
@@ -1045,15 +1055,15 @@ class PlayerWindow(QWidget):
     def _remember_choice(self):
         data = self._sub_choice or "off"
         kind, _, val = data.partition(":")
-        self.memory.remember(self.path, sub=data)
+        self.memory.remember(self.src, sub=data)
         if kind == "file":
-            self.memory.remember_show(self.path, sub_kind="file", sub_lang=sub_lang(val, self.path))
+            self.memory.remember_show(self.src, sub_kind="file", sub_lang=sub_lang(val, self.src))
         elif kind == "emb":
             tracks = self.player.subtitleTracks()
             lang = _lang(tracks[int(val)]) if int(val) < len(tracks) else ""
-            self.memory.remember_show(self.path, sub_kind="emb", sub_lang=lang)
+            self.memory.remember_show(self.src, sub_kind="emb", sub_lang=lang)
         else:
-            self.memory.remember_show(self.path, sub_kind="off")
+            self.memory.remember_show(self.src, sub_kind="off")
 
     def _apply_choice(self, data: str):
         data = data or "off"
@@ -1203,8 +1213,8 @@ class PlayerWindow(QWidget):
         self._save_timer.start(800)
 
     def _remember_delay(self):
-        self.memory.remember(self.path, delay=round(self.sub_delay, 2))
-        self.memory.remember_show(self.path, delay=round(self.sub_delay, 2))
+        self.memory.remember(self.src, delay=round(self.sub_delay, 2))
+        self.memory.remember_show(self.src, delay=round(self.sub_delay, 2))
 
     # ------------------------------------------------------------------ automatic sync
     def _sources(self, exclude: str | None = None) -> list[tuple[str, str]]:
@@ -2033,8 +2043,11 @@ class PlayerWindow(QWidget):
 
     # ------------------------------------------------------------------ the screen's refresh rate (Hz)
     def _screen_dev(self) -> str | None:
-        sc = self.screen()
-        return sc.name() if sc is not None else None
+        import display_hz
+        try:
+            return display_hz.device_of_window(int(self.winId()))   # None = the main screen
+        except (TypeError, ValueError, RuntimeError):
+            return None
 
     def video_fps(self) -> float:
         try:
@@ -2076,6 +2089,12 @@ class PlayerWindow(QWidget):
         ok, why = display_hz.set_hz(self._screen_dev(), d["best"], keep=True)
         self.show_toast(f"Screen switched to {d['best']} Hz." if ok else f"Couldn't switch to {d['best']} Hz: {why}",
                         ms=4000)
+
+    def _play4k_toggled(self, on: bool):
+        self.settings["play_4k"] = bool(on)
+        self.save_settings()
+        self.show_toast("4K copies play first from now on." if on else
+                        "The original files play from now on (4K copies only from their menu).", ms=3000)
 
     def _auto_hz_toggled(self, on: bool):
         self.settings["player_auto_hz"] = bool(on)
@@ -2133,10 +2152,13 @@ class PlayerWindow(QWidget):
         if engine in ("fast", "smooth") and not upscale.placebo_ffmpeg():
             self.show_toast("A Fast 4K copy needs the full ffmpeg: winget install Gyan.FFmpeg", ms=5000)
             return
-        if "4K" in self.path.parent.name:
+        if self.src.parent.name == "4K":
             self.show_toast("This is a 4K copy already.", ms=2500)
             return
-        upscale.jobs(self.settings, self.save_settings).add(str(self.path), engine,
+        if engine in upscale.copies(str(self.src)):
+            self.show_toast("That 4K copy is made already.", ms=2500)
+            return
+        upscale.jobs(self.settings, self.save_settings).add(str(self.src), engine,
                                                              self.settings.get("player_anime4k") or "balanced",
                                                              mult=upscale.smooth_mult(self.settings))
         name = {"fast": "Fast", "best": "Best", "smooth": "4K 144, smooth"}.get(engine, engine)
@@ -2154,7 +2176,7 @@ class PlayerWindow(QWidget):
             self.level_actions[level].setChecked(True)
             self.set_picture("anime4k")
 
-        upscale_dialog.UpscaleDialog(self, source=str(self.path), settings=self.settings, save_settings=self.save_settings,
+        upscale_dialog.UpscaleDialog(self, source=str(self.src), settings=self.settings, save_settings=self.save_settings,
                                      colors=self.colors, at=self.player.position() / 1000,
                                      on_use_live=use_live).exec()
         if was_playing:

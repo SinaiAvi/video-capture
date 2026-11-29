@@ -77,9 +77,13 @@ def add_actions(menu, parent, paths: list[str], window, mid: int | None = None, 
     if not (upscale.rife_exe() and upscale.placebo_ffmpeg()):
         smooth.setEnabled(False)
     if len(paths) == 1:
-        for eng, out in upscale.copies(paths[0]).items():
+        have = upscale.copies(paths[0])
+        for eng, out in have.items():
             menu.addAction(f"Play the 4K copy ({out.stem.rsplit('[', 1)[-1].rstrip(']')})",
                            lambda o=str(out): window.play_file(o, mid, ep))
+        if have:
+            menu.addAction("Play the original (not the 4K copy)",
+                           lambda: window.play_file(paths[0], mid, ep, original=True))
 
         def compare():
             import upscale_dialog

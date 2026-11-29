@@ -46,6 +46,26 @@ check("120 Hz setting = 5 frames each, else 6", upscale.smooth_mult({"smooth_hz"
       and upscale.smooth_mult({}) == 6)
 check("file name", upscale.out_path(r"C:\x\Show S01E01.mkv", "smooth").name == "Show S01E01 [4K 144].mkv")
 
+# ---------------------------------------------------------------- which file plays: the 4K copy first
+pk = D / "pick" / "Show S01E05.mp4"
+(pk.parent / "4K").mkdir(parents=True)
+pk.write_bytes(b"x")
+check("no copy -> None", upscale.pick_copy(str(pk), 144) is None)
+fast_c = upscale.out_path(str(pk), "fast")
+fast_c.write_bytes(b"x")
+check("only Fast -> Fast", upscale.pick_copy(str(pk), 60) == fast_c)
+best_c = upscale.out_path(str(pk), "best")
+best_c.write_bytes(b"x")
+sm_c = upscale.out_path(str(pk), "smooth")
+sm_c.write_bytes(b"x")
+check("60 Hz screen: Best before Fast, 144 last", upscale.pick_copy(str(pk), 60) == best_c)
+check("120/144 Hz screen: the smooth 4K 144 copy", upscale.pick_copy(str(pk), 120) == sm_c
+      and upscale.pick_copy(str(pk), 144) == sm_c)
+check("copy -> the episode's own file (any extension)", upscale.original_of(str(sm_c)) == pk
+      and upscale.original_of(str(fast_c)) == pk)
+check("not a copy -> None", upscale.original_of(str(pk)) is None
+      and upscale.original_of(str(pk.parent / "4K" / "Other [4K Anime4K].mkv")) is None)
+
 # ---------------------------------------------------------------- the screen's refresh rate
 check("24 fps fits 144 / 120 / 48 Hz evenly, not 60", display_hz.evenly(144, 23.976) and display_hz.evenly(120, 23.976)
       and display_hz.evenly(48, 23.976) and not display_hz.evenly(60, 23.976))
@@ -152,4 +172,57 @@ four.write_bytes(b"x")
 added = upscale_menu.queue(M.settings, lambda: None, [str(four), str(src)], "smooth")
 check("queue: skips 4K files themselves and ones that have that copy", added == ([] if tools_ok else [str(src)]),
       added)
+
+# ---------------------------------------------------------------- the PC's player opens the 4K copy
+import gui  # noqa: E402
+import player  # noqa: E402
+opened = []
+
+
+class FakePlayer:
+    def __init__(self, path, title, *a, source="", **k):
+        opened.append((Path(path), title, Path(source)))
+
+        class Sig:
+            def connect(self, f):
+                pass
+        self.destroyed = Sig()
+
+    def take_state(self, st):
+        pass
+
+
+class PM:
+    settings = {}
+
+    def save_settings(self):
+        pass
+
+
+class PL:
+    entries, resume = {}, {}
+
+    def progress_of(self, path):
+        return {}
+
+    def save(self):
+        pass
+
+
+class PW:
+    m, lib, colors, players = PM(), PL(), {}, []
+
+
+player.PlayerWindow = FakePlayer
+gui.MainWindow.play_file(PW(), str(pk))
+check("PC player: the 4K copy plays, the episode's own file keeps watched/resume", opened
+      and opened[-1][0].parent.name == "4K" and opened[-1][2] == pk, opened)
+gui.MainWindow.play_file(PW(), str(pk), original=True)
+check("'Play the original' plays the original", opened[-1][0] == pk, opened[-1])
+gui.MainWindow.play_file(PW(), str(fast_c))
+check("a copy asked for by name plays that copy, bookkeeping on the episode", opened[-1][0] == fast_c
+      and opened[-1][2] == pk and "4K Anime4K" in opened[-1][1], opened[-1])
+PM.settings = {"play_4k": False}
+gui.MainWindow.play_file(PW(), str(pk))
+check("setting off -> the original", opened[-1][0] == pk)
 finish()

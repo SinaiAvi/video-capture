@@ -745,10 +745,24 @@ class MainWindow(QMainWindow):
             self.notify("Anime Tracker", text, False)
 
     def play_file(self, path: str, media_id: int | None = None, episode: int | None = None,
-                  page_url: str = "", page_title: str = "", like: dict | None = None):
+                  page_url: str = "", page_title: str = "", like: dict | None = None, original: bool = False):
         """Open the built-in player. Near the end the episode is marked watched on AniList."""
         from library import ppath
         path = ppath(path)   # one spelling per file: positions saved from any page are found from any page
+        play = path          # the file shown: the episode itself, or its 4K copy
+        import upscale
+        orig = upscale.original_of(path)
+        if orig:             # asked for a 4K copy: watched / resume / next stay on the episode's own file
+            path = ppath(str(orig))
+        elif not original and self.m.settings.get("play_4k", True):
+            try:
+                import display_hz
+                hz = max(display_hz.rates(None) or [0])   # what the screen can do (the Hz switch gets it there)
+            except Exception:   # noqa: BLE001
+                hz = 0
+            c = upscale.pick_copy(path, hz)
+            if c:
+                play = str(c)
         try:
             from player import PlayerWindow
         except ImportError:
@@ -809,8 +823,10 @@ class MainWindow(QMainWindow):
             next_ep = (lambda state=None: self.play_file(str(nxt), like=state)) if nxt else None
         prog = lib.progress_of(path)   # built-in player or VLC & co., whichever stopped later
         start = 0.0 if prog.get("watched") else float(prog.get("pos") or 0)
-        p = PlayerWindow(path, title, self.colors, start if start > 30 else 0.0, on_watched=watched,
-                         on_position=position, on_next=next_ep,
+        if play != path:
+            title += " · " + Path(play).stem.rsplit("[", 1)[-1].rstrip("]")
+        p = PlayerWindow(play, title, self.colors, start if start > 30 else 0.0, on_watched=watched,
+                         on_position=position, on_next=next_ep, source=path,
                          settings=self.m.settings, save_settings=self.m.save_settings, segments_loader=segments)
         self.players = [x for x in self.players if isValid(x)] + [p]
         p.destroyed.connect(lambda *_: lib.save())

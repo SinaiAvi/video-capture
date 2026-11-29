@@ -11,7 +11,10 @@ forwarding). Off until switched on in Settings → Phone. Every request needs th
     GET  /api/status                auto-download: paused, Chrome seen, in Chrome now, line, history
     POST /api/download              {"id": <AniList id>, "episodes": [3, 4]} or {"id": .., "season": true}
                                     -> into the auto-download line (best free server, no window)
-    GET  /api/file/<id>/<episode>   the downloaded file (HTTP range requests -> the phone can seek)
+    GET  /api/file/<id>/<episode>   the downloaded file (HTTP range requests -> the phone can seek); its 4K copy
+                                    when there is one (setting play_4k, upscale.pick_copy with ?hz=<phone's Hz>),
+                                    ?original=1 = the episode's own file. ETag + If-Range: a resumed copy never
+                                    mixes two files.
     GET  /api/position/<id>/<ep>    where that file was stopped (PC player, VLC & co., or the phone): pos, dur, updated
     POST /api/position              {"id", "ep", "pos", "dur", "final"} from the phone's player -> resume on the PC
     GET  /api/link/<id>/<ep>        the exact aniplus episode page (Library.watch_link): {url, exact, message}
@@ -407,6 +410,16 @@ class PhoneLink:
     def file_for(self, mid: int, ep: int) -> str | None:
         return self.w.lib.downloaded(self.w.m.items).get(mid, {}).get(ep)
 
+    def play_file_for(self, mid: int, ep: int, hz: float = 0, original: bool = False) -> str | None:
+        """The file the phone plays: the episode's 4K copy when there is one (like the PC's player)."""
+        f = self.file_for(mid, ep)
+        if f and not original and self.w.m.settings.get("play_4k", True):
+            import upscale
+            c = upscale.pick_copy(f, hz)
+            if c:
+                return str(c)
+        return f
+
 
 class _Server(ThreadingHTTPServer):
     allow_reuse_address = False
@@ -509,7 +522,13 @@ class _Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(r"/api/file/(\d+)/(\d+)", path)
         if m:
             mid, ep = int(m.group(1)), int(m.group(2))
-            f = self._ui(lambda: self.link.file_for(mid, ep) or "")
+            q = parse_qs(urlparse(self.path).query)
+            try:
+                hz = float((q.get("hz") or ["0"])[0])
+            except ValueError:
+                hz = 0.0
+            orig = (q.get("original") or ["0"])[0] == "1"
+            f = self._ui(lambda: self.link.play_file_for(mid, ep, hz, orig) or "")
             if f is None:
                 return
             if not f or not os.path.isfile(f):
@@ -561,8 +580,12 @@ class _Handler(BaseHTTPRequestHandler):
         return self._json(200, {"url": url, "exact": "/episode/" in url, "message": got["message"]})
 
     def _send_file(self, f: str):
-        size = os.path.getsize(f)
+        st = os.stat(f)
+        size = st.st_size
+        etag = f'"{size:x}-{int(st.st_mtime):x}-{len(Path(f).name)}"'
         rng = parse_range(self.headers.get("Range"), size)
+        if rng and self.headers.get("If-Range") and self.headers.get("If-Range") != etag:
+            rng = None   # another file than the one being resumed (e.g. its 4K copy is ready now): send it whole
         if rng == (-1, -1):
             self.send_response(416)
             self.send_header("Content-Range", f"bytes */{size}")
@@ -576,6 +599,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_response(206 if rng else 200)
         self.send_header("Content-Type", ctype)
         self.send_header("Accept-Ranges", "bytes")
+        self.send_header("ETag", etag)
         self.send_header("Content-Length", str(length))
         if rng:
             self.send_header("Content-Range", f"bytes {first}-{last}/{size}")
