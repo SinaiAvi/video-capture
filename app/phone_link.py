@@ -504,18 +504,25 @@ class PhoneLink:
             return {"ok": False, "message": "that episode isn't on the PC"}
         lib = self.w.lib
         watched = bool(dur) and pos >= dur * 0.85
+        who = [x.strip() for x in str(body.get("who") or "").split("+") if x.strip()]   # TV: "Avi+Dana" = together
+        try:
+            at = float(body.get("at") or 0) / 1000 or None    # sent later (the PC was away): when it happened
+        except (TypeError, ValueError):
+            at = None
         if watched and not (lib.local_progress.get(f) or {}).get("watched"):
             try:
                 from anilist import title_of
                 lib.watch_log.add("anime", title_of(lib.media_for(mid) or {}) or Path(f).stem, None, ep,
-                                  "phone / TV", ref=mid)
+                                  "phone / TV", who=who or None, ref=mid, when=at)
             except Exception:   # noqa: BLE001 - the log never stops the position
                 pass
         for k in self._same_file_keys(f):   # every spelling of the path: the PC player finds it whichever it uses
             p = lib.local_progress.setdefault(k, {})
+            if at and (p.get("updated") or 0) > at:
+                continue     # sent late: something newer is known here already (it keeps that spot)
             if p.get("watched") and not watched and pos < (dur or 1) * 0.5:
                 p["watched"] = False   # watching it again
-            p.update(pos=pos, dur=dur or p.get("dur") or 0, updated=time.time(), player="phone")
+            p.update(pos=pos, dur=dur or p.get("dur") or 0, updated=at or time.time(), player="phone")
             if watched:
                 p["watched"] = True     # (the phone marks AniList itself)
             if 5 < pos and not watched and (not dur or pos < dur * 0.95):
@@ -529,6 +536,11 @@ class PhoneLink:
             except Exception:   # noqa: BLE001
                 pass
         return {"ok": True}
+
+    def profiles(self) -> dict:
+        nf = getattr(self.w, "netflix", None)
+        names = sorted(nf.groups()) if nf is not None else []
+        return {"names": [n for n in names if n]}
 
     def file_for(self, mid: int, ep: int) -> str | None:
         return self.w.lib.downloaded(self.w.m.items).get(mid, {}).get(ep)
@@ -632,6 +644,9 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json(200, self.link.hello())
         if path == "/api/downloaded":
             r = self._ui(self.link.downloaded)
+            return r is not None and self._json(200, r)
+        if path == "/api/profiles":    # the TV's "Who's watching?": the household (Netflix profiles, joined)
+            r = self._ui(self.link.profiles)
             return r is not None and self._json(200, r)
         if path == "/api/status":
             r = self._ui(self.link.status)

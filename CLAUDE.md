@@ -407,6 +407,16 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
    (redirected files shadow the real ones). `tools-local/merge_data.ps1` merged the redirected data back once.
    Building into `dist\` (Desktop) and copying the program over the existing Programs folder is fine.
 
+- **Added 2026-12-02 (research ideas)**: `tray_menu.py` (tray right-click quick status / actions; tray.py draws data
+   built on the UI thread every 2 s; app icon = `cache\tray_icon.ico`). `watch_log.py` (`watch_log.jsonl`: every watch,
+   every source, `who` = Netflix profiles / TV choice; same watch within 6 h noted once; filled once from past data by
+   `Library.fill_watch_log`). `scrobble.py` (Trakt live start/pause/stop from the PC player, non-anime; the stop
+   replaces the history mark via `Scrobbler.claim`). Netflix sending `netflix_push` auto/review/off +
+   `netflix_review.py`. Stats "All your watching" (`stats.watch_review`). `dup_scan.py`/`dup_dialog.py` (Recycle Bin).
+   `backup.py` (nightly zip, no tokens/keys, 14 kept). `id_map.py` (+ `Library.netflix_ids`; next season by a known
+   name). `where.py` (show page). Calendar: aniplus `seen` times + `air_times` -> `Library.subs_delay`,
+   `home_page.subs_text`. Phone API: `/api/profiles`, `/api/position` takes `who` ("A+B") and `at` (late send).
+
 ## Accounts, keys, data (never commit these)
 - Data dir `%LOCALAPPDATA%\VideoCapture\`: `settings.json` (AniList client id, Trakt client id, OpenSubtitles
   API key, download folder, …), `library.json` (list cache, maps, aniplus shows/episode ids, franchise graph,

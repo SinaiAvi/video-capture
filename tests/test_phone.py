@@ -306,6 +306,37 @@ call("/api/position", tok, "POST", {"id": 7, "ep": 2, "pos": 60.0, "dur": 1430.0
 check("phone stop written under every spelling", w.lib.resume.get(other) == 60.0 and w.lib.resume.get(V) == 60.0,
       str(w.lib.resume))
 
+print("\n--- TV: who's watching, positions sent late")
+import watch_log as _wl  # noqa: E402
+if (WORK / "phone_watch_log.jsonl").exists():
+    (WORK / "phone_watch_log.jsonl").unlink()
+w.lib.watch_log = _wl.WatchLog(WORK / "phone_watch_log.jsonl")
+w.lib.media_for = lambda mid: {"title": {"english": "Test Show"}}
+
+
+class _NF:
+    def groups(self):
+        return {"אבי": ["g1"], "דנה": ["g2", "g3"]}
+
+
+w.netflix = _NF()
+check("the household's names for 'Who's watching?' (Netflix profiles, same-name ones joined)",
+      js(call("/api/profiles", tok)) == {"names": ["אבי", "דנה"]})
+w.lib.local_progress.clear(); w.lib.resume.clear()
+call("/api/position", tok, "POST", {"id": 7, "ep": 2, "pos": 1300.0, "dur": 1400.0, "final": True, "who": "אבי+דנה"})
+ev = w.lib.watch_log.events()
+check("watched together on the TV: both in the watch log", ev and ev[-1]["who"] == ["אבי", "דנה"]
+      and ev[-1]["source"] == "phone / TV", str(ev))
+w.lib.local_progress.clear(); w.lib.resume.clear()
+w.lib.local_progress[V] = {"pos": 700.0, "dur": 1400.0, "updated": time.time(), "player": "Video Capture player"}
+call("/api/position", tok, "POST", {"id": 7, "ep": 2, "pos": 100.0, "dur": 1400.0, "final": True,
+                                    "at": int((time.time() - 3600) * 1000)})
+check("a position sent late (the PC was away) doesn't replace a newer one from the PC",
+      w.lib.local_progress[V]["pos"] == 700.0, str(w.lib.local_progress[V]))
+call("/api/position", tok, "POST", {"id": 7, "ep": 2, "pos": 900.0, "dur": 1400.0, "final": True,
+                                    "at": int((time.time() + 5) * 1000)})
+check("... a late one that is newer does", w.lib.local_progress[V]["pos"] == 900.0)
+
 print("\n--- exact aniplus link, intro times")
 r = js(call("/api/link/7/3", tok))
 check("exact episode page from the PC", r == {"url": "https://aniplus.co/episode/9003", "exact": True, "message": ""}, str(r))
