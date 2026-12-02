@@ -499,7 +499,8 @@ def settings_card(dialog, settings: dict):
                         "from when you watched them; files that aren't watched are never touched. Subtitle files "
                         "next to them go with them.", "muted", True))
 
-    wake = QCheckBox("Wake the PC from sleep at the schedule start, and let it sleep again when the line is done")
+    wake = QCheckBox("Wake the PC for the night run, let it sleep again after")
+    wake.setToolTip("Wakes the PC from sleep at the schedule start, and lets it sleep again when the line is done")
     wake.setChecked(bool(opt(settings, "wake_pc")))
     wake.setToolTip("Adds a Windows Task Scheduler task “" + TASK + "” (removed when you untick this). The PC "
                     "goes back to sleep only if it was asleep before and nobody used it since it woke.")

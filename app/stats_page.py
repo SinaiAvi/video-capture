@@ -263,6 +263,12 @@ class StatsPage(QWidget):
         self.body = body
         self.scroll.verticalScrollBar().setValue(keep)
 
+    def fit(self, narrow: bool, short: bool):
+        if narrow != getattr(self, "_narrow", False):
+            self._narrow = narrow
+            if self.isVisible():
+                self.refresh()
+
     def _status_line(self, v):
         h = QHBoxLayout()
         at = self.cache.d.get("activity_at")
@@ -299,8 +305,10 @@ class StatsPage(QWidget):
                  (("✓ watched today" if d["watched_today"] else "watch today to keep it") if d["streak"] else
                   "watch an episode to start one") + f" · best {d['longest_streak']}"),
         ]
+        cols = 3 if getattr(self, "_narrow", False) else 6   # a narrow window: two rows of three
         for i, t in enumerate(tiles):
-            grid.addWidget(t, 0, i)
+            grid.addWidget(t, i // cols, i % cols)
+        for i in range(cols):
             grid.setColumnStretch(i, 1)
         v.addLayout(grid)
 

@@ -176,6 +176,18 @@ class MainWindow(QMainWindow):
         self._auto_timer.timeout.connect(self.auto.tick)
         self._auto_timer.start(60_000)
         QTimer.singleShot(30_000, self.auto.tick)
+        import netflix   # every Netflix profile's history, read nightly through the browser extension
+        from paths import DATA_DIR
+        self.netflix = netflix.NetflixHistory(DATA_DIR)
+        self._netflix_timer = QTimer(self)
+        self._netflix_timer.timeout.connect(self._netflix_tick)
+        self._netflix_timer.start(5 * 60 * 1000)
+        QTimer.singleShot(90_000, self._netflix_tick)
+        import browser   # Chrome doesn't need to be open: started for the extension's work, closed after
+        self.chrome = browser.ChromeKeeper(lambda: bool(setting(self.m.settings, "chrome_on_demand")))
+        self._chrome_timer = QTimer(self)
+        self._chrome_timer.timeout.connect(self._chrome_tick)
+        self._chrome_timer.start(20_000)
         from phone_link import PhoneLink
         self.phone = PhoneLink(self)                   # the Anime Tracker phone app (Settings → Phone)
         naming.EXACT = self.lib.exact_numbers          # aniplus downloads named with AniList's numbering
@@ -247,13 +259,16 @@ class MainWindow(QMainWindow):
         side = QWidget()
         side.setObjectName("sidebar")
         side.setFixedWidth(230)
+        self.side = side
         sv = QVBoxLayout(side)
+        self.side_layout = sv
         sv.setContentsMargins(14, 18, 14, 14)
         sv.setSpacing(4)
         logo_row = QHBoxLayout()
         self.logo = QLabel()
         name = QLabel("Video Capture")
         name.setObjectName("appName")
+        self.app_name = name
         logo_row.addWidget(self.logo)
         logo_row.addWidget(name)
         logo_row.addStretch()
@@ -307,9 +322,11 @@ class MainWindow(QMainWindow):
         cv = QVBoxLayout(content)
         cv.setContentsMargins(26, 20, 26, 18)
         cv.setSpacing(12)
+        self.content_layout = cv
         head = QHBoxLayout()
         titles = QVBoxLayout()
         titles.setSpacing(0)
+        self.titles_layout = titles
         self.page_title = QLabel()
         self.page_title.setObjectName("pageTitle")
         self.subtitle = QLabel()
@@ -423,13 +440,57 @@ class MainWindow(QMainWindow):
             b.setObjectName("action")
             b.setText(label)
             b.setIcon(theme.icon(ic, self.colors["danger"] if key == "remove" else self.colors["text"], 18))
-            b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-            b.setToolTip(tip)
+            b.setToolButtonStyle(Qt.ToolButtonIconOnly if getattr(self, "_narrow", False)
+                                 else Qt.ToolButtonTextBesideIcon)
+            b.setToolTip(f"{label} - {tip}" if tip else label)
             b.setCursor(Qt.PointingHandCursor)
             b.clicked.connect(lambda _=False, k=key: self.do_action(k))
             self.action_bar.addWidget(b)
             self.action_buttons[key] = b
         self._update_actions()
+
+    # ------------------------------------------------------------------ fits the window's size
+    # This PC's 4K screen at 300 % is 1365 x 672 points (maximized); a normal window (2/3) is ~910 x 448.
+    NARROW_W, SHORT_H = 1150, 560
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self._fit_layout()
+
+    def _fit_layout(self):
+        """Narrow window: the sidebar shows icons only (tooltips name them) and the page's toolbar too. Short
+        window: the page title and its counts share one line, smaller margins - the lists keep the room."""
+        if not hasattr(self, "side"):
+            return
+        narrow, short = self.width() < self.NARROW_W, self.height() < self.SHORT_H
+        if (narrow, short) == getattr(self, "_fit_state", None):
+            return
+        self._fit_state = (narrow, short)
+        self._narrow = narrow
+        self.side.setFixedWidth(64 if narrow else 230)
+        self.side_layout.setContentsMargins(8 if narrow else 14, 14 if narrow else 18, 8 if narrow else 14,
+                                            10 if narrow else 14)
+        self.app_name.setVisible(not narrow)
+        for b in self.nav.values():
+            b.tx.setVisible(not narrow)
+            b.setToolTip(b.tx.text() if narrow else "")
+            b.layout().setContentsMargins(12 if narrow else 10, 0, 6 if narrow else 10, 0)
+        self.settings_btn.setText("" if narrow else "  Settings")
+        self.settings_btn.setToolTip("Settings" if narrow else "")
+        self.conn.setVisible(not narrow)
+        self.content_layout.setContentsMargins(*((14, 8, 14, 8) if short else (26, 20, 26, 18)))
+        self.content_layout.setSpacing(6 if short else 12)
+        from PySide6.QtWidgets import QBoxLayout
+        self.titles_layout.setDirection(QBoxLayout.LeftToRight if short else QBoxLayout.TopToBottom)
+        self.titles_layout.setSpacing(12 if short else 0)
+        self.page_title.setStyleSheet("font-size: 15pt;" if short else "")
+        self.subtitle.setAlignment((Qt.AlignLeft | Qt.AlignVCenter) if short else (Qt.AlignLeft | Qt.AlignTop))
+        for b in getattr(self, "action_buttons", {}).values():
+            b.setToolButtonStyle(Qt.ToolButtonIconOnly if narrow else Qt.ToolButtonTextBesideIcon)
+        for page in ("library_page", "auto_page", "stats_page", "home_page"):
+            fit = getattr(getattr(self, page, None), "fit", None)
+            if fit:
+                fit(narrow, short)
 
     def show_page(self, key: str):
         self.page = key
@@ -699,6 +760,13 @@ class MainWindow(QMainWindow):
                     self.lib.sign_in_with_token(token)
             elif ev["type"] == "auto-done":
                 self.auto.done(ev)
+            elif ev["type"] == "netflix-sync-now":
+                self.netflix_sync_now()
+            elif ev["type"] == "netflix-history":
+                msg = self.netflix.merge(ev["report"])
+                self.status(msg)
+                if hasattr(self, "library_page"):
+                    self.library_page.refresh()
             elif ev["type"] == "auto-try":
                 msg = self.auto.try_now(ev["pageUrl"], visible=ev.get("visible", False))
                 if msg:
@@ -710,6 +778,39 @@ class MainWindow(QMainWindow):
                 if msg:
                     self.status(msg)
                     self.notify("Anime Tracker", msg, False)
+
+    def _chrome_tick(self):
+        srv = self.m.server
+        if not srv:
+            return
+        work = srv.auto_waiting or srv.netflix_waiting or bool(self.auto.jobs) or self.netflix.busy
+        try:
+            self.chrome.tick(work, srv.extension_seen, srv.user_windows)
+        except Exception:  # noqa: BLE001 - never stops the app
+            log.exception("Chrome on demand")
+
+    def _netflix_tick(self):
+        """Nightly Netflix history sync (settings netflix_sync / netflix_hour)."""
+        try:
+            hour = int(setting(self.m.settings, "netflix_hour"))
+        except (TypeError, ValueError):
+            hour = 4
+        if setting(self.m.settings, "netflix_sync") and self.netflix.due(hour):
+            self.netflix_sync_now(by_hand=False)
+
+    def netflix_sync_now(self, by_hand: bool = True) -> str:
+        """Ask the browser extension to read every profile's Netflix history (it asks the app every 30 s)."""
+        if self.netflix.busy:
+            msg = "Netflix sync already running…"
+        elif not self.m.server:
+            msg = "Netflix sync: the app's local server isn't running"
+        else:
+            self.m.server.ask_netflix(self.netflix.new_job())
+            msg = "Netflix: reading every profile's history in Chrome (a minimized window, about a minute)…"
+            log.info("Netflix sync asked for (%s)", "Sync now" if by_hand else "nightly")
+        if by_hand:
+            self.status(msg)
+        return msg
 
     def _watch_players(self):
         if self._watch_busy:
@@ -973,14 +1074,16 @@ class MainWindow(QMainWindow):
         elif self.page == "captured":
             self.status(f"Downloading {Path(job['output']).name} - see the Downloads page")
 
-    def open_settings(self):
+    def open_settings(self, tab: str = ""):
         def saved():
             self.m.save_settings()
             self.apply_theme()
             for item in self.m.items:
                 if not item.get("hidden"):
                     self.item_changed(item)
-        SettingsDialog(self, self.m.settings, saved).exec()
+        SettingsDialog(self, self.m.settings, saved, tab).exec()
+        if hasattr(self, "library_page"):
+            self.library_page.refresh()
 
     # ------------------------------------------------------------------ window / tray
     def changeEvent(self, event):

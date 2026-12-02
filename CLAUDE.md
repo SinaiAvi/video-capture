@@ -380,6 +380,24 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
    100.x address appears in the card; scan again. Phone tries home address first, then Tailscale.
    Test: `tests/test_phone.py` (also writes the QR fixture for the phone's ZXing test via `VC_QR_FIXTURE`).
    Not yet tried with the real phone / real Tailscale (emulator e2e against a fake PC passed).
+- **Netflix history, every profile** (`netflix.py`, `extension/netflix.js`, added 2026-12-02 on the PC): the app asks
+   (`ask_netflix` -> GET `/netflix-next`) nightly at `netflix_hour` (default 4, or later that day) and with
+   Library -> TV & Movies -> "Netflix sync now" (also POST `/netflix-sync-now`). The extension opens
+   netflix.com/viewingactivity (-> /settings/viewed) minimized; netflix.js reads the profiles from the page HTML
+   (`"firstName":"..","guid":".."`) and, per GUID, Netflix's own GraphQL `ViewingHistoryPaginated` (persisted query
+   id `d17f5a15-6eff-464c-8099-1a1fe5a4d82c` v102, headers content-type json only, POST /graphql, 100 a page,
+   only newer than `since`). No profile switch / PIN. The old shakti `/viewingactivity` API is gone (404). If
+   Netflix changes the query id, every profile reports an error (shown on its row in the tab). Kept in
+   `<data>/netflix.json`; POST `/netflix-history` up to 24 MB. Not sent to Trakt (other people's profiles).
+- **Chrome on demand** (`browser.py`, setting `chrome_on_demand`): browser work waiting (auto-download pages, a
+   Netflix sync) and the extension silent > 75 s -> starts Chrome (`--profile-directory=<profile with the
+   extension, from Secure Preferences> --no-startup-window`). The extension reports the user's own windows
+   (`/auto-next?w=N`); a Chrome the APP started is closed after 3 idle min only when N == 0 (taskkill, then /F
+   20 s later). A Chrome the user had open is never closed.
+- **Trakt for what's watched on this PC** (library.py `trakt_refresh`): non-anime files on this PC are linked by
+   themselves when Trakt has exactly one match (title [+ year]); a show link covers all its seasons
+   (`trakt_key_for`); watched files are sent once (`trakt_sent`, a 2nd send = a 2nd play); Trakt pictures
+   (`?extended=images`) for the TV & Movies tab and Home cards. Anime (Hebrew aniplus names, AniList-linked) never.
 
 ## Accounts, keys, data (never commit these)
 - Data dir `%LOCALAPPDATA%\VideoCapture\`: `settings.json` (AniList client id, Trakt client id, OpenSubtitles

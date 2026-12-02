@@ -33,6 +33,7 @@ class AutoPage(QWidget):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)   # the lists fit the width (no side scrolling)
         outer.addWidget(scroll)
         body = QWidget()
         body.setObjectName("autoBody")
@@ -55,7 +56,7 @@ class AutoPage(QWidget):
                   "already running go on (cancel them below).")
         self.run_btn = self._btn(row, "Run now", self._run_now,
                                  "Fetch the next episodes of the auto shows now, whatever the schedule (for an hour)")
-        self._btn(row, "Settings…", self.w.open_settings, "Schedule hours, how many episodes ahead, how many at once")
+        self._btn(row, "Settings…", lambda: self.w.open_settings("Auto-download"), "Schedule hours, how many episodes ahead, how many at once")
         row.addStretch()
         card.addLayout(row)
 
@@ -160,8 +161,10 @@ class AutoPage(QWidget):
         seen = self.w.m.server.extension_seen if self.w.m.server else 0
         chrome = (f"Chrome: <span style='color:{self.w.colors['success']}'>connected</span> (asked {_ago(seen)} ago)"
                   if seen and time.time() - seen < 120 else
-                  f"Chrome: <span style='color:{self.w.colors['danger']}'>not answering</span> - open Chrome "
-                  "(with the Video Capture extension)")
+                  ("Chrome: closed - it is started by itself when there is something to fetch"
+                   if setting(s, "chrome_on_demand") else
+                   f"Chrome: <span style='color:{self.w.colors['danger']}'>not answering</span> - open Chrome "
+                   "(with the Video Capture extension)"))
         state = "<b>Paused</b>" if auto.paused() else "On"
         extra = []
         if auto.pace_text():

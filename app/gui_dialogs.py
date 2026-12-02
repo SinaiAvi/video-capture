@@ -415,31 +415,43 @@ class DownloadDialog(QDialog):
 
 # ====================================================================== settings
 class SettingsDialog(QDialog):
-    def __init__(self, parent, settings: dict, on_save):
+    TABS = ("Downloads", "Auto-download", "Accounts", "Phone", "App")
+
+    def __init__(self, parent, settings: dict, on_save, tab: str = ""):
         super().__init__(parent)
         self.settings, self.on_save = settings, on_save
         self.setWindowTitle("Settings")
         self.setMinimumSize(560, 360)
-        # the settings scroll; Save / Cancel stay at the bottom; the window fits the screen and can be resized
+        # one tab per area, each scrolls on its own; Save / Cancel stay at the bottom
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 12)
+        outer.setContentsMargins(0, 16, 0, 12)
         outer.setSpacing(8)
-        from PySide6.QtWidgets import QScrollArea
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        inner = QWidget()
-        inner.setObjectName("settingsInner")
-        inner.setStyleSheet("QWidget#settingsInner { background: transparent; }")
-        scroll.setWidget(inner)
-        outer.addWidget(scroll, 1)
+        title = _label("Settings", "dialogTitle")
+        title.setContentsMargins(22, 0, 22, 0)
+        outer.addWidget(title)
+        from PySide6.QtWidgets import QScrollArea, QTabWidget
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        outer.addWidget(self.tabs, 1)
         self._outer = outer
-        root = QVBoxLayout(inner)
-        root.setContentsMargins(22, 20, 22, 8)
-        root.setSpacing(12)
-        root.addWidget(_label("Settings", "dialogTitle"))
+        self._pages: dict[str, QVBoxLayout] = {}
+        for name in self.TABS:
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.NoFrame)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)   # long texts wrap; nothing scrolls sideways
+            inner = QWidget()
+            inner.setObjectName("settingsInner")
+            inner.setStyleSheet("QWidget#settingsInner { background: transparent; }")
+            scroll.setWidget(inner)
+            lay = QVBoxLayout(inner)
+            lay.setContentsMargins(22, 14, 22, 8)
+            lay.setSpacing(12)
+            self._pages[name] = lay
+            self.tabs.addTab(scroll, name)
+        root = self._pages["Downloads"]
         avail = QApplication.primaryScreen().availableGeometry()
-        self.resize(min(820, avail.width() - 60), min(900, avail.height() - 80))
+        self.resize(min(820, avail.width() - 60), min(760, avail.height() - 80))
 
         card, lay = _card()
         lay.addWidget(_label("Downloads", "sectionTitle"))
@@ -488,7 +500,8 @@ class SettingsDialog(QDialog):
                              "episodes are fetched by themselves - Chrome opens the episode, the free servers are "
                              "tried, the best one is downloaded with no window to confirm. With the schedule above "
                              "on, this happens only between those hours (e.g. at night), so files are ready in the "
-                             "morning. Chrome must be open and the PC awake.", "muted", True))
+                             "morning. Chrome is started by itself when needed (Accounts tab); the PC must be "
+                             "awake.", "muted", True))
         arow = QHBoxLayout()
         arow.addWidget(_label("Keep this many next episodes ready:"))
         self.ahead = _no_arrows(QSpinBox())
@@ -505,19 +518,24 @@ class SettingsDialog(QDialog):
         arow.addWidget(self.auto_par)
         arow.addStretch()
         lay.addLayout(arow)
-        self.auto_subs = QCheckBox("Fetch Hebrew subtitles for finished downloads that have none (Wizdom; "
-                                   "OpenSubtitles too with a key) - not for aniplus, its subtitles are in the picture")
+        self.auto_subs = QCheckBox("Fetch Hebrew subtitles for downloads that have none")
         self.auto_subs.setChecked(settings.get("auto_subs") is None or bool(settings.get("auto_subs")))
         lay.addWidget(self.auto_subs)
-        root.addWidget(card)
+        lay.addWidget(_label("Wizdom; OpenSubtitles too with a key. Not for aniplus - its subtitles are in the "
+                             "picture.", "muted", True))
+        self._pages["Auto-download"].addWidget(card)
 
         import disk_care   # free space, clean-up of watched episodes, wake the PC for the night run
         card, self._disk_save = disk_care.settings_card(self, settings)
-        root.addWidget(card)
+        self._pages["Auto-download"].addWidget(card)
+
+        self._accounts_tab(parent, settings)
+        root = self._pages["App"]
 
         card, lay = _card()
         lay.addWidget(_label("Files and window", "sectionTitle"))
-        self.organize = QCheckBox("Sort episodes into  <series>\\Season NN\\  folders (default for new downloads)")
+        self.organize = QCheckBox("Sort episodes into  <series>\\Season NN\\  folders")
+        self.organize.setToolTip("The default for new downloads (each download window can change it)")
         self.organize.setChecked(setting(settings, "organize"))
         self.tray = QCheckBox("Minimizing the window hides it to the tray (notification area)")
         self.tray.setChecked(setting(settings, "minimize_to_tray"))
@@ -553,7 +571,11 @@ class SettingsDialog(QDialog):
 
         if getattr(parent, "phone", None) is not None:   # Phone (Anime Tracker app): QR code, Tailscale
             from phone_link import settings_card
-            root.addWidget(settings_card(parent.phone))
+            self._pages["Phone"].addWidget(settings_card(parent.phone))
+        for lay in self._pages.values():
+            lay.addStretch(1)
+        if tab in self.TABS:
+            self.tabs.setCurrentIndex(self.TABS.index(tab))
 
         btns = QHBoxLayout()
         btns.addStretch()
@@ -567,6 +589,119 @@ class SettingsDialog(QDialog):
         btns.setContentsMargins(22, 0, 22, 0)
         self._outer.addLayout(btns)
 
+    # ------------------------------------------------------------------ Accounts tab
+    def _accounts_tab(self, parent, settings: dict):
+        page = self._pages["Accounts"]
+        lib = getattr(parent, "lib", None)
+        lp = getattr(parent, "library_page", None)
+
+        card, lay = _card()
+        lay.addWidget(_label("AniList (anime)", "sectionTitle"))
+        self.al_text = _label("", "muted", True)
+        lay.addWidget(self.al_text)
+        row = QHBoxLayout()
+        self.al_in = QPushButton("Sign in with AniList")
+        self.al_in.setObjectName("primary")
+        self.al_sync = QPushButton("Sync now")
+        self.al_out = QPushButton("Sign out")
+        if lp is not None:
+            self.al_in.clicked.connect(lambda: (lp.sign_in(), self._accounts_refresh()))
+            self.al_out.clicked.connect(lambda: (lp.sign_out(), self._accounts_refresh()))
+        if lib is not None:
+            self.al_sync.clicked.connect(lambda: (lib.sync(), lib.trakt_signed_in and lib.trakt_refresh()))
+        for b in (self.al_in, self.al_sync, self.al_out):
+            row.addWidget(b)
+        row.addStretch()
+        lay.addLayout(row)
+        page.addWidget(card)
+
+        card, lay = _card()
+        lay.addWidget(_label("Trakt (TV shows and movies that aren't anime)", "sectionTitle"))
+        self.tr_text = _label("", "muted", True)
+        lay.addWidget(self.tr_text)
+        row = QHBoxLayout()
+        self.tr_btn = QPushButton()
+        if lp is not None:
+            self.tr_btn.clicked.connect(lambda: (lp.trakt_button(), self._accounts_refresh()))
+        row.addWidget(self.tr_btn)
+        row.addStretch()
+        lay.addLayout(row)
+        page.addWidget(card)
+
+        card, lay = _card()
+        lay.addWidget(_label("Netflix (every profile's history)", "sectionTitle"))
+        lay.addWidget(_label("Read through Chrome with your own Netflix sign-in, in a minimized window - no profile "
+                             "is switched, nothing is changed on Netflix. Shown in Library → TV & Movies.",
+                             "muted", True))
+        row = QHBoxLayout()
+        self.nf_sync = QCheckBox("Every night at")
+        self.nf_sync.setChecked(bool(setting(settings, "netflix_sync")))
+        self.nf_hour = _no_arrows(QSpinBox())
+        self.nf_hour.setRange(0, 23)
+        self.nf_hour.setSuffix(":00")
+        self.nf_hour.setValue(int(setting(settings, "netflix_hour")))
+        nf_now = QPushButton("Sync now")
+        if hasattr(parent, "netflix_sync_now"):
+            nf_now.clicked.connect(lambda: (parent.netflix_sync_now(), self._accounts_refresh()))
+        row.addWidget(self.nf_sync)
+        row.addWidget(self.nf_hour)
+        row.addSpacing(12)
+        row.addWidget(nf_now)
+        row.addStretch()
+        lay.addLayout(row)
+        self.nf_text = _label("", "muted", True)
+        lay.addWidget(self.nf_text)
+        page.addWidget(card)
+
+        card, lay = _card()
+        lay.addWidget(_label("Chrome and the Library", "sectionTitle"))
+        self.chrome_od = QCheckBox("Start Chrome by itself when needed, and close it after")
+        self.chrome_od.setChecked(bool(setting(settings, "chrome_on_demand")))
+        self.acc_line = QCheckBox("Show the accounts line at the top of the Library")
+        self.acc_line.setChecked(settings.get("library_accounts_line", True) is not False)
+        lay.addWidget(self.chrome_od)
+        lay.addWidget(_label("For auto-download and the Netflix sync, in the background with your Chrome profile. "
+                             "Only a Chrome the app started is closed - never one you are using.", "muted", True))
+        lay.addWidget(self.acc_line)
+        page.addWidget(card)
+        self._lib, self._parent = lib, parent
+        self._accounts_refresh()
+
+    def _accounts_refresh(self):
+        import time as _t
+        lib, parent = self._lib, self._parent
+        if lib is None:
+            for w in (self.al_in, self.al_sync, self.al_out, self.tr_btn):
+                w.setEnabled(False)
+            return
+        if lib.signed_in:
+            self.al_text.setText(f"Signed in as {lib.user['name']}" + (f" - {lib.error}" if lib.error else ""))
+        else:
+            self.al_text.setText("Not signed in. Sign in to see and update your anime list here (the same list as "
+                                 "on your phone)." + (f" {lib.error}" if lib.error else ""))
+        self.al_in.setVisible(not lib.signed_in)
+        self.al_sync.setVisible(lib.signed_in)
+        self.al_out.setVisible(lib.signed_in)
+        if not lib.trakt_client_id:
+            self.tr_text.setText("No Trakt client id in settings.json.")
+            self.tr_btn.setVisible(False)
+        elif lib.trakt_signed_in:
+            self.tr_text.setText(f"Connected as {lib.trakt_user.get('name')}"
+                                 + (f" - {lib.trakt_error}" if lib.trakt_error else ""))
+            self.tr_btn.setText("Disconnect")
+        else:
+            self.tr_text.setText("Not connected. Connect so what you watch here (and on other sites) is marked on "
+                                 "Trakt.")
+            self.tr_btn.setText("Connect Trakt")
+        nf = getattr(parent, "netflix", None)
+        if nf is not None:
+            bits = [f"{p.get('name')}: {len(p.get('items') or [])}" + (f" ({p['error']})" if p.get("error") else "")
+                    for p in nf.profiles.values()]
+            when = _t.strftime("%d.%m %H:%M", _t.localtime(nf.last_run)) if nf.last_run else "never"
+            state = "syncing now…" if nf.busy else f"last sync {when}"
+            self.nf_text.setText(f"{state}" + (f" · {', '.join(bits)}" if bits else "")
+                                 + (f" · {nf.last_error}" if nf.last_error else ""))
+
     def _save(self):
         f, t = self.t_from.time().toString("HH:mm"), self.t_to.time().toString("HH:mm")
         if not (TIME_RE.match(f) and TIME_RE.match(t)):
@@ -578,7 +713,9 @@ class SettingsDialog(QDialog):
             organize=self.organize.isChecked(), minimize_to_tray=self.tray.isChecked(),
             notify=self.notify.isChecked(), theme="dark" if self.theme.currentIndex() == 0 else "light",
             auto_ahead=int(self.ahead.value()), auto_parallel=int(self.auto_par.value()),
-            auto_subs=self.auto_subs.isChecked())
+            auto_subs=self.auto_subs.isChecked(), netflix_sync=self.nf_sync.isChecked(),
+            netflix_hour=int(self.nf_hour.value()), chrome_on_demand=self.chrome_od.isChecked(),
+            library_accounts_line=self.acc_line.isChecked())
         msg = self._disk_save(self.settings)
         if msg.startswith("Couldn't"):
             QMessageBox.warning(self, "Settings", msg)

@@ -44,12 +44,14 @@ ACTIONS = [
     ("lmatch", "Link show…", "link", "Link this show to AniList (anime) or Trakt (TV) once, so what you watch "
                                     "here is marked there too"),
     ("topen", "Open on Trakt", "globe", "Open the show on trakt.tv"),
+    ("nsync", "Netflix sync now", "sync", "Read every Netflix profile's viewing history now (Chrome, a minimized "
+                                         "window, about a minute). It also happens by itself every night."),
     ("add", "Add show…", "add", "Search AniList and add a show to your list"),
     ("page", "Show page", "info", "Banner, seasons & movies, episodes, cast and 4K wallpapers (Ctrl+I)"),
 ]
 VIEW_ACTIONS = {"anilist": {"next", "play", "minus", "plus", "set", "add", "page"},
                 "local": {"lplay", "lstart", "lwatched", "lunwatched", "lfolder", "lmatch"},
-                "trakt": {"lplay", "lstart", "lwatched", "lunwatched", "lfolder", "lmatch", "topen"}}
+                "trakt": {"lplay", "lstart", "lwatched", "lunwatched", "lfolder", "lmatch", "topen", "nsync"}}
 BIG_GROUP = 4  # AniList groups with more rows than this start folded (except in Watching)
 
 
@@ -99,12 +101,31 @@ class LibraryPage(QWidget):
         self.trakt_btn.clicked.connect(self.trakt_button)
         th.addWidget(self.trakt_btn)
         v.addWidget(self.trakt_card)
+        # signed in: one thin line instead of the two cards (sign in / out lives in Settings -> Accounts)
+        self.acc_line = QWidget()
+        al = QHBoxLayout(self.acc_line)
+        al.setContentsMargins(4, 0, 0, 0)
+        al.setSpacing(6)
+        self.acc_text = QLabel()
+        self.acc_text.setObjectName("muted")
+        al.addWidget(self.acc_text, 1)
+        for text, tip, fn in (("Sync now", "AniList and Trakt", self._sync_all),
+                              ("Accounts…", "Sign in / out, Netflix, Chrome", lambda: self.w.open_settings("Accounts")),
+                              ("✕", "Hide this line (Settings → Accounts brings it back)", self._hide_acc_line)):
+            b = QPushButton(text)
+            b.setToolTip(tip)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setObjectName("chip")
+            b.clicked.connect(lambda _=False, f=fn: f())
+            al.addWidget(b)
+        v.addWidget(self.acc_line)
 
         # "match these shows" banner
         self.unmatched_box = QFrame()
         self.unmatched_box.setObjectName("card")
-        self.unmatched_layout = QVBoxLayout(self.unmatched_box)
-        self.unmatched_layout.setContentsMargins(14, 10, 14, 10)
+        self.unmatched_layout = QHBoxLayout(self.unmatched_box)
+        self.unmatched_layout.setContentsMargins(12, 6, 12, 6)
+        self.unmatched_layout.setSpacing(8)
         v.addWidget(self.unmatched_box)
 
         # filters + row actions (wrap to a second line in a narrow window)
@@ -138,9 +159,11 @@ class LibraryPage(QWidget):
         self.folder_label = QLabel()
         self.folder_label.setWordWrap(True)
         fb.addWidget(self.folder_label, 1)
+        self.folder_btns = []
         for label, fn in (("Add folder…", self.add_folder), ("Remove folder…", self.remove_folder),
                           ("Rescan", lambda: self.w.lib.rescan())):
             b = QPushButton(label)
+            self.folder_btns.append((b, label))
             b.setCursor(Qt.PointingHandCursor)
             b.clicked.connect(fn)
             fb.addWidget(b)
@@ -565,16 +588,38 @@ class LibraryPage(QWidget):
             self.account_text.setText("<b>Sign in with AniList</b> to see and update your list here - the same list "
                                       "as on your phone. Episodes you watch on aniplus are marked automatically."
                                       + msg)
+        compact = lib.signed_in
+        self.account.setVisible(not compact)
+        self.trakt_card.setVisible(False)    # Trakt: Settings -> Accounts (and the thin line)
+        show_line = compact and self.w.m.settings.get("library_accounts_line", True) is not False
+        self.acc_line.setVisible(show_line)
+        if show_line:
+            sep = " &nbsp;·&nbsp; "
+            al_state = {"syncing": "syncing…", "error": f"<span style='color:{c['danger']}'>{lib.error}</span>"}.get(
+                lib.state, f"synced {_ago(lib.last_sync)}" if lib.last_sync else "not synced yet")
+            parts = [f"<b>AniList</b> {lib.user['name']} {al_state}"]
+            if lib.trakt_client_id:
+                if lib.trakt_signed_in:
+                    tr = {"syncing": "syncing…", "error": f"<span style='color:{c['danger']}'>{lib.trakt_error}</span>"}\
+                        .get(lib.trakt_state, "connected")
+                    parts.append(f"<b>Trakt</b> {lib.trakt_user.get('name')} {tr}")
+                else:
+                    parts.append("<b>Trakt</b> not connected")
+            nf = getattr(self.w, "netflix", None)
+            if nf is not None and (nf.profiles or nf.busy or nf.last_error):
+                import time as _t
+                state = "syncing…" if nf.busy else (
+                    f"<span style='color:{c['danger']}'>{nf.last_error[:60]}</span>" if nf.last_error else
+                    "synced " + _t.strftime("%d.%m %H:%M", _t.localtime(nf.last_run)))
+                parts.append(f"<b>Netflix</b> {len(nf.profiles)} profiles {state}")
+            self.acc_text.setText(sep.join(parts))
         need_id = not lib.signed_in and not lib.client_id
         self.client_id.setVisible(need_id)
         self.sign_in_btn.setVisible(not lib.signed_in)
         self.sync_btn.setVisible(lib.signed_in)
         self.sync_btn.setEnabled(lib.state != "syncing")
         self.sign_out_btn.setVisible(lib.signed_in)
-        if not lib.trakt_client_id:
-            self.trakt_card.hide()
-        else:
-            self.trakt_card.show()
+        if lib.trakt_client_id:
             if lib.trakt_signed_in:
                 state = {"syncing": "Syncing…", "error": lib.trakt_error}.get(lib.trakt_state, "connected")
                 waiting = f" · {len(lib.trakt_pending)} not sent yet" if lib.trakt_pending else ""
@@ -598,24 +643,22 @@ class LibraryPage(QWidget):
         if not items:
             return
         where = "AniList or Trakt" if self.w.lib.trakt_signed_in else "AniList"
-        title = QLabel(f"<b>Link these shows to {where}</b> (once - after that, episodes you watch are "
-                       "marked automatically)")
-        title.setWordWrap(True)
+        title = QLabel("<b>Link once:</b>")
+        title.setToolTip(f"Link these to {where} once - after that, what you watch is marked automatically")
         lay.addWidget(title)
-        for key, u in items[:6]:
-            row = QWidget()
-            h = QHBoxLayout(row)
-            h.setContentsMargins(0, 0, 0, 0)
-            eps = ", ".join(str(x) for x in sorted(u.get("episodes") or []))
-            if u.get("kind") == "movie":
-                h.addWidget(QLabel(f"{u['series']}  ·  movie"), 1)
-            else:
-                h.addWidget(QLabel(f"{u['series']}  ·  season {u['season']}  ·  watched ep {eps}"), 1)
-            b = QPushButton("Link…")
+        for key, u in items[:4]:   # one line: a button per show / movie
+            what = "movie" if u.get("kind") == "movie" else f"S{u['season'] or 1}"
+            b = QPushButton(f"{u['series']} · {what}  Link…")
+            b.setObjectName("chip")
             b.setCursor(Qt.PointingHandCursor)
+            eps = ", ".join(str(x) for x in sorted(u.get("episodes") or []))
+            if eps:
+                b.setToolTip(f"Watched episode(s) {eps}")
             b.clicked.connect(lambda _=False, uu=u: self.match_dialog(uu["series"], uu["season"], uu.get("kind", "episode")))
-            h.addWidget(b)
-            lay.addWidget(row)
+            lay.addWidget(b)
+        if len(items) > 4:
+            lay.addWidget(QLabel(f"+{len(items) - 4} more"))
+        lay.addStretch(1)
 
     def _activated(self, row, _col=0):
         """Double-click or Enter on a row."""
@@ -634,6 +677,8 @@ class LibraryPage(QWidget):
             webbrowser.open(f"https://trakt.tv/shows/{action[1]}")
         elif action and action[0] == "trakt_movie":
             webbrowser.open(f"https://trakt.tv/movies/{action[1]}")
+        elif action and action[0] == "netflix" and action[1]:
+            webbrowser.open(f"https://www.netflix.com/title/{action[1]}")
         elif action and action[0] == "add":
             m = lib.media_for(action[1])
             lib.set_progress(action[1], 0, "PLANNING", m)
@@ -770,6 +815,9 @@ class LibraryPage(QWidget):
             return
         if key.startswith("l"):
             self.do_local(key)
+            return
+        if key == "nsync":
+            self.w.netflix_sync_now()
             return
         if key == "topen":
             rows = self.tree.selectedItems()
@@ -980,6 +1028,35 @@ class LibraryPage(QWidget):
             if sent:
                 self.w.status(f"Linked '{series}' - {sent} episode(s) already watched on this PC were sent too")
 
+    def fit(self, narrow: bool, short: bool):
+        """A small window (main window's _fit_layout): toolbar icons only (tooltips name them), one-line folder
+        bar, shorter buttons - the list keeps the room."""
+        self._compact = narrow or short
+        for b in list(self.action_buttons.values()) + list(self.fold_buttons.values()):
+            if getattr(b, "icon_name", ""):
+                b.setToolButtonStyle(Qt.ToolButtonIconOnly if self._compact else Qt.ToolButtonTextBesideIcon)
+                if b.text() and b.text() not in b.toolTip():
+                    b.setToolTip(f"{b.text()} - {b.toolTip()}")
+        for b, label in self.folder_btns:
+            b.setText({"Add folder…": "Add…", "Remove folder…": "Remove…"}.get(label, label) if self._compact
+                      else label)
+        self.search.setFixedWidth(120 if narrow else 170)
+        if self.isVisible():
+            self.refresh()
+
+    def _sync_all(self):
+        lib = self.w.lib
+        lib.sync()
+        if lib.trakt_signed_in:
+            lib.trakt_refresh()
+        self._update_account()
+
+    def _hide_acc_line(self):
+        self.w.m.settings["library_accounts_line"] = False
+        self.w.m.save_settings()
+        self.w.status("Accounts line hidden - Settings → Accounts brings it back")
+        self._update_account()
+
     # ------------------------------------------------------------------ Trakt
     def trakt_button(self):
         lib = self.w.lib
@@ -1011,10 +1088,14 @@ class LibraryPage(QWidget):
         lib = self.w.lib
         c = self.w.colors
         folders = lib.local_folders
+        compact = getattr(self, "_compact", False)
+        self.folder_label.setWordWrap(not compact)
+        self.folder_label.setToolTip("  ·  ".join(folders))
         self.folder_label.setText("Folders: " + ("  ·  ".join(folders) if folders else
                                                    "none yet - add the folders where your TV shows and movies are.")
                                   + ("<br><span style='color:%s'>Double-click a video (or select it and press Play) "
-                                     "to watch it in the built-in player.</span>" % c["muted"] if folders else ""))
+                                     "to watch it in the built-in player.</span>" % c["muted"]
+                                     if folders and not compact else ""))
         files = [f for f in lib.local_files if not text or text in f["title"].lower() or text in f["name"].lower()]
 
         def prog_text(path):
@@ -1213,6 +1294,34 @@ class LibraryPage(QWidget):
         for g in (g_shows, g_movies):
             if g.childCount():
                 g.setText(1, f"{g.childCount()}")
+                self.tree.addTopLevelItem(g)
+
+        # ---- Netflix: every profile's history (read nightly through the browser extension)
+        nf = getattr(self.w, "netflix", None)
+        if nf is not None:
+            import time as _t
+            for guid, prof in sorted(nf.profiles.items(), key=lambda kv: kv[1].get("name") or ""):
+                rows_nf = [r for r in nf.titles(guid, 60) if not text or text in r["name"].lower()]
+                g = group(f"Netflix · {prof.get('name') or '?'}", "netflix|" + guid, False)
+                synced = _t.strftime("%d.%m %H:%M", _t.localtime(prof.get("last_sync") or 0))
+                g.setText(1, f"{len(prof.get('items') or [])} watched")
+                g.setText(3, f"synced {synced}")
+                if prof.get("error"):
+                    g.setText(4, prof["error"][:60])
+                    g.setForeground(4, QColor(c["danger"]))
+                    g.setToolTip(4, prof["error"])
+                elif prof.get("note"):
+                    g.setText(4, prof["note"])
+                    g.setForeground(4, QColor(c["muted"]))
+                for r in rows_nf:
+                    row = QTreeWidgetItem([r["name"], f"{r['count']} episode" + ("s" if r["count"] != 1 else "")
+                                           if r["kind"] == "show" else "movie",
+                                           r["season"], _t.strftime("%Y-%m-%d", _t.localtime(r["last"] / 1000)),
+                                           r["latest"]])
+                    row.setData(0, ACTION_ROLE, ("netflix", r["netflix_id"]))
+                    row.setToolTip(0, "Double-click to open it on Netflix")
+                    g.addChild(row)
+                    rows += 1
                 self.tree.addTopLevelItem(g)
         if not lib.trakt_signed_in:
             self.empty.setText("Connect Trakt (above) so what you watch here is marked there, with posters.")

@@ -221,13 +221,52 @@ chrome.alarms.create("flush", { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener((a) => {
   if (a.name === "flush") {
     enqueue(flushUnsent); enqueue(flushWatched);
-    (async () => { await checkUpdate(); await checkAuto(); })();   // never update while auto pages are open
+    (async () => { await checkUpdate(); await checkAuto(); await checkNetflix(); })();   // never update while auto pages are open
   }
 });
+
+// ---- Netflix history: the app asks (nightly / "Sync now"); a minimized Netflix window reads it (netflix.js)
+const NETFLIX_TIMEOUT = 2 * 60 * 1000;    // no word from the page for this long = stuck (a first sync takes minutes)
+const NETFLIX_MAX = 30 * 60 * 1000;
+async function checkNetflix() {
+  const { netflixJob } = await chrome.storage.session.get("netflixJob");
+  if (netflixJob) {
+    const quiet = Date.now() - (netflixJob.seen || netflixJob.start);
+    if (quiet > NETFLIX_TIMEOUT || Date.now() - netflixJob.start > NETFLIX_MAX) {
+      const why = netflixJob.seen ? `stopped after ${netflixJob.note || "starting"}` : "the Netflix page never answered";
+      await finishNetflix({ id: netflixJob.id, report: { error: "timed out: " + why } });
+    }
+    return;
+  }
+  let job = null;
+  try {
+    const r = await fetch(APP_URL + "/netflix-next");
+    if (r.ok) job = (await r.json()).job;
+  } catch (e) { return; }   // app not running
+  if (!job) return;
+  const win = await chrome.windows.create({ url: "https://www.netflix.com/viewingactivity", focused: false,
+                                            state: "minimized" });
+  const tab = win.tabs && win.tabs[0];
+  if (!tab) return;
+  chrome.tabs.update(tab.id, { muted: true }).catch(() => {});
+  await chrome.storage.session.set({ netflixJob: { id: job.id, since: job.since || {}, tabId: tab.id, windowId: win.id,
+                                                   start: Date.now() } });
+}
+
+async function finishNetflix(result) {
+  const { netflixJob } = await chrome.storage.session.get("netflixJob");
+  await chrome.storage.session.remove("netflixJob");
+  try {
+    await fetch(APP_URL + "/netflix-history", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: result.id || (netflixJob && netflixJob.id) || "", report: result.report || {} }) });
+  } catch (e) { /* app gone */ }
+  if (netflixJob) setTimeout(() => chrome.windows.remove(netflixJob.windowId).catch(() => {}), 1000);
+}
 
 // Loaded unpacked from the app's folder: when the app has a newer copy, reload to use it (no manual reload).
 async function checkUpdate() {
   if (Object.keys(await getAutoTabs()).length) return;   // never in the middle of an auto-download
+  if ((await chrome.storage.session.get("netflixJob")).netflixJob) return;   // nor of a Netflix sync
   try {
     const r = await fetch(APP_URL + "/ext-version");
     if (!r.ok) return;
@@ -255,10 +294,11 @@ async function checkAuto() {
   }
   // several at once (the app decides how many it offers); each page in its own window, so every captured
   // request carries its own tab id = its own episode page - streams can't get mixed between episodes
+  const w = await userWindows();
   for (let n = 0; n < 6; n++) {
     let job = null;
     try {
-      const r = await fetch(APP_URL + "/auto-next");
+      const r = await fetch(APP_URL + "/auto-next?w=" + w);
       if (r.ok) {
         const d = await r.json();
         job = d.job;
@@ -268,6 +308,19 @@ async function checkAuto() {
     if (!job) return;
     if (/^https:\/\/(www\.)?aniplus\.co\/episode\/\d+/.test(job.url || "")) await openAuto(job);
   }
+}
+
+// Chrome windows of the user's own (not the minimized ones this extension opened): the app may close a Chrome
+// it started for its work only when there are none.
+async function userWindows() {
+  try {
+    const wins = (await chrome.windows.getAll({ windowTypes: ["normal", "popup", "app"], populate: true }))
+      .filter((x) => !(x.tabs || []).every((t) => (t.url || t.pendingUrl || "").startsWith(APP_URL + "/keepalive")));
+    const { autoWindows = [] } = await chrome.storage.local.get("autoWindows");
+    const { netflixJob } = await chrome.storage.session.get("netflixJob");
+    const ours = new Set([...autoWindows, ...(netflixJob ? [netflixJob.windowId] : [])]);
+    return wins.filter((x) => !ours.has(x.id)).length;
+  } catch (e) { return 1; }   // unknown: count as in use
 }
 
 async function openAuto(job) {
@@ -444,6 +497,24 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       const ok = item ? await sendToApp(item) : false;
       if (item && ok) { item.sent = true; await setTabItems(msg.tabId, items); }
       reply({ ok });
+    } else if (msg.type === "netflix-am-i") {   // netflix.js: is this the window opened for a history sync?
+      const { netflixJob } = await chrome.storage.session.get("netflixJob");
+      reply({ job: netflixJob && sender.tab && netflixJob.tabId === sender.tab.id
+        ? { id: netflixJob.id, since: netflixJob.since || {} } : null });
+    } else if (msg.type === "netflix-progress") {   // the sync page is alive (a first sync takes minutes)
+      const { netflixJob } = await chrome.storage.session.get("netflixJob");
+      if (netflixJob && sender.tab && netflixJob.tabId === sender.tab.id) {
+        netflixJob.seen = Date.now();
+        netflixJob.note = `${msg.name}: ${msg.count}`;
+        await chrome.storage.session.set({ netflixJob });
+      }
+      reply({ ok: true });
+    } else if (msg.type === "netflix-result") {
+      const { netflixJob } = await chrome.storage.session.get("netflixJob");
+      if (netflixJob && sender.tab && netflixJob.tabId === sender.tab.id) {
+        await finishNetflix({ id: msg.id, report: msg.report });
+      }
+      reply({ ok: true });
     } else if (msg.type === "auto-am-i") {
       const tab = sender.tab ? (await getAutoTabs())[sender.tab.id] : null;
       reply({ auto: !!tab });

@@ -13,6 +13,9 @@ DEFAULTS = {
     "minimize_to_tray": True,
     "notify": True,
     "theme": "dark",              # dark | light
+    "netflix_sync": True,         # read every Netflix profile's history each night (through the browser extension)
+    "netflix_hour": 4,            # ... at this hour (or later that day, if the PC was off then)
+    "chrome_on_demand": True,     # start Chrome (in the background) for the extension's work, close it after
 }
 TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 

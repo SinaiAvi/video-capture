@@ -492,7 +492,8 @@ class JobsWindow(QDialog):
         w = QWidget()
         lay = QGridLayout(w)
         lay.setContentsMargins(0, 6, 0, 6)
-        name = _label(f"{Path(j['src']).stem}  ·  {upscale.ENGINES[j['engine']]}")
+        name = _label("‎" + f"{Path(j['src']).stem}  ·  {upscale.ENGINES[j['engine']]}")   # left, even Hebrew
+        name.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         bar = QProgressBar()
         bar.setRange(0, 1000)
         bar.setTextVisible(False)

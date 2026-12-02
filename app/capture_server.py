@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("VC_PORT", "9614"))  # the extension talks to 9614; VC_PORT is for testing
 MAX_BODY = 1024 * 1024  # 1 MB is far more than any capture needs
+MAX_NETFLIX = 24 * 1024 * 1024   # a first Netflix sync: thousands of items per profile
 
 ALLOWED_ORIGIN_PREFIXES = ("chrome-extension://", "moz-extension://", "extension://")
 KINDS = {"file", "hls", "dash", "key"}  # "key" = AES key request (headers only, not shown)
@@ -108,20 +109,35 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
+        if self.path == "/keepalive":   # the page in the window of a Chrome the app started (browser.py)
+            page = ("<!doctype html><meta charset=utf-8><title>Video Capture</title><body style='font:15px Segoe UI;"
+                    "background:#0f1116;color:#e7e9ef;padding:24px'>Video Capture is using Chrome for its work "
+                    "(auto-download, Netflix). It closes by itself when done.").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+            return
         if not _origin_ok(self.headers.get("Origin")):
             return self._reply(403, {"error": "forbidden"})
         if self.path == "/ping":
             return self._reply(200, {"app": "video-capture", "version": 1})
         if self.path == "/ext-version":   # the extension copy shipped with the app (the browser reloads if newer)
             return self._reply(200, {"version": _ext_version()})
-        if self.path == "/auto-next":   # episode pages the app wants opened for auto-download (each taken once)
+        if self.path.split("?")[0] == "/auto-next":   # episode pages the app wants opened (each taken once)
             self.server.auto_polled = time.time()   # the extension is alive (Auto-download page shows it)
+            w = re.search(r"[?&]w=(\d+)", self.path)   # Chrome windows of the user's own (browser.py)
+            self.server.user_windows = int(w.group(1)) if w else None
             try:
                 job = self.server.auto_jobs.pop(0)
             except IndexError:
                 job = None
             cancel, self.server.auto_cancel = self.server.auto_cancel, []   # pages you stopped: close them
             return self._reply(200, {"job": job, "cancel": cancel})
+        if self.path == "/netflix-next":   # a Netflix history sync the app wants (nightly / "Sync now"), taken once
+            job, self.server.netflix_job = self.server.netflix_job, None
+            return self._reply(200, {"job": job})
         if self.path == "/hidden":
             # URLs the app decided are not worth showing (single-quality parts of a
             # master playlist, ads) so the extension popup can hide them too.
@@ -131,18 +147,28 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not _origin_ok(self.headers.get("Origin")):
             return self._reply(403, {"error": "forbidden"})
-        if self.path not in ("/capture", "/watched", "/anilist-auth", "/visited", "/show", "/auto-done", "/auto-try"):
+        if self.path not in ("/capture", "/watched", "/anilist-auth", "/visited", "/show", "/auto-done", "/auto-try",
+                             "/netflix-history", "/netflix-sync-now"):
             return self._reply(404, {"error": "not found"})
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             length = 0
-        if length <= 0 or length > MAX_BODY:
+        if length <= 0 or length > (MAX_NETFLIX if self.path == "/netflix-history" else MAX_BODY):
             return self._reply(400, {"error": "bad length"})
         try:
             item = json.loads(self.rfile.read(length))
         except (json.JSONDecodeError, UnicodeDecodeError):
             return self._reply(400, {"error": "bad json"})
+        if self.path == "/netflix-sync-now":   # "read Netflix now" (the phone app; tests)
+            self.server.events.put({"type": "netflix-sync-now"})
+            return self._reply(200, {"ok": True})
+        if self.path == "/netflix-history":   # every profile's viewing history (netflix.py checks each item)
+            if not isinstance(item, dict) or not isinstance(item.get("report"), dict):
+                return self._reply(400, {"error": "bad item"})
+            self.server.events.put({"type": "netflix-history", "id": str(item.get("id") or "")[:64],
+                                    "report": item["report"]})
+            return self._reply(200, {"ok": True})
         if self.path in ("/watched", "/anilist-auth", "/visited", "/show", "/auto-done", "/auto-try"):
             event = _clean_event(self.path, item)
             if not event:
@@ -181,12 +207,31 @@ class CaptureServer:
         self._httpd.auto_jobs = []
         self._httpd.auto_polled = 0.0
         self._httpd.auto_cancel = []
+        self._httpd.netflix_job = None
+        self._httpd.user_windows = None
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
 
     @property
     def extension_seen(self) -> float:
         """When the browser extension last asked for auto-download work (0 = not since the app started)."""
         return self._httpd.auto_polled
+
+    @property
+    def user_windows(self) -> int | None:
+        """Chrome windows of the user's own, as the extension last said (None = not said)."""
+        return self._httpd.user_windows
+
+    @property
+    def netflix_waiting(self) -> bool:
+        return self._httpd.netflix_job is not None
+
+    @property
+    def auto_waiting(self) -> bool:
+        return bool(self._httpd.auto_jobs)
+
+    def ask_netflix(self, job: dict):
+        """{id, since} for the extension (it asks every 30 s): read every profile's Netflix history."""
+        self._httpd.netflix_job = job
 
     def offer_auto(self, job: dict):
         """{id, url} for the extension to open (it polls /auto-next every 30 s; several can wait)."""
