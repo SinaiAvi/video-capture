@@ -168,8 +168,12 @@ class HomePage(QWidget):
             if err:
                 return
             self.airing, self._airing_at, self._airing_ids = res, time.time(), ids
+            try:
+                self.lib.note_airing(res)    # past airings: each show's Hebrew subtitle delay
+            except Exception:   # noqa: BLE001
+                pass
             self.refresh()
-        run(self.bus, lambda: fetch_airing(list(ids), start - 1, now + 8 * 86400), done)
+        run(self.bus, lambda: fetch_airing(list(ids), start - 14 * 86400, now + 8 * 86400), done)
 
     def _cover(self, mid: int) -> str | None:
         m = (self.lib.entries.get(mid) or {}).get("media") or {}
@@ -419,7 +423,8 @@ class HomePage(QWidget):
         head = QLabel("This week")
         head.setObjectName("railTitle")
         v.addWidget(head)
-        if not self.airing:
+        start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        if not any(a["airingAt"] >= start for a in self.airing):   # (the list also has the last 2 weeks)
             note = QLabel("Loading what airs this week…" if self._airing_busy else
                           "Nothing from your list airs in the next 7 days.")
             note.setObjectName("muted")
@@ -478,14 +483,36 @@ class HomePage(QWidget):
         when = datetime.fromtimestamp(a["airingAt"]).strftime("%H:%M")
         name = title_of(self.lib.media_for(mid)) or f"#{mid}"
         fm = QFontMetrics(self.font())
+        sub, color, tip = subs_text(self.lib, mid, a["episode"], a["airingAt"])
+        he = self.lib.hebrew_name(mid)
         txt = QLabel(f"<b>{html.escape(fm.elidedText(name, Qt.ElideRight, 120))}</b><br>"
                      f"<span style='color:{self.c['success'] if aired else self.c['muted']}'>"
-                     f"{when} · Ep {a['episode']}{' ✓ out' if aired else ''}</span>")
-        txt.setToolTip(name)
+                     f"{when} · Ep {a['episode']}{' aired' if aired else ''}</span>"
+                     + (f"<br><span style='color:{self.c[color]}'>{html.escape(sub)}</span>" if sub else ""))
+        txt.setToolTip("\n".join(x for x in (name, he, tip) if x))
         h.addWidget(txt, 1)
         w.mouseReleaseEvent = lambda ev, m=mid: self.open_show(m) if ev.button() == Qt.LeftButton else \
             self._menu(m)(w.mapToGlobal(ev.position().toPoint()))
         return w
+
+
+def subs_text(lib, mid: int, ep: int, aired_at: int) -> tuple[str, str, str]:
+    """(line, color key, tooltip) about the Hebrew subtitles of an episode: on aniplus already, or when expected
+    (Japanese airing + this show's usual delay)."""
+    if lib.on_aniplus(mid, ep):
+        return "✓ on aniplus", "success", "Out with Hebrew subtitles on aniplus"
+    d = lib.subs_delay(mid)
+    if not d:
+        return ("not on aniplus yet", "muted", "") if aired_at <= time.time() else ("", "muted", "")
+    secs, own = d
+    at = datetime.fromtimestamp(aired_at + secs)
+    hours = secs / 3600
+    tip = (f"Hebrew subtitles usually come {hours:.0f} h after Japan" if own else
+           f"Usually about {hours:.0f} h after Japan (other shows - this one wasn't seen yet)")
+    if at.timestamp() <= time.time():
+        return "Hebrew subs: any time now", "warn", tip
+    day = "today" if at.date() == datetime.now().date() else at.strftime("%a")
+    return f"Hebrew subs ~{day} {at.strftime('%H:%M')}", "muted", tip
 
 
 def _safe_set(label: QLabel, pm, radius: int):

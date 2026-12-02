@@ -46,12 +46,14 @@ ACTIONS = [
     ("topen", "Open on Trakt", "globe", "Open the show on trakt.tv"),
     ("nsync", "Netflix sync now", "sync", "Read every Netflix profile's viewing history now (Chrome, a minimized "
                                          "window, about a minute). It also happens by itself every night."),
+    ("dups", "Find duplicates…", "search", "Episodes / movies saved more than once on this PC (4K copies don't "
+                                           "count) - the extra copies can go to the Recycle Bin"),
     ("add", "Add show…", "add", "Search AniList and add a show to your list"),
     ("page", "Show page", "info", "Banner, seasons & movies, episodes, cast and 4K wallpapers (Ctrl+I)"),
 ]
 VIEW_ACTIONS = {"anilist": {"next", "play", "minus", "plus", "set", "add", "page"},
-                "local": {"lplay", "lstart", "lwatched", "lunwatched", "lfolder", "lmatch"},
-                "trakt": {"lplay", "lstart", "lwatched", "lunwatched", "lfolder", "lmatch", "topen", "nsync"}}
+                "local": {"lplay", "lstart", "lwatched", "lunwatched", "lfolder", "lmatch", "dups"},
+                "trakt": {"lplay", "lstart", "lwatched", "lunwatched", "lfolder", "lmatch", "topen", "nsync", "dups"}}
 BIG_GROUP = 4  # AniList groups with more rows than this start folded (except in Watching)
 
 
@@ -834,6 +836,10 @@ class LibraryPage(QWidget):
             return
         if key == "nsync":
             self.w.netflix_sync_now()
+            return
+        if key == "dups":
+            import dup_dialog
+            dup_dialog.open_duplicates(self.w)
             return
         if key == "topen":
             rows = self.tree.selectedItems()

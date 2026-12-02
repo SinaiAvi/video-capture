@@ -26,6 +26,7 @@ ICONS = {
     "home": "", "stats": "",
     "library": "", "add": "", "minus": "", "globe": "", "edit": "",
     "user": "", "sync": "", "next": "", "prev": "", "fullscreen": "",
+    "search": "",
     "subtitles": "", "volume": "", "mute": "", "audio": "",
 }
 

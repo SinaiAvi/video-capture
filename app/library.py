@@ -91,6 +91,8 @@ class Library:
         #                                                                send would be a 2nd play on Trakt)
         self.trakt_tried: dict = d.get("trakt_tried", {})              # key -> time an automatic link found none
         self.trakt_images: dict = d.get("trakt_images", {})            # "show:<id>" / "movie:<id>" -> {poster..}
+        self.air_times: dict = d.get("air_times", {})                # AniList id -> {episode: aired (Japan)}
+        self.netflix_ids: dict = d.get("netflix_ids", {})            # "Netflix showId|season" -> AniList id
         self.netflix_review: list = d.get("netflix_review", [])        # Netflix watches waiting for your OK
         self.netflix_mode = lambda: "auto"     # auto (send) / review (ask first) / off - set by the app's settings
         self.watch_log_filled = bool(d.get("watch_log_filled"))         # past watches copied into the log once
@@ -133,7 +135,7 @@ class Library:
                 "franchise": self.franchise, "trakt_map": self.trakt_map, "trakt_pending": self.trakt_pending,
                 "trakt_shows": self.trakt_shows, "trakt_movies": self.trakt_movies, "trakt_sent": self.trakt_sent,
                 "trakt_tried": self.trakt_tried, "trakt_images": self.trakt_images, "netflix_done": self.netflix_done,
-                "netflix_review": self.netflix_review, "watch_log_filled": self.watch_log_filled,
+                "netflix_review": self.netflix_review, "netflix_ids": self.netflix_ids, "air_times": self.air_times, "watch_log_filled": self.watch_log_filled,
                 "local_folders": self.local_folders,
                 "local_files": self.local_files, "local_progress": self.local_progress, "entries": {str(k): v for k, v in self.entries.items()},
                 "last_sync": self.last_sync}
@@ -544,6 +546,13 @@ class Library:
                "seasons": {str(k): v for k, v in sh.get("seasons", {}).items()},
                "fetched": time.time()}
         old = self.aniplus.get(str(sh["anime_id"])) or {}
+        # when each episode first showed up on aniplus (= Hebrew subtitles out): for the calendar's "subs ~" times.
+        # Only episodes new since an earlier read count (a first read can't say when they came)
+        rec["seen"] = dict(old.get("seen") or {})
+        if old.get("episodes"):
+            for n in rec["episodes"]:
+                if n not in old["episodes"] and n not in rec["seen"]:
+                    rec["seen"][n] = time.time()
         if old.get("media_id") and not rec["anilist_id"]:
             rec["media_id"] = old["media_id"]  # keep an earlier link
         self.aniplus[str(sh["anime_id"])] = rec
@@ -558,7 +567,8 @@ class Library:
         if rec.get("media_id") != mid:
             log.info("aniplus show %s (%s) -> AniList %s", rec["anime_id"], rec.get("name"), mid)
         rec["media_id"] = mid
-        self.shows[str(mid)] = {k: rec.get(k) for k in ("anime_id", "season", "name", "episodes", "seasons", "fetched")}
+        self.shows[str(mid)] = {k: rec.get(k) for k in ("anime_id", "season", "name", "episodes", "seasons", "fetched",
+                                                       "seen")}
         for n, url in rec["episodes"].items():
             self.episode_ids[url.rsplit("/", 1)[1]] = [mid, int(n)]
         return mid
@@ -808,8 +818,10 @@ class Library:
                 mark_labels.append(label)
                 done.add(key)
                 continue
-            mid = self.map.get(show_key(series, s)) or self._auto_match(series, s)
+            nid = f"{x['showId']}|{s}"
+            mid = self.netflix_ids.get(nid) or self.map.get(show_key(series, s)) or self._auto_match(series, s)
             if mid:
+                self.netflix_ids[nid] = mid      # known by its Netflix id from now on (id_map)
                 mid, ep = self.in_season(mid, e)
                 if ep > al.get(mid, (0, ""))[0]:
                     al[mid] = (ep, label)
@@ -889,6 +901,57 @@ class Library:
         bits = ([f"{len(marks)} to Trakt"] if marks else []) + ([f"{len(al)} shows on AniList"] if al else [])
         return ("Sent " + ", ".join(bits) if bits else "Nothing sent") + (
             f" · {len(set(drop))} left out" if drop else "")
+
+    # ------------------------------------------------------------------ Hebrew subtitles timing (calendar)
+    def note_airing(self, schedules: list[dict]):
+        """AniList airing times seen by the calendar (kept: past ones give each show's subtitle delay)."""
+        for a in schedules:
+            self.air_times.setdefault(str(a["mediaId"]), {})[str(a["episode"])] = int(a["airingAt"])
+        for k in list(self.air_times):          # only the last 26 episodes per show
+            eps = self.air_times[k]
+            if len(eps) > 26:
+                self.air_times[k] = dict(sorted(eps.items(), key=lambda kv: kv[1])[-26:])
+
+    def on_aniplus(self, mid: int, ep: int) -> bool:
+        return str(ep) in ((self.shows.get(str(mid)) or {}).get("episodes") or {})
+
+    def subs_delay(self, mid: int) -> tuple[float, bool] | None:
+        """(seconds from the Japanese airing to Hebrew subtitles on aniplus, this show's own?) - the median of what
+        was seen; a show with nothing seen yet gets the median of all shows (own=False)."""
+        def delays(m) -> list[float]:
+            seen = (self.shows.get(str(m)) or {}).get("seen") or {}
+            air = self.air_times.get(str(m)) or {}
+            return [seen[e] - air[e] for e in seen if e in air and 0 < seen[e] - air[e] < 14 * 86400]
+
+        def median(xs):
+            xs = sorted(xs)
+            return xs[len(xs) // 2]
+        own = delays(mid)
+        if own:
+            return median(own), True
+        every = [d for m in self.shows for d in delays(m)]
+        return (median(every), False) if len(every) >= 3 else None
+
+    def hebrew_name(self, mid: int) -> str:
+        """The show's Hebrew name as aniplus / the files call it: its folder on this PC ("<show>/Season NN/..."),
+        else the name it was linked under, or ""."""
+        for key, v in self.file_ids.items():
+            if int(v[0]) == int(mid):
+                folder = Path(key).parent
+                if re.fullmatch(r"season \d+", folder.name.lower()):
+                    folder = folder.parent
+                # (normcase lowered the path; Hebrew has no case, so the folder name is as on disk)
+                if _hebrew(folder.name):
+                    return folder.name
+        for k in self.keys_for(mid):
+            name = k.rsplit("|", 1)[0]
+            if _hebrew(name):
+                return name
+        return ""
+
+    def write_id_map(self) -> int:
+        import id_map
+        return id_map.write(self, self.data_dir / "id_map.json")
 
     def fill_watch_log(self, netflix=None) -> int:
         """Once: watches from before the log (files watched on this PC, each Netflix profile's history) go into
@@ -1543,7 +1606,12 @@ class Library:
                     and (m.get("format") in (None, "TV", "TV_SHORT", "ONA")):
                 fits.append(m)
         if len(fits) != 1:
-            return None
+            import id_map   # another season of it is known by this very name: the franchise says which entry
+            nxt = id_map.next_season(self, series, season)
+            if nxt:
+                self.map[show_key(series, season)] = nxt
+                self.save()
+            return nxt
         self.map[show_key(series, season)] = fits[0]["id"]
         self.save()
         return fits[0]["id"]

@@ -279,10 +279,13 @@ class ShowWindow(QWidget):
         self.a4k_btn.clicked.connect(self.auto_4k_menu)
         self.trailer_btn = QPushButton("Trailer")
         self.trailer_btn.clicked.connect(self.open_trailer)
+        self.where_btn = QPushButton("Where to watch")
+        self.where_btn.setToolTip("This PC, aniplus, Netflix (when someone at home watched it there)")
+        self.where_btn.clicked.connect(lambda: __import__("where").menu(self, self.mid))
         self.anilist_btn = QPushButton("AniList")
         self.anilist_btn.clicked.connect(lambda: webbrowser.open(f"https://anilist.co/anime/{self.mid}"))
         for b in (self.watch_btn, self.play_btn, self.add_btn, self.status_btn, self.auto_btn, self.a4k_btn,
-                  self.trailer_btn, self.anilist_btn):
+                  self.trailer_btn, self.where_btn, self.anilist_btn):
             b.setCursor(Qt.PointingHandCursor)
             btns.addWidget(b)
         col.addWidget(btns_w)

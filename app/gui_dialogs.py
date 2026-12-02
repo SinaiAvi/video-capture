@@ -554,6 +554,11 @@ class SettingsDialog(QDialog):
         lay.addLayout(trow)
         root.addWidget(card)
 
+        import backup   # nightly export of the app's data (no sign-ins)
+        from paths import DATA_DIR
+        card, self._backup_save = backup.settings_card(self, settings, DATA_DIR)
+        root.addWidget(card)
+
         card, lay = _card()
         lay.addWidget(_label("Browser extension", "sectionTitle"))
         lay.addWidget(_label("Needed once per browser: open chrome://extensions (or edge://extensions), turn on "
@@ -735,6 +740,7 @@ class SettingsDialog(QDialog):
             trakt_scrobble=self.tr_scrobble.isChecked(),
             netflix_push=["auto", "review", "off"][self.nf_push.currentIndex()],
             library_accounts_line=self.acc_line.isChecked())
+        self._backup_save(self.settings)
         msg = self._disk_save(self.settings)
         if msg.startswith("Couldn't"):
             QMessageBox.warning(self, "Settings", msg)

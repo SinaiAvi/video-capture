@@ -196,6 +196,7 @@ class MainWindow(QMainWindow):
             log.exception("watch log fill")
         self._netflix_timer = QTimer(self)
         self._netflix_timer.timeout.connect(self._netflix_tick)
+        self._netflix_timer.timeout.connect(self._backup_tick)
         self._netflix_timer.start(5 * 60 * 1000)
         QTimer.singleShot(90_000, self._netflix_tick)
         import browser   # Chrome doesn't need to be open: started for the extension's work, closed after
@@ -841,6 +842,32 @@ class MainWindow(QMainWindow):
         if outcome != "done" or not out or not os.path.exists(out):
             return
         threading.Thread(target=lambda: self.intro_times(out, []), daemon=True, name="intro-detect").start()
+
+    def _backup_tick(self):
+        """Nightly export of the app's data (backup.py), in the background."""
+        import backup
+        st = self.m.settings
+        if not backup.due(st) or getattr(self, "_backup_busy", False):
+            return
+        from paths import DATA_DIR
+        dest = Path(st.get("backup_dir") or backup.default_dir())
+        self._backup_busy = True
+        st["backup_last"] = time.time()
+        self.m.save_settings()
+
+        try:
+            self.lib.write_id_map()     # (the ID table goes into the backup too)
+        except Exception:   # noqa: BLE001
+            log.exception("id map")
+
+        def work():
+            try:
+                log.info("backup: %s", backup.make(DATA_DIR, dest))
+            except Exception:   # noqa: BLE001
+                log.exception("backup")
+            finally:
+                self._backup_busy = False
+        threading.Thread(target=work, daemon=True).start()
 
     def _netflix_tick(self):
         """Nightly Netflix history sync (settings netflix_sync / netflix_hour)."""
