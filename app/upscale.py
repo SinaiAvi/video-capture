@@ -77,8 +77,9 @@ GPU_SPECS = [
     ("Arc(TM) 140V", 4.0, 136), ("Arc(TM) 130V", 3.4, 136), ("Arc(TM) Graphics", 4.5, 120),
     ("Iris(R) Xe", 2.2, 68), ("UHD Graphics", 0.8, 50),
 ]
-MB_PER_MIN = 15.0      # 4K HEVC at the quality used here, about the same for both engines
-SMOOTH_MB_PER_MIN = 45.0
+MB_PER_MIN = 43.0      # 4K HEVC 10-bit CQ 27 on NVENC (measured 2026-12-02: ~1 GB per 24-min episode); about
+#                       the same for both engines (the laptop's Quick Sync made smaller files: an estimate only)
+SMOOTH_MB_PER_MIN = 130.0
 MAX_GAP = 3            # smooth: a picture held longer than this many frames is a pause, not slow motion
 SCENE_CUT = 0.3        # smooth: ffmpeg scene score above this = a cut (never blended)
 
@@ -186,12 +187,22 @@ def video_encoder(ffmpeg: str, gpu: dict | None = None) -> list[str]:
     key = "enc:" + ffmpeg + ":" + name
     if key in _cache:
         return _cache[key]
+    # NVENC: 10-bit, CQ 27 with its quality tools (slowest preset, HQ tune, look-ahead, adaptive quantisation, B-frames
+    # as references). Measured on Re:Zero S3E02 against a lossless 4K master (2026-12-02): 44 % smaller than the old
+    # 8-bit CQ 22 / p5 (12.6 -> 7.1 Mbps) at VMAF 98.2 vs 98.6 (strict model; ~6 points = just noticeable), and 10-bit
+    # gradients don't band. The encoder is far faster than the upscalers, so the slow preset costs nothing.
+    nvenc_hq = ["-c:v", "hevc_nvenc", "-pix_fmt", "p010le", "-profile:v", "main10", "-cq", "27", "-preset", "p7",
+                "-tune", "hq", "-rc", "vbr", "-b:v", "0", "-rc-lookahead", "32", "-spatial-aq", "1", "-temporal-aq",
+                "1", "-bf", "4", "-b_ref_mode", "middle"]
     tries = [["-c:v", "hevc_qsv", "-global_quality", "22", "-preset", "medium"],
-             ["-c:v", "hevc_nvenc", "-cq", "22", "-preset", "p5"],
+             nvenc_hq,
              ["-c:v", "hevc_amf", "-quality", "quality", "-rc", "cqp", "-qp_i", "22", "-qp_p", "22"]]
     first = 1 if ("nvidia" in name or "geforce" in name or "rtx" in name) else \
         2 if ("amd" in name or "radeon" in name) else 0
     tries.insert(0, tries.pop(first))
+    # an older NVIDIA card without some of those tools: plain 10-bit NVENC right after
+    tries.insert(tries.index(nvenc_hq) + 1, ["-c:v", "hevc_nvenc", "-pix_fmt", "p010le", "-profile:v", "main10",
+                                             "-cq", "27", "-preset", "p5"])
     pick = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "19"]
     for t in tries:
         try:
@@ -208,7 +219,7 @@ def video_encoder(ffmpeg: str, gpu: dict | None = None) -> list[str]:
 
 def encoder_name(args: list[str]) -> str:
     c = args[1]
-    return {"hevc_qsv": "Intel Quick Sync (HEVC)", "hevc_nvenc": "NVIDIA NVENC (HEVC)",
+    return {"hevc_qsv": "Intel Quick Sync (HEVC)", "hevc_nvenc": "NVIDIA NVENC (HEVC 10-bit)",
             "hevc_amf": "AMD (HEVC)"}.get(c, "x264 on the CPU")
 
 
