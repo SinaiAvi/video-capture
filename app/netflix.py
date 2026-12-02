@@ -12,6 +12,7 @@ what is kept here (`since`). No Qt here.
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
 from pathlib import Path
@@ -20,11 +21,26 @@ from logs import log
 
 FILE = "netflix.json"
 KEEP = 6000   # items per profile
+FROM = "2026-01-01"   # nothing older is kept or read (the user, 2026-12-02); setting netflix_from changes it
+
+
+def _ms(day: str) -> int:
+    """'2026-01-01' -> ms (local midnight)."""
+    try:
+        return int(time.mktime(time.strptime(day, "%Y-%m-%d")) * 1000)
+    except (TypeError, ValueError):
+        return int(time.mktime(time.strptime(FROM, "%Y-%m-%d")) * 1000)
+
+
+def base_name(name: str) -> str:
+    """Netflix names a second profile with the same name "דנה_1": both are one person here."""
+    return re.sub(r"[_\s]*\d+$", "", (name or "").strip()) or (name or "?")
 
 
 class NetflixHistory:
-    def __init__(self, data_dir: Path):
+    def __init__(self, data_dir: Path, from_day: str = FROM):
         self.file = Path(data_dir) / FILE
+        self.floor = _ms(from_day)
         try:
             d = json.loads(self.file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -34,6 +50,21 @@ class NetflixHistory:
         self.last_error: str = d.get("last_error", "")
         self.asked: float = 0.0          # when a sync was last asked for (not saved)
         self.job_id: str = ""
+        if self._drop_old():
+            self.save()
+
+    def _drop_old(self) -> bool:
+        """Items from before the start date are dropped (kept data and every sync)."""
+        dropped = 0
+        for p in self.profiles.values():
+            items = p.get("items") or []
+            keep = [i for i in items if i.get("t", 0) >= self.floor]
+            dropped += len(items) - len(keep)
+            p["items"] = keep
+        if dropped:
+            log.info("Netflix: %d items from before %s dropped", dropped,
+                     time.strftime("%Y-%m-%d", time.localtime(self.floor / 1000)))
+        return bool(dropped)
 
     def save(self):
         tmp = self.file.with_suffix(".tmp")
@@ -46,8 +77,10 @@ class NetflixHistory:
         """What the extension gets: an id and, per profile, the newest time already kept here."""
         self.job_id = uuid.uuid4().hex[:12]
         self.asked = time.time()
-        return {"id": self.job_id, "since": {g: max((i["t"] for i in p.get("items") or []), default=0)
-                                             for g, p in self.profiles.items()}}
+        # per profile: read back only to what is kept already (each sync takes only what is new), never before floor
+        return {"id": self.job_id, "floor": self.floor,
+                "since": {g: max([i["t"] for i in p.get("items") or []] + [self.floor])
+                          for g, p in self.profiles.items()}}
 
     @property
     def busy(self) -> bool:
@@ -76,7 +109,7 @@ class NetflixHistory:
             have = {(i["t"], i["id"]) for i in rec["items"]}
             new = []
             for i in p.get("items") or []:
-                if not isinstance(i, dict) or not isinstance(i.get("t"), (int, float)):
+                if not isinstance(i, dict) or not isinstance(i.get("t"), (int, float)) or i["t"] < self.floor:
                     continue
                 item = {"t": int(i["t"]), "id": i.get("id"), "title": str(i.get("title") or "")[:200],
                         "show": str(i.get("show") or "")[:200], "showId": i.get("showId"),
@@ -102,11 +135,22 @@ class NetflixHistory:
         return now >= today_at and self.last_run < today_at and not self.busy
 
     # ------------------------------------------------------------------ for the Library
-    def titles(self, guid: str, limit: int = 40) -> list[dict]:
-        """A profile's shows and movies, most recent first: {name, kind, last, count, latest, season, netflix_id}."""
-        rec = self.profiles.get(guid) or {}
+    def groups(self) -> dict[str, list[str]]:
+        """Shown as one: profiles with the same name ("דנה" and "דנה_1") -> {name: [guids]}. Each is still read
+        on its own (its own "newest kept" point)."""
+        out: dict[str, list[str]] = {}
+        for g, p in self.profiles.items():
+            out.setdefault(base_name(p.get("name") or ""), []).append(g)
+        return out
+
+    def titles(self, guid, limit: int = 40) -> list[dict]:
+        """Shows and movies of a profile (or a list of profiles, joined), most recent first:
+        {name, kind, last, count, latest, season, netflix_id}."""
+        guids = [guid] if isinstance(guid, str) else list(guid)
+        items = sorted((i for g in guids for i in (self.profiles.get(g) or {}).get("items") or []),
+                       key=lambda i: i["t"], reverse=True)
         out: dict = {}
-        for i in rec.get("items") or []:   # newest first
+        for i in items:   # newest first
             key = ("show", i["showId"]) if i.get("show") else ("movie", i["id"])
             r = out.get(key)
             if r is None:

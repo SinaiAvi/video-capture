@@ -92,6 +92,20 @@ def chrome_main_pids() -> list[int]:
     return pids
 
 
+def ours_running() -> bool:
+    """A Chrome the app started is running: its browser process has the app's keep-alive page in its command line
+    (so a restarted app still knows that Chrome is its own and closes it when done)."""
+    try:
+        ps = subprocess.run(["powershell", "-NoProfile", "-Command",
+                             "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+                             "? { $_.CommandLine -notmatch '--type=' -and $_.CommandLine -match '9614/keepalive' } | "
+                             "% { $_.ProcessId }"],
+                            capture_output=True, text=True, timeout=20, creationflags=NO_WINDOW).stdout
+        return any(x.isdigit() for x in ps.split())
+    except Exception:  # noqa: BLE001 - unsure = not ours (never close a Chrome that may be the user's)
+        return False
+
+
 class ChromeKeeper:
     """started(): Chrome was started by the app (and wasn't running before) - only then may it close it."""
 
@@ -107,6 +121,7 @@ class ChromeKeeper:
         self.closing_at = 0.0       # graceful close asked; firm close if still there 20 s later, still unused
         self.closing_pids: list[int] = []
         self.note = ""
+        self._adopt_checked = False
 
     def tick(self, has_work: bool, extension_seen: float, user_windows: int | None, now: float | None = None):
         now = now or time.time()
@@ -131,7 +146,13 @@ class ChromeKeeper:
                 self.start()
             return
         if not self.started_at:
-            return
+            if self._adopt_checked:
+                return
+            self._adopt_checked = True   # once: a Chrome an earlier run of the app started, still open
+            if not ours_running():
+                return
+            self.started_at = now
+            log.info("Chrome: one the app started earlier is still open - closed when not needed")
         self.idle_since = self.idle_since or now
         if now - self.idle_since < self.IDLE_CLOSE:
             return

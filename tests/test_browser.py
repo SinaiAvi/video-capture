@@ -20,6 +20,7 @@ real_popen = browser.subprocess.Popen
 browser.subprocess.Popen = FakePopen
 real_run = browser.subprocess.run
 browser.subprocess.run = lambda cmd, **k: calls.append(("kill", cmd))
+browser.ours_running = lambda: False   # (no Chrome of an earlier app run, unless a test says so)
 browser.chrome_exe = lambda: r"C:\Chrome\chrome.exe"
 browser.extension_profile = lambda: "Profile 4"
 
@@ -69,6 +70,21 @@ check("Chrome already running (the user's): only asked to load the profile - no 
       calls and calls[0][1][-1] == "--no-startup-window" and not k.started_at)
 k.tick(False, T + 10, 0, T + 1000)
 check("... and never closed", not any(c[0] == "kill" for c in calls), str(calls))
+
+calls.clear()
+pids["now"] = [555]
+browser.ours_running = lambda: True    # the app was restarted; a Chrome it started earlier is still open
+k = browser.ChromeKeeper()
+k.tick(False, T + 10, 0, T + 1)
+k.tick(False, T + 10, 0, T + 400)
+check("after an app restart: the Chrome it started earlier is still its own - closed when idle",
+      ("kill", ["taskkill", "/PID", "555"]) in calls, str(calls))
+calls.clear()
+browser.ours_running = lambda: False   # the user's own Chrome
+k = browser.ChromeKeeper()
+k.tick(False, T + 10, 0, T + 1)
+k.tick(False, T + 10, 0, T + 400)
+check("... a Chrome the user opened is never adopted", not calls, str(calls))
 
 k = browser.ChromeKeeper(enabled=lambda: False)
 calls.clear()

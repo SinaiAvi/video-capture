@@ -50,6 +50,29 @@ check("a show: how many episodes, the latest one", rows[0]["count"] == 5 and row
       and rows[0]["kind"] == "show" and rows[0]["netflix_id"] == 81000)
 check("a movie", rows[1]["kind"] == "movie" and rows[1]["netflix_id"] == 777)
 
+print("\n--- from 2026 only, one row per person")
+old = int(time.mktime((2025, 12, 31, 12, 0, 0, 0, 0, -1)) * 1000)
+nf.merge({"profiles": [{"guid": "CCCC", "name": "דנה_1",
+                        "items": [ep(old, 1, "Old Show", 1), ep(now - 3 * DAY, 2, "New Show", 2)]}]})
+check("an item from before 2026 isn't kept", len(nf.profiles["CCCC"]["items"]) == 1
+      and all(i["t"] >= nf.floor for i in nf.profiles["CCCC"]["items"]))
+job = nf.new_job()
+check("a sync reads only what is new, and never before 2026", job["since"]["CCCC"] == now - 3 * DAY
+      and job["floor"] == nf.floor and job["since"]["BBBB"] >= nf.floor)
+nf.profiles["DDDD"] = {"name": "x", "items": [{"t": old, "id": 5, "title": "t", "show": "", "showId": None,
+                                               "season": ""}]}
+nf.save()
+nf3 = netflix.NetflixHistory(d)
+check("kept data from before 2026 is dropped when the app starts", nf3.profiles["DDDD"]["items"] == [])
+del nf.profiles["DDDD"]
+nf.save()
+check("'דנה' and 'דנה_1' are one person", sorted(nf.groups().get("דנה") or []) == ["BBBB", "CCCC"], str(nf.groups()))
+rows = nf.titles(nf.groups()["דנה"])
+check("... their titles together, newest first", [r["name"] for r in rows] == ["Emily in Paris", "New Show"],
+      str([r["name"] for r in rows]))
+check("other names stay apart", netflix.base_name("אבי") == "אבי" and netflix.base_name("Dana 2") == "Dana")
+nf.asked = 0
+
 print("\n--- nightly")
 lt = time.localtime()
 at4 = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 4, 0, 0, 0, 0, -1))

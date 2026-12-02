@@ -47,7 +47,8 @@ const NETFLIX_QUERY = { id: "d17f5a15-6eff-464c-8099-1a1fe5a4d82c", version: 102
           let older = false;
           for (const e of vh.edges || []) {
             const n = e.node || {}, v = n.video || {};
-            if (since[guid] && n.lastWatchedTimeMs <= since[guid]) { older = true; break; }
+            const stopAt = Math.max(since[guid] || 0, job.floor || 0);   // only what is new, never before floor
+            if (stopAt && n.lastWatchedTimeMs <= stopAt) { older = true; break; }
             prof.items.push({ t: n.lastWatchedTimeMs, id: v.videoId, title: v.title || "",
                               show: (v.parentShow || {}).title || "", showId: (v.parentShow || {}).videoId || null,
                               season: (v.parentSeason || {}).title || "" });

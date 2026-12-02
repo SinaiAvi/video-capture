@@ -1307,18 +1307,23 @@ class LibraryPage(QWidget):
         nf = getattr(self.w, "netflix", None)
         if nf is not None:
             import time as _t
-            for guid, prof in sorted(nf.profiles.items(), key=lambda kv: kv[1].get("name") or ""):
-                rows_nf = [r for r in nf.titles(guid, 60) if not text or text in r["name"].lower()]
-                g = group(f"Netflix · {prof.get('name') or '?'}", "netflix|" + guid, False)
-                synced = _t.strftime("%d.%m %H:%M", _t.localtime(prof.get("last_sync") or 0))
-                g.setText(1, f"{len(prof.get('items') or [])} watched")
+            for name, guids in sorted(nf.groups().items()):   # "דנה" and "דנה_1": one group
+                profs = [nf.profiles[x] for x in guids]
+                rows_nf = [r for r in nf.titles(guids, 60) if not text or text in r["name"].lower()]
+                g = group(f"Netflix · {name}", "netflix|" + name, False)
+                synced = _t.strftime("%d.%m %H:%M", _t.localtime(max(p.get("last_sync") or 0 for p in profs)))
+                g.setText(1, f"{sum(len(p.get('items') or []) for p in profs)} watched")
                 g.setText(3, f"synced {synced}")
-                if prof.get("error"):
-                    g.setText(4, prof["error"][:60])
+                if len(guids) > 1:
+                    g.setToolTip(0, "Netflix profiles " + ", ".join(p.get("name") or "?" for p in profs))
+                err = next((p["error"] for p in profs if p.get("error")), "")
+                note = next((p["note"] for p in profs if p.get("note")), "")
+                if err:
+                    g.setText(4, err[:60])
                     g.setForeground(4, QColor(c["danger"]))
-                    g.setToolTip(4, prof["error"])
-                elif prof.get("note"):
-                    g.setText(4, prof["note"])
+                    g.setToolTip(4, err)
+                elif note:
+                    g.setText(4, note)
                     g.setForeground(4, QColor(c["muted"]))
                 for r in rows_nf:
                     row = QTreeWidgetItem([r["name"], f"{r['count']} episode" + ("s" if r["count"] != 1 else "")

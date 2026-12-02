@@ -249,7 +249,8 @@ async function checkNetflix() {
   const tab = win.tabs && win.tabs[0];
   if (!tab) return;
   chrome.tabs.update(tab.id, { muted: true }).catch(() => {});
-  await chrome.storage.session.set({ netflixJob: { id: job.id, since: job.since || {}, tabId: tab.id, windowId: win.id,
+  await chrome.storage.session.set({ netflixJob: { id: job.id, since: job.since || {}, floor: job.floor || 0,
+                                                   tabId: tab.id, windowId: win.id,
                                                    start: Date.now() } });
 }
 
@@ -310,12 +311,25 @@ async function checkAuto() {
   }
 }
 
-// Chrome windows of the user's own (not the minimized ones this extension opened): the app may close a Chrome
-// it started for its work only when there are none.
+// A Chrome the app started (its keep-alive page is open) may also reopen the last session's tabs ("continue where
+// you left off"): those aren't the user using Chrome. Noted once, a few seconds after the start.
+const isKeepalive = (t) => (t.url || t.pendingUrl || "").startsWith(APP_URL + "/keepalive");
+async function noteStartupTabs() {
+  const { startupTabs } = await chrome.storage.session.get("startupTabs");
+  if (startupTabs) return;
+  const tabs = await chrome.tabs.query({});
+  await chrome.storage.session.set({ startupTabs: tabs.some(isKeepalive) ? tabs.map((t) => t.id) : [] });
+}
+setTimeout(() => noteStartupTabs().catch(() => {}), 8000);
+
+// Chrome windows of the user's own (not the minimized ones this extension opened, not the keep-alive page or the
+// restored tabs of a Chrome the app started): the app may close a Chrome it started only when there are none.
 async function userWindows() {
   try {
+    const { startupTabs = [] } = await chrome.storage.session.get("startupTabs");
+    const restored = new Set(startupTabs);
     const wins = (await chrome.windows.getAll({ windowTypes: ["normal", "popup", "app"], populate: true }))
-      .filter((x) => !(x.tabs || []).every((t) => (t.url || t.pendingUrl || "").startsWith(APP_URL + "/keepalive")));
+      .filter((x) => !(x.tabs || []).every((t) => isKeepalive(t) || restored.has(t.id)));
     const { autoWindows = [] } = await chrome.storage.local.get("autoWindows");
     const { netflixJob } = await chrome.storage.session.get("netflixJob");
     const ours = new Set([...autoWindows, ...(netflixJob ? [netflixJob.windowId] : [])]);
@@ -500,7 +514,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     } else if (msg.type === "netflix-am-i") {   // netflix.js: is this the window opened for a history sync?
       const { netflixJob } = await chrome.storage.session.get("netflixJob");
       reply({ job: netflixJob && sender.tab && netflixJob.tabId === sender.tab.id
-        ? { id: netflixJob.id, since: netflixJob.since || {} } : null });
+        ? { id: netflixJob.id, since: netflixJob.since || {}, floor: netflixJob.floor || 0 } : null });
     } else if (msg.type === "netflix-progress") {   // the sync page is alive (a first sync takes minutes)
       const { netflixJob } = await chrome.storage.session.get("netflixJob");
       if (netflixJob && sender.tab && netflixJob.tabId === sender.tab.id) {

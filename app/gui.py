@@ -178,7 +178,7 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(30_000, self.auto.tick)
         import netflix   # every Netflix profile's history, read nightly through the browser extension
         from paths import DATA_DIR
-        self.netflix = netflix.NetflixHistory(DATA_DIR)
+        self.netflix = netflix.NetflixHistory(DATA_DIR, str(setting(self.m.settings, "netflix_from")))
         self._netflix_timer = QTimer(self)
         self._netflix_timer.timeout.connect(self._netflix_tick)
         self._netflix_timer.start(5 * 60 * 1000)
