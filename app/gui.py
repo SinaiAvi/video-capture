@@ -2,6 +2,7 @@
 progress bars, tray icon and notifications. All logic lives in manager.Manager."""
 
 import os
+import threading
 import re
 import subprocess
 import time
@@ -176,6 +177,11 @@ class MainWindow(QMainWindow):
         self._auto_timer.timeout.connect(self.auto.tick)
         self._auto_timer.start(60_000)
         QTimer.singleShot(30_000, self.auto.tick)
+        import intro_detect   # openings / endings found in the files themselves
+        from paths import DATA_DIR as _data
+        self.intro_store = intro_detect.Store(_data)
+        if isinstance(getattr(self.m, "finish_hooks", None), list):
+            self.m.finish_hooks.append(self._intro_after_download)
         import netflix   # every Netflix profile's history, read nightly through the browser extension
         from paths import DATA_DIR
         self.netflix = netflix.NetflixHistory(DATA_DIR, str(setting(self.m.settings, "netflix_from")))
@@ -791,6 +797,24 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001 - never stops the app
             log.exception("Chrome on demand")
 
+    def intro_times(self, path: str, online: list) -> list:
+        """AniSkip / IntroDB times merged with the ones found in the file (blocking: a worker thread)."""
+        try:
+            import intro_detect
+            from downloader import find_tool
+            local = intro_detect.detect(path, self.intro_store, find_tool("ffmpeg"), find_tool("ffprobe"))
+            return intro_detect.merge(online, local)
+        except Exception:  # noqa: BLE001 - never stops the player
+            log.exception("intro detection")
+            return online
+
+    def _intro_after_download(self, item: dict, outcome: str, payload):
+        """A finished download: find its opening / ending now (seconds, in the background), ready when played."""
+        out = (item.get("job") or {}).get("output") or ""
+        if outcome != "done" or not out or not os.path.exists(out):
+            return
+        threading.Thread(target=lambda: self.intro_times(out, []), daemon=True, name="intro-detect").start()
+
     def _netflix_tick(self):
         """Nightly Netflix history sync (settings netflix_sync / netflix_hour)."""
         try:
@@ -913,14 +937,18 @@ class MainWindow(QMainWindow):
             m = (lib.entries.get(media_id) or {}).get("media") or {}
             title = f"{title_of(m)} - episode {episode}" if m else title
         def segments(duration):
-            """Intro / recap / credits times: AniSkip for anime (MyAnimeList id), IntroDB for TV (IMDb id)."""
+            """Intro / recap / credits times: AniSkip for anime (MyAnimeList id), IntroDB for TV (IMDb id), together
+            with what this PC finds in the file itself (intro_detect: the opening's real place in THIS file)."""
             import intros
+            online = []
             if media_id and episode:
                 mal = ((lib.entries.get(media_id) or {}).get("media") or {}).get("idMal")
-                return intros.anime(mal, episode, duration) if mal else []
-            parsed = naming.parse_title(page_title or Path(path).stem, page_url or "")
-            imdb = lib.imdb_for(parsed["series"], parsed["season"]) if parsed["series"] else None
-            return intros.tv(imdb, parsed["season"], parsed["episode"]) if imdb else []
+                online = intros.anime(mal, episode, duration) if mal else []
+            else:
+                parsed = naming.parse_title(page_title or Path(path).stem, page_url or "")
+                imdb = lib.imdb_for(parsed["series"], parsed["season"]) if parsed["series"] else None
+                online = intros.tv(imdb, parsed["season"], parsed["episode"]) if imdb else []
+            return self.intro_times(path, online)
 
         if not media_id:  # a file on this PC: the next episode file next to it, if any
             from player_memory import next_episode_file
