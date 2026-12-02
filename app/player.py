@@ -2226,14 +2226,7 @@ class PlayerWindow(QWidget):
         except (RuntimeError, TypeError):
             pass
         self.scene.removeItem(self.sharp)
-        vp = self.view.viewport()
-        if hasattr(vp, "makeCurrent"):   # free textures / buffers while their GL context still exists
-            try:
-                vp.makeCurrent()
-                self.sharp.release_gl()
-                vp.doneCurrent()
-            except RuntimeError:
-                pass
+        self._free_gl()
         self.sharp = None
         self.video.show()
         self._set_viewport(QWidget())
@@ -2293,6 +2286,21 @@ class PlayerWindow(QWidget):
             s._slow = 0      # already the lightest level: keep it on (some dropped frames beat no upscaling)
         QTimer.singleShot(3000, self._sharpen_check)
 
+    def _free_gl(self):
+        """Free the picture's GPU objects while their GL context still exists, and collect garbage right here:
+        GL objects freed later by the garbage collector (no context current) crashed Qt (2026-12-02)."""
+        vp = self.view.viewport()
+        if self.sharp is None or not hasattr(vp, "makeCurrent"):
+            return
+        try:
+            vp.makeCurrent()
+            self.sharp.release_gl()
+            import gc
+            gc.collect()
+            vp.doneCurrent()
+        except RuntimeError:
+            pass
+
     def closeEvent(self, ev):
         self._pip_timer.stop()
         self._cd_timer.stop()
@@ -2315,6 +2323,7 @@ class PlayerWindow(QWidget):
                 self.video.videoSink().videoFrameChanged.disconnect(self.sharp.frame)
             except (RuntimeError, TypeError):
                 pass
+            self._free_gl()
         self.player.stop()
         super().closeEvent(ev)
 

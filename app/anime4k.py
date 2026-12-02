@@ -206,6 +206,20 @@ class Pipeline:
         self.pool: dict[tuple[int, int], list[QOpenGLFramebufferObject]] = {}
         self.ran = 0           # passes run in the last frame
 
+    def release(self):
+        """Free every GPU object NOW - call while this pipeline's GL context is current. Left to Python's garbage
+        collection they were freed later with no context current (a new player opening), and Qt crashed
+        (access violation in Qt6Gui, 2026-12-02)."""
+        try:
+            if self.vbo is not None and self.vbo.isCreated():
+                self.vbo.destroy()
+        except RuntimeError:
+            pass
+        self.vbo = None
+        self.pool = {}
+        self.progs = []
+        self.blit = None
+
     # ------------------------------------------------------------------ textures
     def _fbo(self, w: int, h: int) -> QOpenGLFramebufferObject:
         free = self.pool.setdefault((w, h), [])

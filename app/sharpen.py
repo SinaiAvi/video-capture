@@ -328,7 +328,15 @@ class SharpenItem(QGraphicsObject):
         return lambda x0, y0: self.pipe.draw(tid, x0, y0, vw, vh)
 
     def release_gl(self):
-        """Free the GPU objects (call while the GL viewport's context is current, or just drop them)."""
+        """Free the GPU objects - call while the GL viewport's context is current (the player does, also when it
+        closes: freed later by garbage collection with no context current, Qt crashed)."""
+        if self.pipe is not None:
+            self.pipe.release()
+        if self.vbo is not None and hasattr(self.vbo, "destroy"):
+            try:
+                self.vbo.destroy()
+            except RuntimeError:
+                pass
         self.prog = self.yuv = self.vbo = self.tex = self.rgb = self.pipe = None
         self.planes = {}
         self.src = 0

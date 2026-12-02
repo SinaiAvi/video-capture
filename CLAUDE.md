@@ -399,6 +399,14 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
    (`trakt_key_for`); watched files are sent once (`trakt_sent`, a 2nd send = a 2nd play); Trakt pictures
    (`?extended=images`) for the TV & Movies tab and Home cards. Anime (Hebrew aniplus names, AniList-linked) never.
 
+- **Claude desktop app = MSIX container** (found 2026-12-02): programs started from Claude's shells (PowerShell /
+   Bash / the Terminal panel) get their NEW files under %LOCALAPPDATA% redirected to
+   `%LOCALAPPDATA%\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Local\...` (existing files are changed in place). The app
+   started that way used another data folder than the app started from the Start menu. So: never start
+   VideoCapture.exe (or copy app data) from a Claude shell - ask the user to start it; a shell sees a MERGED view
+   (redirected files shadow the real ones). `tools-local/merge_data.ps1` merged the redirected data back once.
+   Building into `dist\` (Desktop) and copying the program over the existing Programs folder is fine.
+
 ## Accounts, keys, data (never commit these)
 - Data dir `%LOCALAPPDATA%\VideoCapture\`: `settings.json` (AniList client id, Trakt client id, OpenSubtitles
   API key, download folder, …), `library.json` (list cache, maps, aniplus shows/episode ids, franchise graph,

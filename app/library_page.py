@@ -145,11 +145,10 @@ class LibraryPage(QWidget):
             bar.addWidget(b)
         self.filter_buttons["CURRENT"].setChecked(True)
         bar.addStretch()
-        self.search = QLineEdit()
+        self.search = QLineEdit()   # (in the toolbar row below: it has room in every view and window size)
         self.search.setPlaceholderText("Filter…")
         self.search.setFixedWidth(170)
         self.search.textChanged.connect(lambda _: self.refresh())
-        bar.addWidget(self.search)
         v.addWidget(bar_w)
 
         # folder bar (only in "On this PC")
@@ -186,6 +185,7 @@ class LibraryPage(QWidget):
             actions.addWidget(b)
             self.action_buttons[key] = b
         actions.addStretch()
+        actions.addWidget(self.search)
         self.fold_buttons = {}
         for key, label, ic, tip in (("expand", "Expand all", "down", "Open every group"),
                                     ("collapse", "Collapse all", "up", "Fold every group to one line")):
@@ -385,6 +385,13 @@ class LibraryPage(QWidget):
             self.tree.resizeColumnToContents(i)
             head = fm.horizontalAdvance(self.tree.headerItem().text(i)) + 28
             self.tree.setColumnWidth(i, min(300, max(80, head, self.tree.columnWidth(i) + 12)))
+        # a small window: the title keeps at least 40 % of the width, the other columns shrink alike
+        avail = self.tree.viewport().width()
+        rest = sum(self.tree.columnWidth(i) for i in range(1, 5))
+        if avail > 200 and rest > avail * 0.6:
+            k = avail * 0.6 / rest
+            for i in range(1, 5):
+                self.tree.setColumnWidth(i, max(60, int(self.tree.columnWidth(i) * k)))
         self._sizing = False
 
     def _column_resized(self, index: int, _old: int, _new: int):

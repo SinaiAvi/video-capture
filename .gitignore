@@ -27,3 +27,5 @@ dist/
 # Test run output and generated test videos (recreated by the tests)
 tests/_work/
 tests/media/
+
+tools-local/
