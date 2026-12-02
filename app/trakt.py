@@ -133,7 +133,8 @@ class Trakt:
             kind = r.get("type")
             item = r.get(kind) or {}
             out.append({"kind": kind, "title": item.get("title"), "year": item.get("year"), "ids": item.get("ids") or {},
-                        "episodes": item.get("aired_episodes"), "status": item.get("status")})
+                        "episodes": item.get("aired_episodes"), "status": item.get("status"),
+                        "genres": item.get("genres") or []})
         return out
 
     def mark_episode(self, show_trakt_id: int, season: int, episode: int) -> dict:
@@ -141,16 +142,35 @@ class Trakt:
                            "seasons": [{"number": season, "episodes": [{"number": episode}]}]}]}
         return self._call("POST", "/sync/history", body)
 
+    def add_history(self, marks: list[dict]) -> dict:
+        """Many watched items in ONE request: [{kind, trakt, season, episode, at (ms, optional)}]. With "at" Trakt gets
+        the time it was really watched (Netflix's), not now."""
+        def when(m):
+            return ({"watched_at": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(m["at"] / 1000))}
+                    if m.get("at") else {})
+        shows: dict = {}
+        movies = []
+        for m in marks:
+            if m["kind"] == "movie":
+                movies.append({"ids": {"trakt": m["trakt"]}, **when(m)})
+            else:
+                seasons = shows.setdefault(m["trakt"], {})
+                seasons.setdefault(m["season"], []).append({"number": m["episode"], **when(m)})
+        body = {"movies": movies,
+                "shows": [{"ids": {"trakt": t}, "seasons": [{"number": n, "episodes": eps} for n, eps in ss.items()]}
+                          for t, ss in shows.items()]}
+        return self._call("POST", "/sync/history", body)
+
     def mark_movie(self, movie_trakt_id: int) -> dict:
         return self._call("POST", "/sync/history", {"movies": [{"ids": {"trakt": movie_trakt_id}}]})
 
     def watched_shows(self) -> list[dict]:
         """Shows the user watched: [{show, last_watched_at, seasons:[{number, episodes:[{number}]}]}]"""
-        return self._call("GET", "/sync/watched/shows?extended=full") or []
+        return self._call("GET", "/sync/watched/shows?extended=full&limit=250") or []   # paged since 2026-07 (100)
 
     def watched_movies(self) -> list[dict]:
         """Movies the user watched: [{movie, last_watched_at, plays}]"""
-        return self._call("GET", "/sync/watched/movies?extended=full") or []
+        return self._call("GET", "/sync/watched/movies?extended=full&limit=250") or []
 
     def images(self, kind: str, trakt_id: int) -> dict:
         """{"poster", "fanart", "banner", "thumb", ...} picture URLs of a show / movie (Trakt keeps them; no other

@@ -46,6 +46,12 @@ class NetflixHistory:
         except (OSError, ValueError):
             d = {}
         self.profiles: dict[str, dict] = d.get("profiles", {})    # guid -> {name, items, last_sync, error}
+        # show id -> {episode video id: [season, episode]} (Netflix's history names episodes but doesn't number them)
+        self.shows: dict[str, dict] = d.get("shows", {})
+        if d.get("lang") != "en":   # read before the English titles (2026-12-02): read again, in English
+            for p in self.profiles.values():
+                p["items"] = []
+            self.shows = {}
         self.last_run: float = d.get("last_run", 0)
         self.last_error: str = d.get("last_error", "")
         self.asked: float = 0.0          # when a sync was last asked for (not saved)
@@ -68,8 +74,9 @@ class NetflixHistory:
 
     def save(self):
         tmp = self.file.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"profiles": self.profiles, "last_run": self.last_run,
-                                   "last_error": self.last_error}, ensure_ascii=False), encoding="utf-8")
+        tmp.write_text(json.dumps({"profiles": self.profiles, "last_run": self.last_run, "lang": "en",
+                                   "shows": self.shows, "last_error": self.last_error}, ensure_ascii=False),
+                       encoding="utf-8")
         tmp.replace(self.file)
 
     # ------------------------------------------------------------------ sync
@@ -78,7 +85,7 @@ class NetflixHistory:
         self.job_id = uuid.uuid4().hex[:12]
         self.asked = time.time()
         # per profile: read back only to what is kept already (each sync takes only what is new), never before floor
-        return {"id": self.job_id, "floor": self.floor,
+        return {"id": self.job_id, "floor": self.floor, "known": list(self.shows),
                 "since": {g: max([i["t"] for i in p.get("items") or []] + [self.floor])
                           for g, p in self.profiles.items()}}
 
@@ -96,6 +103,10 @@ class NetflixHistory:
             log.warning("Netflix sync: %s", self.last_error)
             return f"Netflix sync failed: {self.last_error}"
         self.last_error = ""
+        for sid, eps in (report.get("shows") or {}).items():   # episode numbers of shows met for the first time
+            if isinstance(eps, dict):
+                self.shows[str(sid)] = {str(v): list(se)[:2] for v, se in eps.items()
+                                        if isinstance(se, (list, tuple)) and len(se) >= 2}
         new_total, notes = 0, []
         for p in report.get("profiles") or []:
             guid = str(p.get("guid") or "")
@@ -135,6 +146,26 @@ class NetflixHistory:
         return now >= today_at and self.last_run < today_at and not self.busy
 
     # ------------------------------------------------------------------ for the Library
+    def watched(self) -> tuple[list[dict], list[dict]]:
+        """Every profile's watching together, each episode once (the latest time it was watched, by anyone):
+        ([{show, showId, s, e, t}], [{title, id, t}]) - what AniList / Trakt should know. Episodes whose number
+        Netflix didn't give are left out."""
+        eps: dict = {}
+        movies: dict = {}
+        for p in self.profiles.values():
+            for i in p.get("items") or []:
+                if i.get("show"):
+                    se = (self.shows.get(str(i.get("showId"))) or {}).get(str(i.get("id")))
+                    if not se:
+                        continue
+                    k = (i["showId"], int(se[0]), int(se[1]))
+                    if k not in eps or i["t"] > eps[k]["t"]:
+                        eps[k] = {"show": i["show"], "showId": i["showId"], "s": k[1], "e": k[2], "t": i["t"]}
+                elif i.get("title"):
+                    if i["id"] not in movies or i["t"] > movies[i["id"]]["t"]:
+                        movies[i["id"]] = {"title": i["title"], "id": i["id"], "t": i["t"]}
+        return list(eps.values()), list(movies.values())
+
     def groups(self) -> dict[str, list[str]]:
         """Shown as one: profiles with the same name ("דנה" and "דנה_1") -> {name: [guids]}. Each is still read
         on its own (its own "newest kept" point)."""
@@ -150,6 +181,7 @@ class NetflixHistory:
         items = sorted((i for g in guids for i in (self.profiles.get(g) or {}).get("items") or []),
                        key=lambda i: i["t"], reverse=True)
         out: dict = {}
+        seen: dict = {}   # key -> episode ids counted: one watched by two profiles (or twice) counts once
         for i in items:   # newest first
             key = ("show", i["showId"]) if i.get("show") else ("movie", i["id"])
             r = out.get(key)
@@ -157,6 +189,8 @@ class NetflixHistory:
                 out[key] = {"name": i["show"] or i["title"], "kind": key[0], "last": i["t"], "count": 1,
                             "latest": i["title"] if i.get("show") else "", "season": i.get("season") or "",
                             "netflix_id": key[1]}
-            else:
+                seen[key] = {i["id"]}
+            elif i["id"] not in seen[key]:
+                seen[key].add(i["id"])
                 r["count"] += 1
         return sorted(out.values(), key=lambda r: r["last"], reverse=True)[:limit]

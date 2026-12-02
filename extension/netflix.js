@@ -4,6 +4,36 @@
 // profile is read without switching to it, no PIN, nothing typed, nothing changed. Checked 2026-12-02.
 // job.since: {guid: newest time (ms) the app already has} - a profile is read back only to there.
 const NETFLIX_QUERY = { id: "d17f5a15-6eff-464c-8099-1a1fe5a4d82c", version: 102 };   // Netflix's persisted query
+// English titles (AniList / Trakt know them; the account's language is Hebrew) - checked 2026-12-02
+const NF_HEADERS = { "content-type": "application/json", accept: "*/*", "x-netflix.request.client.languages": "en-US" };
+// a show's seasons, and a season's episodes WITH their numbers (the queries Netflix's title page uses)
+const NF_SEASONS = { op: "PreviewModalEpisodeSelector", id: "dbc3b274-d4f9-4811-aaf1-d082d3b936f2" };
+const NF_EPISODES = { op: "PreviewModalEpisodeSelectorSeasonEpisodes", id: "6cd10540-2b8c-47a9-adfb-2517c8c79286" };
+async function nfQuery(q, variables) {
+  const r = await fetch("/graphql", { method: "POST", credentials: "include", headers: NF_HEADERS,
+    body: JSON.stringify({ operationName: q.op, variables, extensions: { persistedQuery: { id: q.id, version: 102 } } }) });
+  return r.json().catch(() => null);
+}
+// {episode video id: [season number, episode number]} of a show (null when Netflix doesn't say)
+async function episodeNumbers(showId) {
+  const out = {};
+  const sj = await nfQuery(NF_SEASONS, { showId, seasonCount: 50 });
+  const edges = (((sj && sj.data && sj.data.videos || [])[0] || {}).seasons || {}).edges || [];
+  if (!edges.length) return null;
+  for (const e of edges) {
+    const seasonId = (e.node || {}).videoId;
+    if (!seasonId) continue;
+    const ej = await nfQuery(NF_EPISODES, { provideCanonicalEntityView: true, includeEntitlementLock: false,
+                                           seasonId, count: 100, opaqueImageFormat: "WEBP", artworkContext: {} });
+    const season = ((ej && ej.data && ej.data.videos) || [])[0];
+    if (!season) continue;
+    for (const x of ((season.episodes || {}).edges || [])) {
+      const n = x.node || {};
+      if (n.videoId && n.number != null && season.number != null) out[n.videoId] = [season.number, n.number];
+    }
+  }
+  return out;
+}
 (async () => {
   let job = null;
   try { job = (await chrome.runtime.sendMessage({ type: "netflix-am-i" })).job; } catch (e) { return; }
@@ -29,7 +59,7 @@ const NETFLIX_QUERY = { id: "d17f5a15-6eff-464c-8099-1a1fe5a4d82c", version: 102
           const vars = { profileGuid: guid, first: 100 };
           if (after) vars.after = after;
           const r = await fetch("/graphql", { method: "POST", credentials: "include",
-            headers: { "content-type": "application/json", accept: "*/*" },
+            headers: NF_HEADERS,
             body: JSON.stringify({ operationName: "ViewingHistoryPaginated", variables: vars,
                                    extensions: { persistedQuery: NETFLIX_QUERY } }) });
           const j = await r.json().catch(() => null);
@@ -59,6 +89,21 @@ const NETFLIX_QUERY = { id: "d17f5a15-6eff-464c-8099-1a1fe5a4d82c", version: 102
         }
       } catch (e) { prof.error = String(e).slice(0, 300); }
       report.profiles.push(prof);
+    }
+    // episode numbers of the shows the app doesn't know yet (the history only names the episodes)
+    report.shows = {};
+    const known = new Set((job.known || []).map(String));
+    const shows = [...new Set(report.profiles.flatMap((p) => p.items).map((i) => i.showId).filter(Boolean))]
+      .filter((id) => !known.has(String(id))).slice(0, 200);
+    let k = 0;
+    for (const id of shows) {
+      try {
+        const eps = await episodeNumbers(id);
+        if (eps) report.shows[id] = eps;
+      } catch (e) { /* the next sync tries again */ }
+      if (++k % 10 === 0) {
+        chrome.runtime.sendMessage({ type: "netflix-progress", name: "episode numbers", count: k }).catch(() => {});
+      }
     }
   } catch (e) {
     report.error = String(e && e.message || e).slice(0, 500);

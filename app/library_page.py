@@ -1333,6 +1333,7 @@ class LibraryPage(QWidget):
                                            r["latest"]])
                     row.setData(0, ACTION_ROLE, ("netflix", r["netflix_id"]))
                     row.setToolTip(0, "Double-click to open it on Netflix")
+                    self._netflix_picture(row, r)
                     g.addChild(row)
                     rows += 1
                 self.tree.addTopLevelItem(g)
@@ -1343,9 +1344,25 @@ class LibraryPage(QWidget):
                                else f"Nothing matches '{text}'.")
         self.empty.setVisible(not rows)
 
-    def _poster(self, row, kind: str, trakt_id):
-        """A small Trakt poster in front of the row (loaded once, cached on disk)."""
-        url = self.w.lib.trakt_picture(kind, trakt_id, "poster") if trakt_id else None
+    def _netflix_picture(self, row, r: dict):
+        """A Netflix show / movie's picture: its Trakt poster when linked, else its AniList cover (anime)."""
+        lib = self.w.lib
+        if r["kind"] == "show":
+            tk = lib.trakt_key_for(r["name"], 1)
+        else:
+            tk = "movie|" + r["name"].lower().strip()
+        t = lib.trakt_map.get(tk) if tk else None
+        if t and t.get("trakt"):
+            self._poster(row, t["kind"], t["trakt"])
+            return
+        if r["kind"] == "show":
+            mid = lib.map.get(show_key(r["name"], 1)) or lib._auto_match(r["name"], 1)
+            cover = ((lib.media_for(mid) or {}).get("coverImage") or {}) if mid else {}
+            self._poster(row, "", None, url=cover.get("medium") or cover.get("large"))
+
+    def _poster(self, row, kind: str, trakt_id, url: str | None = None):
+        """A small poster in front of the row: Trakt's (kind, id) or a given picture (loaded once, cached on disk)."""
+        url = url or (self.w.lib.trakt_picture(kind, trakt_id, "poster") if trakt_id else None)
         if not url:
             return
         if not hasattr(self, "_images"):

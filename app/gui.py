@@ -179,6 +179,7 @@ class MainWindow(QMainWindow):
         import netflix   # every Netflix profile's history, read nightly through the browser extension
         from paths import DATA_DIR
         self.netflix = netflix.NetflixHistory(DATA_DIR, str(setting(self.m.settings, "netflix_from")))
+        self.lib.on_trakt_linked = lambda: self.lib.netflix_import(*self.netflix.watched())
         self._netflix_timer = QTimer(self)
         self._netflix_timer.timeout.connect(self._netflix_tick)
         self._netflix_timer.start(5 * 60 * 1000)
@@ -764,7 +765,8 @@ class MainWindow(QMainWindow):
                 self.netflix_sync_now()
             elif ev["type"] == "netflix-history":
                 msg = self.netflix.merge(ev["report"])
-                self.status(msg)
+                more = self.lib.netflix_import(*self.netflix.watched())   # -> AniList / Trakt
+                self.status(msg + (f" · {more}" if more else ""))
                 if hasattr(self, "library_page"):
                     self.library_page.refresh()
             elif ev["type"] == "auto-try":

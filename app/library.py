@@ -87,6 +87,7 @@ class Library:
         #                                                                send would be a 2nd play on Trakt)
         self.trakt_tried: dict = d.get("trakt_tried", {})              # key -> time an automatic link found none
         self.trakt_images: dict = d.get("trakt_images", {})            # "show:<id>" / "movie:<id>" -> {poster..}
+        self.netflix_done: list = d.get("netflix_done", [])            # Netflix episodes / movies already handled
         self.trakt_state, self.trakt_error = "idle", ""
         # videos on this PC (library folders) and how far each file was watched (any player)
         self.local_folders: list = d.get("local_folders", [])
@@ -124,7 +125,7 @@ class Library:
                 "aniplus": self.aniplus, "ui": self.ui,
                 "franchise": self.franchise, "trakt_map": self.trakt_map, "trakt_pending": self.trakt_pending,
                 "trakt_shows": self.trakt_shows, "trakt_movies": self.trakt_movies, "trakt_sent": self.trakt_sent,
-                "trakt_tried": self.trakt_tried, "trakt_images": self.trakt_images,
+                "trakt_tried": self.trakt_tried, "trakt_images": self.trakt_images, "netflix_done": self.netflix_done,
                 "local_folders": self.local_folders,
                 "local_files": self.local_files, "local_progress": self.local_progress, "entries": {str(k): v for k, v in self.entries.items()},
                 "last_sync": self.last_sync}
@@ -770,6 +771,66 @@ class Library:
         self._run(lambda: api.search(text, kinds), done)
 
     # --- TV shows and movies on this PC that aren't anime: linked to Trakt by themselves when it's clear
+    on_trakt_linked = None   # set by the window: run the Netflix import again after automatic links
+
+    def netflix_import(self, eps: list[dict], movies: list[dict]) -> str:
+        """Every Netflix profile's watching (netflix.NetflixHistory.watched: each episode once, latest time) into
+        AniList (anime: progress up to the furthest episode) and Trakt (the rest, with when it was watched). Each
+        episode / movie is handled once (`netflix_done`); one that can't be matched waits under "Link once" and is
+        sent after you (or the automatic Trakt link) link its show."""
+        done = set(self.netflix_done)
+        marks, al, waiting = [], {}, 0
+        for x in eps:
+            key = f"{x['showId']}:{x['s']}:{x['e']}"
+            if key in done:
+                continue
+            series, s, e = x["show"], x["s"], x["e"]
+            label = f"{series} S{s:02d}E{e:02d}"
+            tk = self.trakt_key_for(series, s)
+            if tk:
+                t = self.trakt_map[tk]
+                marks.append({"kind": "show", "trakt": t["trakt"], "season": s, "episode": e, "at": x["t"]})
+                done.add(key)
+                continue
+            mid = self.map.get(show_key(series, s)) or self._auto_match(series, s)
+            if mid:
+                mid, ep = self.in_season(mid, e)
+                if ep > al.get(mid, (0, ""))[0]:
+                    al[mid] = (ep, label)
+                done.add(key)
+                continue
+            u = self.unmatched.setdefault(show_key(series, s), {"series": series, "season": s, "episodes": [],
+                                                                "source": "netflix"})
+            if e not in u["episodes"]:
+                u["episodes"].append(e)
+            waiting += 1
+        for m in movies:
+            key = f"movie:{m['id']}"
+            if key in done:
+                continue
+            mk = "movie|" + m["title"].lower().strip()
+            if mk in self.trakt_map:
+                marks.append({"kind": "movie", "trakt": self.trakt_map[mk]["trakt"], "season": None,
+                              "episode": None, "at": m["t"]})
+                done.add(key)
+            else:
+                self.unmatched.setdefault(mk, {"series": m["title"], "season": None, "episodes": [],
+                                               "kind": "movie", "source": "netflix"})
+                waiting += 1
+        for mid, (ep, label) in al.items():   # AniList: the furthest episode anyone watched
+            self._mark(mid, ep, label)
+        for m in marks:
+            if m not in self.trakt_pending:
+                self.trakt_pending.append(m)
+        self.netflix_done = sorted(done)[-60000:]
+        self.save()
+        if (marks or waiting) and self.trakt_signed_in:
+            self.trakt_refresh()   # sends the marks; links what it can, then this runs again (on_trakt_linked)
+        self.listener.library_changed()
+        bits = ([f"{len(marks)} to Trakt"] if marks else []) + ([f"{len(al)} shows on AniList"] if al else []) + \
+            ([f"{waiting} waiting for a link"] if waiting else [])
+        return "Netflix → " + ", ".join(bits) if bits else ""
+
     def trakt_key_for(self, series: str, season, tmap: dict | None = None) -> str | None:
         """The trakt_map key a show's episodes go to. A Trakt show is the whole show: a link made for one season
         counts for its other seasons too (Smallville S01 files go where the S02 link points)."""
@@ -838,7 +899,13 @@ class Library:
                     any(c["key"] == key for c in out):
                 continue
             out.append({"key": key, "kind": "movie", "title": f["title"], "year": f.get("year")})
-        return out[:30]
+        for key, u in self.unmatched.items():   # Netflix shows / movies not linked yet (English names)
+            if u.get("source") != "netflix" or now - self.trakt_tried.get(key, 0) < 7 * 86400 or \
+                    any(c["key"] == key for c in out):
+                continue
+            out.append({"key": key, "kind": "movie" if u.get("kind") == "movie" else "show", "title": u["series"],
+                        "year": None, "netflix": True})
+        return out[:60]
 
     def _watched_non_anime(self) -> list[dict]:
         """Copies of the files on this PC that aren't anime and were watched (any player)."""
@@ -865,6 +932,10 @@ class Library:
         the movies watched, with their pictures."""
         if not self.trakt_signed_in:
             return
+        if self.trakt_state == "syncing":   # never two at once: both would send the same marks (a 2nd play)
+            self._trakt_again = True
+            return
+        self._trakt_again = False
         api, pending = self._trakt(), list(self.trakt_pending)
         cands, tmap = self._trakt_link_candidates(), dict(self.trakt_map)
         watched, have_pics = self._watched_non_anime(), set(self.trakt_images)
@@ -882,6 +953,8 @@ class Library:
                 except Exception as e:  # noqa: BLE001 - linking is extra: what was watched still goes
                     log.info("Trakt: automatic link stopped: %s", e)
                     break
+                if c.get("netflix"):   # anime belongs on AniList: a Trakt show tagged "anime" isn't linked
+                    found = [r for r in found if "anime" not in [g.lower() for g in r.get("genres") or []]]
                 same = [r for r in found if _norm(r.get("title")) == _norm(c["title"])
                         and (not c["year"] or not r.get("year") or abs(r["year"] - c["year"]) <= (0 if c["kind"] == "movie" else 1))]
                 if c["kind"] == "movie" and c["year"]:
@@ -897,12 +970,17 @@ class Library:
                 if mark_id(m) not in sent_before and all(mark_id(m) != mark_id(x) for x in marks):
                     marks.append(m)
             sent = []
-            for mark in marks:
-                if mark["kind"] == "movie":
-                    api.mark_movie(mark["trakt"])
-                else:
-                    api.mark_episode(mark["trakt"], mark["season"], mark["episode"])
-                sent.append(mark)
+            if hasattr(api, "add_history"):   # in batches: hundreds of Netflix episodes = a few requests
+                for k in range(0, len(marks), 200):
+                    api.add_history(marks[k:k + 200])
+                    sent += marks[k:k + 200]
+            else:
+                for mark in marks:
+                    if mark["kind"] == "movie":
+                        api.mark_movie(mark["trakt"])
+                    else:
+                        api.mark_episode(mark["trakt"], mark["season"], mark["episode"])
+                    sent.append(mark)
             shows = sorted(api.watched_shows(), key=lambda w: w.get("last_watched_at") or "", reverse=True)[:25]
             out = []
             for w in shows:
@@ -944,7 +1022,15 @@ class Library:
             return links, tried, sent, out, movies, pics
 
         def finished(result, err):
+            try:
+                _finished(result, err)
+            finally:
+                if self.trakt_state != "syncing" and getattr(self, "_trakt_again", False):
+                    self.trakt_refresh()   # asked for while this one ran: now, with what it sent recorded
+
+        def _finished(result, err):
             if isinstance(err, trakt_api.TraktAuthExpired):
+                self.trakt_state = "idle"
                 self.trakt_sign_out(str(err))
                 return
             if err:
@@ -954,7 +1040,12 @@ class Library:
                 links, tried, sent, shows, movies, pics = result
                 for k, v in links.items():
                     self.trakt_map.setdefault(k, v)
-                    log.info("Trakt: '%s' on this PC linked to %s '%s' (only match)", k, v["kind"], v["title"])
+                    log.info("Trakt: '%s' linked to %s '%s' (only match)", k, v["kind"], v["title"])
+                    u = self.unmatched.get(k)
+                    if u and u.get("source") == "netflix":
+                        self.unmatched.pop(k, None)
+                if links and self.on_trakt_linked:
+                    self.on_trakt_linked()   # Netflix episodes of shows linked just now: sent at once
                 now = time.time()
                 for k in tried:
                     self.trakt_tried[k] = now
@@ -1334,8 +1425,8 @@ class Library:
 
     def _auto_match(self, series: str, season: int) -> int | None:
         """Match without asking when exactly one entry on the user's list fits name and season."""
-        guesses = titles_he.english_guesses(series)
-        if not guesses:
+        guesses = titles_he.english_guesses(series) or ([series.lower()] if series and not _hebrew(series) else [])
+        if not guesses:   # (an English name - Netflix - is its own guess)
             return None
         fits = []
         for e in self.entries.values():

@@ -250,6 +250,7 @@ async function checkNetflix() {
   if (!tab) return;
   chrome.tabs.update(tab.id, { muted: true }).catch(() => {});
   await chrome.storage.session.set({ netflixJob: { id: job.id, since: job.since || {}, floor: job.floor || 0,
+                                                   known: job.known || [],
                                                    tabId: tab.id, windowId: win.id,
                                                    start: Date.now() } });
 }
@@ -533,7 +534,8 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     } else if (msg.type === "netflix-am-i") {   // netflix.js: is this the window opened for a history sync?
       const { netflixJob } = await chrome.storage.session.get("netflixJob");
       reply({ job: netflixJob && sender.tab && netflixJob.tabId === sender.tab.id
-        ? { id: netflixJob.id, since: netflixJob.since || {}, floor: netflixJob.floor || 0 } : null });
+        ? { id: netflixJob.id, since: netflixJob.since || {}, floor: netflixJob.floor || 0,
+            known: netflixJob.known || [] } : null });
     } else if (msg.type === "netflix-progress") {   // the sync page is alive (a first sync takes minutes)
       const { netflixJob } = await chrome.storage.session.get("netflixJob");
       if (netflixJob && sender.tab && netflixJob.tabId === sender.tab.id) {
