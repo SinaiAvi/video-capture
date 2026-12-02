@@ -28,6 +28,7 @@ import naming
 import titles_he
 import trakt as trakt_api
 import local_library
+import watch_log
 from anilist import AniList, AniListError, AuthExpired, TokenStore, title_of
 from logs import log
 
@@ -54,6 +55,8 @@ class Library:
         self.listener = listener or _Silent()
         self.api_factory = api_factory
         self.client_id = client_id
+        self.watch_log = watch_log.WatchLog(data_dir / "watch_log.jsonl")   # every watch, every source
+        self.scrobbler = None    # scrobble.Scrobbler (set by the app): a watched mark of a scrobbled file = its stop
         d = self._read()
         self.map: dict[str, int] = d.get("map", {})                     # show key -> AniList media id
         self.urls: dict[str, dict[str, str]] = d.get("urls", {})        # show key -> {episode: aniplus url}
@@ -660,33 +663,37 @@ class Library:
         if m:
             known = self.episode_ids.get(m.group(1))
             if known:
-                return self._mark(int(known[0]), int(known[1]), page_title)
+                return self._mark(int(known[0]), int(known[1]), page_title, source=source)
 
             def done(info):
                 linked = self.episode_ids.get(m.group(1))
                 if linked:
-                    msg = self._mark(int(linked[0]), int(linked[1]), (info or {}).get("name") or page_title)
+                    msg = self._mark(int(linked[0]), int(linked[1]), (info or {}).get("name") or page_title,
+                                     source=source)
                 elif info and info.get("anilist_id") and info.get("episode"):
-                    msg = self._mark(info["anilist_id"], info["episode"], info.get("name") or page_title)
+                    msg = self._mark(info["anilist_id"], info["episode"], info.get("name") or page_title,
+                                     source=source)
                 else:
-                    msg = self._watched_by_title(page_url, page_title)
+                    msg = self._watched_by_title(page_url, page_title, source=source)
                 if msg:
                     self.listener.library_message(msg)
             self.learn_url(page_url, done)
             return ""
-        return self._watched_by_title(page_url, page_title, duration)
+        return self._watched_by_title(page_url, page_title, duration, source=source)
 
-    def _watched_by_title(self, page_url: str, page_title: str, duration: float = 0) -> str:
+    def _watched_by_title(self, page_url: str, page_title: str, duration: float = 0, source: str = "") -> str:
         p = naming.parse_title(page_title or "", page_url or "")
         if not p["series"] or p["episode"] is None:
-            return self._watched_movie(page_url, p["title"], duration)
+            return self._watched_movie(page_url, p["title"], duration, source=source)
         key = show_key(p["series"], p["season"])
         label = f"{p['series']} S{p['season']:02d}E{p['episode']:02d}"
         tk = self.trakt_key_for(p["series"], p["season"])
         if tk:  # matched to a Trakt show (not anime) - any season of it
-            return self._trakt_mark(tk, p["season"], p["episode"], label)
+            return self._trakt_mark(tk, p["season"], p["episode"], label, source=source)
         mid = self.map.get(key) or self._auto_match(p["series"], p["season"])
         if not mid:
+            # not known yet: noted now (it is sent to AniList / Trakt later, when linked, without a 2nd note)
+            self.watch_log.add("unlinked", p["series"], p["season"], p["episode"], source)
             u = self.unmatched.setdefault(key, {"series": p["series"], "season": p["season"], "episodes": []})
             if p["episode"] not in u["episodes"]:
                 u["episodes"].append(p["episode"])
@@ -695,7 +702,7 @@ class Library:
             where = "AniList or Trakt" if self.trakt_signed_in else "AniList"
             return f"Watched {label} - open Library to match it to {where} once"
         mid, ep = self.in_season(mid, p["episode"])
-        return self._mark(mid, ep, label)
+        return self._mark(mid, ep, label, source=source)
 
     def in_season(self, media_id: int, episode: int) -> tuple[int, int]:
         """A season split into parts on AniList, numbered on in file names (S04E14): find the part and its own
@@ -786,6 +793,8 @@ class Library:
                 continue
             series, s, e = x["show"], x["s"], x["e"]
             label = f"{series} S{s:02d}E{e:02d}"
+            self.watch_log.add("show", series, s, e, "Netflix", who=x.get("who"), when=x["t"] / 1000
+                               if x["t"] > 1e11 else x["t"])
             tk = self.trakt_key_for(series, s)
             if tk:
                 t = self.trakt_map[tk]
@@ -808,6 +817,8 @@ class Library:
             key = f"movie:{m['id']}"
             if key in done:
                 continue
+            self.watch_log.add("movie", m["title"], source="Netflix", who=m.get("who"),
+                               when=m["t"] / 1000 if m["t"] > 1e11 else m["t"])
             mk = "movie|" + m["title"].lower().strip()
             if mk in self.trakt_map:
                 marks.append({"kind": "movie", "trakt": self.trakt_map[mk]["trakt"], "season": None,
@@ -818,7 +829,7 @@ class Library:
                                                "kind": "movie", "source": "netflix"})
                 waiting += 1
         for mid, (ep, label) in al.items():   # AniList: the furthest episode anyone watched
-            self._mark(mid, ep, label)
+            self._mark(mid, ep, label, log_watch=False)
         for m in marks:
             if m not in self.trakt_pending:
                 self.trakt_pending.append(m)
@@ -1070,21 +1081,27 @@ class Library:
         self.save()
         if u:
             if item["kind"] == "movie":
-                self._trakt_mark(key, None, None, item.get("title") or series)
+                self._trakt_mark(key, None, None, item.get("title") or series, log_watch=False)
             else:
                 for ep in sorted(u.get("episodes") or []):
-                    self._trakt_mark(key, season or 1, ep, f"{series} S{season or 1:02d}E{ep:02d}")
+                    self._trakt_mark(key, season or 1, ep, f"{series} S{season or 1:02d}E{ep:02d}", log_watch=False)
         self.listener.library_changed()
         self.trakt_refresh()   # what was already watched on this PC goes to Trakt now (each only once)
 
-    def _trakt_mark(self, key: str, season, episode, label: str) -> str:
+    def _trakt_mark(self, key: str, season, episode, label: str, source: str = "", log_watch: bool = True) -> str:
         t = self.trakt_map[key]
+        if log_watch:
+            self.watch_log.add(t["kind"], t.get("title") or label, season, episode, source, ref=t.get("trakt"))
         mark = {"kind": t["kind"], "trakt": t["trakt"], "season": season, "episode": episode}
-        if mark not in self.trakt_pending:
-            self.trakt_pending.append(mark)
-        self.save()
-        if self.trakt_signed_in:
-            self.trakt_refresh()  # sends it now
+
+        def as_history():
+            if mark not in self.trakt_pending:
+                self.trakt_pending.append(mark)
+            self.save()
+            if self.trakt_signed_in:
+                self.trakt_refresh()  # sends it now
+        if not (self.scrobbler and self.scrobbler.claim(mark, as_history)):
+            as_history()
         what = t.get("title") or label
         return (f"Marked {what} S{season:02d}E{episode:02d} as watched on Trakt" if t["kind"] == "show"
                 else f"Marked {what} as watched on Trakt")
@@ -1209,9 +1226,9 @@ class Library:
         info = local_library.parse_release(Path(path).name)
         exact = self.file_episode(path)
         if exact:
-            msg = self._mark(exact[0], exact[1], Path(path).stem)
+            msg = self._mark(exact[0], exact[1], Path(path).stem, source=player)
         else:
-            msg = self._watched_by_title(Path(path).as_uri(), info["title"], duration or 0)
+            msg = self._watched_by_title(Path(path).as_uri(), info["title"], duration or 0, source=player)
         self.listener.library_changed()
         return msg or f"Watched {info['title']} ({player})"
 
@@ -1287,7 +1304,7 @@ class Library:
         t = (self.trakt_map.get(tk) if tk else None) or self.trakt_map.get("movie|" + (series or "").lower().strip())
         return (t or {}).get("imdb")
 
-    def _watched_movie(self, page_url: str, title: str, duration: float) -> str:
+    def _watched_movie(self, page_url: str, title: str, duration: float, source: str = "") -> str:
         """A long video without an episode number (40+ min, not YouTube) - probably a movie: Trakt."""
         host = (page_url or "").lower()
         if (title or "").strip().lower() in ("netflix", ""):
@@ -1296,7 +1313,8 @@ class Library:
             return ""
         key = "movie|" + title.lower().strip()
         if key in self.trakt_map:
-            return self._trakt_mark(key, None, None, title)
+            return self._trakt_mark(key, None, None, title, source=source)
+        self.watch_log.add("movie", title, source=source)
         if not self.trakt_signed_in:
             return ""
         u = self.unmatched.setdefault(key, {"series": title, "season": None, "episodes": [], "kind": "movie"})
@@ -1370,8 +1388,11 @@ class Library:
                 return int(other)
         return None
 
-    def _mark(self, media_id: int, episode: int, label: str) -> str:
+    def _mark(self, media_id: int, episode: int, label: str, source: str = "", log_watch: bool = True) -> str:
         e = self.entries.get(media_id)
+        if log_watch:    # (also a re-watch AniList already counts)
+            name = title_of(((e or {}).get("media")) or self.media_for(media_id) or {}) or label
+            self.watch_log.add("anime", name, None, episode, source, ref=media_id)
         current = (e or {}).get("progress") or 0
         if e is not None and episode <= current:
             return ""  # already counted
@@ -1403,7 +1424,7 @@ class Library:
         u = self.unmatched.pop(key, None)
         self.save()
         if u and u.get("episodes"):
-            self._mark(mid, max(u["episodes"]), f"{series} S{season:02d}")
+            self._mark(mid, max(u["episodes"]), f"{series} S{season:02d}", log_watch=False)
         self.listener.library_changed()
 
     def suggestions(self, series: str, season: int) -> list[dict]:
@@ -1447,7 +1468,7 @@ class Library:
             mid = self._auto_match(u["series"], u["season"])
             if mid:
                 self.unmatched.pop(key, None)
-                self._mark(mid, max(u["episodes"] or [0]), u["series"])
+                self._mark(mid, max(u["episodes"] or [0]), u["series"], log_watch=False)
 
     # ------------------------------------------------------------------ what to show
     def keys_for(self, media_id: int) -> list[str]:

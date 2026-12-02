@@ -16,6 +16,7 @@ DEFAULTS = {
     "netflix_sync": True,         # read every Netflix profile's history each night (through the browser extension)
     "netflix_hour": 4,            # ... at this hour (or later that day, if the PC was off then)
     "netflix_from": "2026-01-01", # history before this day isn't kept or read
+    "trakt_scrobble": True,       # the PC player tells Trakt live what is playing (not anime)
     "chrome_on_demand": True,     # start Chrome (in the background) for the extension's work, close it after
 }
 TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")

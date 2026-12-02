@@ -504,6 +504,13 @@ class PhoneLink:
             return {"ok": False, "message": "that episode isn't on the PC"}
         lib = self.w.lib
         watched = bool(dur) and pos >= dur * 0.85
+        if watched and not (lib.local_progress.get(f) or {}).get("watched"):
+            try:
+                from anilist import title_of
+                lib.watch_log.add("anime", title_of(lib.media_for(mid) or {}) or Path(f).stem, None, ep,
+                                  "phone / TV", ref=mid)
+            except Exception:   # noqa: BLE001 - the log never stops the position
+                pass
         for k in self._same_file_keys(f):   # every spelling of the path: the PC player finds it whichever it uses
             p = lib.local_progress.setdefault(k, {})
             if p.get("watched") and not watched and pos < (dur or 1) * 0.5:

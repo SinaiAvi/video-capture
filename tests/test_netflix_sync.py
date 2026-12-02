@@ -101,7 +101,7 @@ lib.entries = {163: {"status": "CURRENT", "progress": 3,
                      "media": {"id": 163, "title": {"english": "Vinland Saga Season 2", "romaji": "Vinland Saga Season 2"},
                                "episodes": 24, "format": "TV", "synonyms": []}}}
 marked = []
-lib._mark = lambda mid, ep, label: marked.append((mid, ep)) or ""
+lib._mark = lambda mid, ep, label, **k: marked.append((mid, ep)) or ""
 lib.in_season = lambda mid, ep: (mid, ep)
 relinked = []
 lib.on_trakt_linked = lambda: relinked.append(1) or lib.netflix_import(*nf.watched())

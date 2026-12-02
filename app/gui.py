@@ -214,6 +214,9 @@ class MainWindow(QMainWindow):
                 pass
         self.players = []
         self.colors = theme.DARK if setting(self.m.settings, "theme") == "dark" else theme.LIGHT
+        import scrobble
+        self.scrobbler = scrobble.Scrobbler(self.lib, enabled=lambda: bool(setting(self.m.settings, "trakt_scrobble")))
+        self.lib.scrobbler = self.scrobbler
         self.tray = TrayIcon("Video Capture", self._tray_icon_file())
         self._tray_menu_at = 0.0
         self._closing = False
@@ -744,6 +747,10 @@ class MainWindow(QMainWindow):
                     tray_menu.run(self, ev[4:])
                 except Exception:  # noqa: BLE001
                     log.exception("tray menu action %s", ev)
+        try:
+            self.scrobbler.tick()
+        except Exception:   # noqa: BLE001
+            log.exception("scrobble tick")
         if self.tray.available and time.time() - self._tray_menu_at > 2:
             self._tray_menu_at = time.time()
             try:
@@ -916,7 +923,7 @@ class MainWindow(QMainWindow):
         def watched():
             dur = p.player.duration() / 1000 if isValid(p) else 0
             if media_id and episode:
-                msg = lib._mark(media_id, episode, Path(path).stem)
+                msg = lib._mark(media_id, episode, Path(path).stem, source="Video Capture player")
                 lib.local_progress.setdefault(path, {}).update(watched=True, pos=dur, dur=dur, updated=time.time())
             elif page_url.startswith("http"):  # a download: its page title says what it is
                 msg = lib.watched(page_url, page_title or Path(path).stem, "player", dur)
@@ -931,6 +938,10 @@ class MainWindow(QMainWindow):
         def position(pos, dur):
             if dur and pos > 5:
                 lib.local_progress_event(path, pos, dur, "Video Capture player")
+                try:
+                    self.scrobbler.position(path, pos, dur)
+                except Exception:   # noqa: BLE001 - Trakt never stops the player
+                    log.exception("scrobble")
             if dur and 30 < pos < dur * 0.95:
                 lib.resume[path] = round(pos, 1)
             elif dur and pos >= dur * 0.95:

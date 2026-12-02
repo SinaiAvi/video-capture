@@ -161,6 +161,13 @@ class Trakt:
                           for t, ss in shows.items()]}
         return self._call("POST", "/sync/history", body)
 
+    def scrobble(self, action: str, item: dict, progress: float) -> dict:
+        """Live watching: action start / pause / stop; item {"show": {ids}, "episode": {season, number}} or
+        {"movie": {ids}}; progress 0-100 (a stop at 80+ marks it watched; below, Trakt keeps the spot)."""
+        if action not in ("start", "pause", "stop"):
+            raise ValueError(action)
+        return self._call("POST", f"/scrobble/{action}", {**item, "progress": round(float(progress), 2)})
+
     def mark_movie(self, movie_trakt_id: int) -> dict:
         return self._call("POST", "/sync/history", {"movies": [{"ids": {"trakt": movie_trakt_id}}]})
 

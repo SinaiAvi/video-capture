@@ -152,18 +152,26 @@ class NetflixHistory:
         Netflix didn't give are left out."""
         eps: dict = {}
         movies: dict = {}
+        who: dict = {}     # key -> the people (profiles, same-name ones as one) who watched it
         for p in self.profiles.values():
+            name = base_name(p.get("name") or "")
             for i in p.get("items") or []:
                 if i.get("show"):
                     se = (self.shows.get(str(i.get("showId"))) or {}).get(str(i.get("id")))
                     if not se:
                         continue
                     k = (i["showId"], int(se[0]), int(se[1]))
+                    who.setdefault(k, set()).add(name)
                     if k not in eps or i["t"] > eps[k]["t"]:
                         eps[k] = {"show": i["show"], "showId": i["showId"], "s": k[1], "e": k[2], "t": i["t"]}
                 elif i.get("title"):
+                    who.setdefault(i["id"], set()).add(name)
                     if i["id"] not in movies or i["t"] > movies[i["id"]]["t"]:
                         movies[i["id"]] = {"title": i["title"], "id": i["id"], "t": i["t"]}
+        for k, x in eps.items():
+            x["who"] = sorted(who.get(k) or ())
+        for k, x in movies.items():
+            x["who"] = sorted(who.get(k) or ())
         return list(eps.values()), list(movies.values())
 
     def groups(self) -> dict[str, list[str]]:

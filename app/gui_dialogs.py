@@ -626,6 +626,9 @@ class SettingsDialog(QDialog):
         row.addWidget(self.tr_btn)
         row.addStretch()
         lay.addLayout(row)
+        self.tr_scrobble = QCheckBox("Live: show on Trakt what the PC player is playing (marked watched at the end)")
+        self.tr_scrobble.setChecked(bool(setting(settings, "trakt_scrobble")))
+        lay.addWidget(self.tr_scrobble)
         page.addWidget(card)
 
         card, lay = _card()
@@ -715,6 +718,7 @@ class SettingsDialog(QDialog):
             auto_ahead=int(self.ahead.value()), auto_parallel=int(self.auto_par.value()),
             auto_subs=self.auto_subs.isChecked(), netflix_sync=self.nf_sync.isChecked(),
             netflix_hour=int(self.nf_hour.value()), chrome_on_demand=self.chrome_od.isChecked(),
+            trakt_scrobble=self.tr_scrobble.isChecked(),
             library_accounts_line=self.acc_line.isChecked())
         msg = self._disk_save(self.settings)
         if msg.startswith("Couldn't"):
