@@ -86,6 +86,15 @@ class FakeTrakt:
     def watched_shows(self):
         return []
 
+    def search(self, text, kinds="show,movie"):
+        return []
+
+    def watched_movies(self):
+        return []
+
+    def images(self, kind, tid):
+        return {}
+
 
 class Lst:
     def library_changed(self):

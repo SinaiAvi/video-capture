@@ -148,6 +148,22 @@ class Trakt:
         """Shows the user watched: [{show, last_watched_at, seasons:[{number, episodes:[{number}]}]}]"""
         return self._call("GET", "/sync/watched/shows?extended=full") or []
 
+    def watched_movies(self) -> list[dict]:
+        """Movies the user watched: [{movie, last_watched_at, plays}]"""
+        return self._call("GET", "/sync/watched/movies?extended=full") or []
+
+    def images(self, kind: str, trakt_id: int) -> dict:
+        """{"poster", "fanart", "banner", "thumb", ...} picture URLs of a show / movie (Trakt keeps them; no other
+        key needed). Trakt gives them without "https://"."""
+        r = self._call("GET", f"/{'movies' if kind == 'movie' else 'shows'}/{trakt_id}?extended=images",
+                       auth=False) or {}
+        out = {}
+        for name, urls in (r.get("images") or {}).items():
+            if urls:
+                u = urls[0]
+                out[name] = u if u.startswith("http") else "https://" + u
+        return out
+
     def show_progress(self, show_trakt_id: int) -> dict:
         """{aired, completed, next_episode{season, number, title}, last_episode{...}}"""
         return self._call("GET", f"/shows/{show_trakt_id}/progress/watched?hidden=false&specials=false") or {}

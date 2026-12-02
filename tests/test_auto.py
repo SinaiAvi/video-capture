@@ -331,4 +331,15 @@ auto.cancel_download(item)
 check("Cancel download: removed with its pieces deleted, episode skipped",
       removed and removed[0][1] is True and "7:8" in auto.skipped() and not auto.downloads(), str(removed))
 auto.set_paused(False)
+
+print("\n--- an episode whose page is looked up while its download already runs")
+for jj in list(auto.jobs.values()):
+    auto._finish(jj)
+w.m.items = [{"id": "dl6", "pageUrl": "https://aniplus.co/episode/9006", "job_state": "downloading",
+              "time": time.time() * 1000}]
+n_offered = len(Server.offered)
+auto._resolve(7, 6)
+check("not offered to the browser a second time (2026-12-02: Re:Zero S4E02, then a crash)",
+      len(Server.offered) == n_offered and not any(j["ep"] == 6 for j in auto.jobs.values()),
+      str(Server.offered[n_offered:]))
 finish()

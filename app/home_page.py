@@ -361,7 +361,7 @@ class HomePage(QWidget):
             dur = p.get("dur") or 0
             name = os.path.splitext(os.path.basename(path))[0]
             left = max(0, int((dur - (p.get("pos") or 0)) // 60))
-            cards.append(Card(self, name, f"On this PC · {left} min left", None, None,
+            cards.append(Card(self, name, f"On this PC · {left} min left", self.lib.picture_for_file(path), None,
                               (p.get("pos") or 0) / dur if dur else None, "Resume",
                               on_click=lambda pth=path: self.w.play_file(pth)))
         return cards

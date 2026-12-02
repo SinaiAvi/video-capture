@@ -5,8 +5,8 @@ import os
 import time
 import webbrowser
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QIcon
 from PySide6.QtWidgets import (QApplication, QAbstractItemView, QButtonGroup, QDialog, QDialogButtonBox, QFrame, QHBoxLayout,
                                QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox,
                                QPushButton, QSpinBox, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
@@ -49,7 +49,7 @@ ACTIONS = [
 ]
 VIEW_ACTIONS = {"anilist": {"next", "play", "minus", "plus", "set", "add", "page"},
                 "local": {"lplay", "lstart", "lwatched", "lunwatched", "lfolder", "lmatch"},
-                "trakt": {"topen"}}
+                "trakt": {"lplay", "lstart", "lwatched", "lunwatched", "lfolder", "lmatch", "topen"}}
 BIG_GROUP = 4  # AniList groups with more rows than this start folded (except in Watching)
 
 
@@ -632,6 +632,8 @@ class LibraryPage(QWidget):
             self._play_local(*action[1:])
         elif action and action[0] == "trakt":
             webbrowser.open(f"https://trakt.tv/shows/{action[1]}")
+        elif action and action[0] == "trakt_movie":
+            webbrowser.open(f"https://trakt.tv/movies/{action[1]}")
         elif action and action[0] == "add":
             m = lib.media_for(action[1])
             lib.set_progress(action[1], 0, "PLANNING", m)
@@ -654,7 +656,7 @@ class LibraryPage(QWidget):
         """The selected row in "On this PC": {"file": file dict} for a video, {"show": name, "files": [...]}
         for a show group (its episodes in order)."""
         rows = self.tree.selectedItems()
-        if not rows or self.filter != "LOCAL":
+        if not rows or self.filter not in ("LOCAL", "TRAKT"):
             return None
         row = rows[0]
         a = row.data(0, ACTION_ROLE)
@@ -703,10 +705,11 @@ class LibraryPage(QWidget):
         watched = bool(sel and "file" in sel and pr.get("watched"))
         self.action_buttons["lwatched"].setEnabled(bool(sel and "file" in sel and not watched))
         self.action_buttons["lunwatched"].setEnabled(watched)
-        self.action_buttons["lmatch"].setEnabled(bool(sel and self._local_series(sel)))
+        self.action_buttons["lmatch"].setEnabled(bool(sel and (self._local_series(sel) or
+                                                         ("file" in sel and not sel["file"].get("series")))))
         rows = self.tree.selectedItems()
         a = rows[0].data(0, ACTION_ROLE) if rows else None
-        self.action_buttons["topen"].setEnabled(bool(a and a[0] == "trakt"))
+        self.action_buttons["topen"].setEnabled(bool(a and a[0] in ("trakt", "trakt_movie")))
 
     def set_filter(self, key: str):
         self.filter = key
@@ -771,8 +774,8 @@ class LibraryPage(QWidget):
         if key == "topen":
             rows = self.tree.selectedItems()
             a = rows[0].data(0, ACTION_ROLE) if rows else None
-            if a and a[0] == "trakt":
-                webbrowser.open(f"https://trakt.tv/shows/{a[1]}")
+            if a and a[0] in ("trakt", "trakt_movie"):
+                webbrowser.open(f"https://trakt.tv/{'shows' if a[0] == 'trakt' else 'movies'}/{a[1]}")
             return
         mid = self.current_id()
         if mid is None:
@@ -897,6 +900,8 @@ class LibraryPage(QWidget):
             ser = self._local_series(sel)
             if ser:
                 self.match_dialog(ser[0], ser[1])
+            elif "file" in sel and not sel["file"].get("series"):   # a movie: link it to a Trakt movie
+                self.match_dialog(sel["file"]["title"], None, "movie")
         self.refresh()
 
     def _menu(self, pos):
@@ -1101,43 +1106,141 @@ class LibraryPage(QWidget):
             self.w.play_file(path, None, None, "", title)
 
     def _fill_trakt(self, text: str):
+        """TV shows and movies that aren't anime: the ones on this PC (play, mark watched - sent to Trakt) and
+        the ones in your Trakt history, with Trakt's posters."""
         lib = self.w.lib
         c = self.w.colors
-        if not lib.trakt_signed_in:
-            self.empty.setText("Connect Trakt (above) to see the TV shows you're watching that aren't anime.")
-            self.empty.setVisible(True)
-            return
-        up_next = QTreeWidgetItem(["Up next", "", "", "", ""])
-        done = QTreeWidgetItem(["Up to date", "", "", "", ""])
-        for g, key, open_ in ((up_next, "trakt|next", True), (done, "trakt|done", False)):
+        shows_pc, movies_pc = lib.local_non_anime()
+        rows = 0
+
+        def group(name, key, open_):
+            g = QTreeWidgetItem([name, "", "", "", ""])
             g.setFont(0, _bold(g.font(0)))
             g.setData(0, GROUP_ROLE, key)
             g.setData(0, OPEN_ROLE, open_)
-        rows = 0
-        for sh in lib.trakt_shows:
-            if text and text not in (sh.get("title") or "").lower():
+            return g
+
+        def watched(f):
+            return bool(lib.progress_of(f["path"]).get("watched"))
+
+        def file_row(f, label):
+            pr = lib.progress_of(f["path"])
+            pos, dur = pr.get("pos") or 0, pr.get("dur") or 0
+            state = "✓ watched" if pr.get("watched") else (f"{_clock(pos)} / {_clock(dur)}" if pos > 5 and dur else "")
+            row = QTreeWidgetItem([label, state, "", _size(f.get("size") or 0), "" if pr.get("watched") else
+                                   ("Resume" if pos > 60 else "Play")])
+            row.setData(0, ACTION_ROLE, ("play", f["path"], f["series"], f["season"], f["episode"], f["title"]))
+            row.setToolTip(0, f"{f['path']}\nDouble-click to play")
+            if pr.get("watched"):
+                row.setForeground(1, QColor(c["success"]))
+            return row
+
+        # ---- shows: on this PC (by name) + Trakt history (by Trakt id)
+        g_shows = group("TV shows", "trakt|shows", True)
+        seen_ids = set()
+        for name in sorted(shows_pc, key=str.lower):
+            eps = sorted(shows_pc[name], key=lambda f: (f["season"], f["episode"]))
+            t = lib.trakt_for_file(eps[0])
+            if text and text not in name.lower() and text not in ((t or {}).get("title") or "").lower():
                 continue
-            nxt = sh.get("next")
-            has_next = bool(nxt and nxt.get("season") is not None)
-            nxt_text = (f"S{nxt['season']:02d}E{nxt['number']:02d}" + (f" · {nxt['title']}" if nxt.get("title") else "")
-                        if has_next else "Up to date")
+            tr = next((s for s in lib.trakt_shows if t and s.get("trakt") == t.get("trakt")), None)
+            if t:
+                seen_ids.add(t.get("trakt"))
+            n_w = sum(1 for f in eps if watched(f))
+            nxt = next((f for f in eps if not watched(f)), None)
+            g = QTreeWidgetItem([(t or {}).get("title") or name, f"{n_w} / {len(eps)} on this PC watched",
+                                 "→ Trakt" if t else "not linked · Link show…",
+                                 ((tr or {}).get("last_watched_at") or "")[:10],
+                                 f"Next: S{nxt['season']:02d}E{nxt['episode']:02d}" if nxt else "All watched"])
+            g.setData(0, GROUP_ROLE, "local|show|" + name)
+            g.setData(0, OPEN_ROLE, False)
+            if not t:
+                g.setForeground(2, QColor(c["muted"]))
+                g.setToolTip(2, "Select it and press 'Link show…' to choose the Trakt show")
+            for f in eps:
+                g.addChild(file_row(f, f"S{f['season']:02d}E{f['episode']:02d}  ·  {f['name']}"))
+            self._poster(g, "show", (t or {}).get("trakt"))
+            g_shows.addChild(g)
+            rows += 1
+        for sh in lib.trakt_shows:
+            if sh.get("trakt") in seen_ids or (text and text not in (sh.get("title") or "").lower()):
+                continue
+            nx = sh.get("next")
+            has_next = bool(nx and nx.get("season") is not None)
             row = QTreeWidgetItem([f"{sh['title']} ({sh.get('year') or '?'})",
-                                   f"{sh.get('completed') or 0} / {sh.get('aired') or '?'}",
+                                   f"{sh.get('completed') or 0} / {sh.get('aired') or '?'} on Trakt",
                                    {"returning series": "Airing", "ended": "Ended", "canceled": "Canceled"}.get(
                                        sh.get("status") or "", sh.get("status") or ""),
-                                   (sh.get("last_watched_at") or "")[:10], nxt_text])
+                                   (sh.get("last_watched_at") or "")[:10],
+                                   (f"Next: S{nx['season']:02d}E{nx['number']:02d}" + (f" · {nx['title']}"
+                                    if nx.get("title") else "")) if has_next else "Up to date"])
             row.setData(0, ACTION_ROLE, ("trakt", sh.get("slug")))
-            row.setToolTip(0, "Double-click to open on Trakt")
-            if not has_next:
-                row.setForeground(4, QColor(c["muted"]))
-            (up_next if has_next else done).addChild(row)
+            row.setToolTip(0, "Not on this PC · double-click to open on Trakt")
+            self._poster(row, "show", sh.get("trakt"))
+            g_shows.addChild(row)
             rows += 1
-        for g in (up_next, done):
+
+        # ---- movies: on this PC + watched on Trakt
+        g_movies = group("Movies", "trakt|movies", True)
+        seen_ids = set()
+        for f in sorted(movies_pc, key=lambda f: f["title"].lower()):
+            t = lib.trakt_for_file(f)
+            if text and text not in f["title"].lower():
+                continue
+            if t:
+                seen_ids.add(t.get("trakt"))
+            tm = next((m for m in lib.trakt_movies if t and m.get("trakt") == t.get("trakt")), None)
+            row = file_row(f, f"{(t or {}).get('title') or f['title']} ({f.get('year') or '?'})")
+            row.setText(2, "→ Trakt" if t else "not linked · Link…")
+            row.setText(3, ((tm or {}).get("last_watched_at") or "")[:10] or _size(f.get("size") or 0))
+            if not t:
+                row.setForeground(2, QColor(c["muted"]))
+            self._poster(row, "movie", (t or {}).get("trakt"))
+            g_movies.addChild(row)
+            rows += 1
+        for m in lib.trakt_movies:
+            if m.get("trakt") in seen_ids or (text and text not in (m.get("title") or "").lower()):
+                continue
+            row = QTreeWidgetItem([f"{m['title']} ({m.get('year') or '?'})", "✓ watched on Trakt", "",
+                                   (m.get("last_watched_at") or "")[:10], ""])
+            row.setForeground(1, QColor(c["success"]))
+            row.setData(0, ACTION_ROLE, ("trakt_movie", m.get("slug")))
+            row.setToolTip(0, "Not on this PC · double-click to open on Trakt")
+            self._poster(row, "movie", m.get("trakt"))
+            g_movies.addChild(row)
+            rows += 1
+
+        for g in (g_shows, g_movies):
             if g.childCount():
-                g.setText(1, f"{g.childCount()} show" + ("s" if g.childCount() != 1 else ""))
+                g.setText(1, f"{g.childCount()}")
                 self.tree.addTopLevelItem(g)
-        self.empty.setText("No shows watched on Trakt yet." if not text else f"No Trakt show matches '{text}'.")
+        if not lib.trakt_signed_in:
+            self.empty.setText("Connect Trakt (above) so what you watch here is marked there, with posters.")
+        else:
+            self.empty.setText("No TV shows or movies (not anime) on this PC or on Trakt yet." if not text
+                               else f"Nothing matches '{text}'.")
         self.empty.setVisible(not rows)
+
+    def _poster(self, row, kind: str, trakt_id):
+        """A small Trakt poster in front of the row (loaded once, cached on disk)."""
+        url = self.w.lib.trakt_picture(kind, trakt_id, "poster") if trakt_id else None
+        if not url:
+            return
+        if not hasattr(self, "_images"):
+            from pathlib import Path
+            from show_page import Images, _Bus
+            self._img_bus = _Bus()
+            self._images = Images(Path(self.w.lib.data_dir) / "cache" / "img", self._img_bus)
+            self.tree.setIconSize(QSize(28, 40))
+
+        def got(pm, row=row):
+            if pm.isNull():
+                return
+            try:
+                row.setIcon(0, QIcon(pm.scaled(56, 80, Qt.KeepAspectRatio, Qt.SmoothTransformation)))
+            except RuntimeError:   # the row was replaced meanwhile (the list refreshes)
+                pass
+        self._images.get(url, got)
 
 
 class AlsoAddDialog(QDialog):

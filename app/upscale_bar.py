@@ -101,6 +101,4 @@ class UpscaleBar(QFrame):
 
     def _open_list(self):
         import upscale_dialog
-        src = self.job["src"] if self.job else ""
-        upscale_dialog.UpscaleDialog(self.w, source=src, settings=self.w.m.settings,
-                                     save_settings=self.w.m.save_settings, colors=self.w.colors).exec()
+        upscale_dialog.open_jobs_window(self.w, self.w.m.settings, self.w.m.save_settings, self.w.colors)

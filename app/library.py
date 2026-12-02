@@ -82,6 +82,11 @@ class Library:
         self.trakt_map: dict[str, dict] = d.get("trakt_map", {})      # show key -> {kind, trakt, imdb, title}
         self.trakt_pending: list = d.get("trakt_pending", [])          # marks not sent yet
         self.trakt_shows: list = d.get("trakt_shows", [])              # shows in progress (for the Library)
+        self.trakt_movies: list = d.get("trakt_movies", [])            # movies watched (Trakt history)
+        self.trakt_sent: list = d.get("trakt_sent", [])                # marks already sent (never twice: a 2nd
+        #                                                                send would be a 2nd play on Trakt)
+        self.trakt_tried: dict = d.get("trakt_tried", {})              # key -> time an automatic link found none
+        self.trakt_images: dict = d.get("trakt_images", {})            # "show:<id>" / "movie:<id>" -> {poster..}
         self.trakt_state, self.trakt_error = "idle", ""
         # videos on this PC (library folders) and how far each file was watched (any player)
         self.local_folders: list = d.get("local_folders", [])
@@ -118,7 +123,9 @@ class Library:
                 "resume": self.resume, "file_ids": self.file_ids, "auto_dl": sorted(self.auto_shows), "shows": self.shows, "episode_ids": self.episode_ids,
                 "aniplus": self.aniplus, "ui": self.ui,
                 "franchise": self.franchise, "trakt_map": self.trakt_map, "trakt_pending": self.trakt_pending,
-                "trakt_shows": self.trakt_shows, "local_folders": self.local_folders,
+                "trakt_shows": self.trakt_shows, "trakt_movies": self.trakt_movies, "trakt_sent": self.trakt_sent,
+                "trakt_tried": self.trakt_tried, "trakt_images": self.trakt_images,
+                "local_folders": self.local_folders,
                 "local_files": self.local_files, "local_progress": self.local_progress, "entries": {str(k): v for k, v in self.entries.items()},
                 "last_sync": self.last_sync}
         tmp = self.file.with_suffix(".tmp")
@@ -674,8 +681,9 @@ class Library:
             return self._watched_movie(page_url, p["title"], duration)
         key = show_key(p["series"], p["season"])
         label = f"{p['series']} S{p['season']:02d}E{p['episode']:02d}"
-        if key in self.trakt_map:  # matched to a Trakt show (not anime)
-            return self._trakt_mark(key, p["season"], p["episode"], label)
+        tk = self.trakt_key_for(p["series"], p["season"])
+        if tk:  # matched to a Trakt show (not anime) - any season of it
+            return self._trakt_mark(tk, p["season"], p["episode"], label)
         mid = self.map.get(key) or self._auto_match(p["series"], p["season"])
         if not mid:
             u = self.unmatched.setdefault(key, {"series": p["series"], "season": p["season"], "episodes": []})
@@ -761,16 +769,135 @@ class Library:
         api = self.trakt_factory(self.trakt_client_id)
         self._run(lambda: api.search(text, kinds), done)
 
+    # --- TV shows and movies on this PC that aren't anime: linked to Trakt by themselves when it's clear
+    def trakt_key_for(self, series: str, season, tmap: dict | None = None) -> str | None:
+        """The trakt_map key a show's episodes go to. A Trakt show is the whole show: a link made for one season
+        counts for its other seasons too (Smallville S01 files go where the S02 link points)."""
+        tmap = self.trakt_map if tmap is None else tmap
+        key = show_key(series, season)
+        if key in tmap:
+            return key
+        base = key.rpartition("|")[0]
+        return next((k for k, v in tmap.items() if v.get("kind") == "show" and k.rpartition("|")[0] == base), None)
+
+    def is_anime_file(self, f: dict) -> bool:
+        """Anime never goes to Trakt (AniList has it): a file from an aniplus page, a Hebrew name (aniplus's),
+        or a show / movie linked to AniList."""
+        if self.file_episode(f["path"]) or _hebrew(f.get("series") or f.get("title") or ""):
+            return True
+        return bool(f.get("series") and self.map.get(show_key(f["series"], f["season"])))
+
+    def local_non_anime(self) -> tuple[dict, list]:
+        """({series: [episode files]}, [movie files]) on this PC that aren't anime. A movie = no episode number
+        and a year in its name (not screen recordings and such)."""
+        shows: dict[str, list] = {}
+        movies = []
+        for f in self.local_files:
+            if not isinstance(f, dict) or self.is_anime_file(f):
+                continue
+            if f.get("series") and f.get("episode") is not None:
+                shows.setdefault(f["series"], []).append(f)
+            elif not f.get("series") and f.get("year"):
+                movies.append(f)
+        return shows, movies
+
+    def trakt_for_file(self, f: dict, tmap: dict | None = None) -> dict | None:
+        """{kind, trakt, imdb, title} of the Trakt show / movie a file on this PC is linked to."""
+        tmap = self.trakt_map if tmap is None else tmap
+        if f.get("series"):
+            k = self.trakt_key_for(f["series"], f["season"], tmap)
+        else:
+            k = "movie|" + (f.get("title") or "").lower().strip()
+            k = k if k in tmap else None
+        return tmap.get(k) if k else None
+
+    def trakt_picture(self, kind: str, trakt_id, which: str = "poster") -> str | None:
+        im = self.trakt_images.get(f"{kind}:{trakt_id}") or {}
+        return im.get(which) or im.get("poster") or im.get("thumb") or im.get("fanart")
+
+    def picture_for_file(self, path: str, which: str = "poster") -> str | None:
+        """A cover for a video on this PC that isn't anime (Home cards): its Trakt poster, if linked."""
+        f = next((x for x in self.local_files if x.get("path") == ppath(path)), None) or \
+            {"path": path, **local_library.parse_release(Path(path).name)}
+        t = self.trakt_for_file(f)
+        return self.trakt_picture(t["kind"], t["trakt"], which) if t else None
+
+    def _trakt_link_candidates(self) -> list[dict]:
+        """Shows / movies on this PC not linked yet (and not tried in the last 7 days)."""
+        shows, movies = self.local_non_anime()
+        out, now = [], time.time()
+        for series, files in shows.items():
+            key = show_key(series, files[0]["season"])
+            if self.trakt_key_for(series, files[0]["season"]) or now - self.trakt_tried.get(key, 0) < 7 * 86400:
+                continue
+            year = next((f.get("year") for f in files if f.get("year")), None)
+            out.append({"key": key, "kind": "show", "title": series, "year": year})
+        for f in movies:
+            key = "movie|" + f["title"].lower().strip()
+            if key in self.trakt_map or now - self.trakt_tried.get(key, 0) < 7 * 86400 or \
+                    any(c["key"] == key for c in out):
+                continue
+            out.append({"key": key, "kind": "movie", "title": f["title"], "year": f.get("year")})
+        return out[:30]
+
+    def _watched_non_anime(self) -> list[dict]:
+        """Copies of the files on this PC that aren't anime and were watched (any player)."""
+        shows, movies = self.local_non_anime()
+        return [dict(f) for f in [x for fs in shows.values() for x in fs] + movies
+                if (self.local_progress.get(f["path"]) or {}).get("watched")]
+
+    def _trakt_backfill(self, files: list[dict], tmap: dict) -> list[dict]:
+        """Marks for watched files (from _watched_non_anime) that are linked to Trakt in `tmap`."""
+        marks = []
+        for f in files:
+            t = self.trakt_for_file(f, tmap)
+            if not t or not t.get("trakt"):
+                continue
+            if t["kind"] == "movie":
+                marks.append({"kind": "movie", "trakt": t["trakt"], "season": None, "episode": None})
+            else:
+                marks.append({"kind": "show", "trakt": t["trakt"], "season": f["season"], "episode": f["episode"]})
+        return marks
+
     def trakt_refresh(self):
-        """Send queued marks, then read the shows in progress (most recent 25) with their next episode."""
+        """Link new shows / movies on this PC (when Trakt has exactly one with that name [and year]), send what
+        was watched here and not sent yet, then read the shows in progress (most recent 25, next episode) and
+        the movies watched, with their pictures."""
         if not self.trakt_signed_in:
             return
         api, pending = self._trakt(), list(self.trakt_pending)
+        cands, tmap = self._trakt_link_candidates(), dict(self.trakt_map)
+        watched, have_pics = self._watched_non_anime(), set(self.trakt_images)
+        sent_before = set(self.trakt_sent)
         self.trakt_state = "syncing"
 
+        def mark_id(m):
+            return f"{m['kind']}:{m['trakt']}:{m.get('season')}:{m.get('episode')}"
+
         def work():
+            links, tried = {}, []
+            for c in cands:
+                try:
+                    found = api.search(c["title"], c["kind"])
+                except Exception as e:  # noqa: BLE001 - linking is extra: what was watched still goes
+                    log.info("Trakt: automatic link stopped: %s", e)
+                    break
+                same = [r for r in found if _norm(r.get("title")) == _norm(c["title"])
+                        and (not c["year"] or not r.get("year") or abs(r["year"] - c["year"]) <= (0 if c["kind"] == "movie" else 1))]
+                if c["kind"] == "movie" and c["year"]:
+                    same = [r for r in same if r.get("year") == c["year"]]
+                if len(same) == 1 and same[0]["ids"].get("trakt"):
+                    r = same[0]
+                    links[c["key"]] = {"kind": c["kind"], "trakt": r["ids"]["trakt"], "imdb": r["ids"].get("imdb"),
+                                       "title": r.get("title"), "auto": True}
+                else:
+                    tried.append(c["key"])
+            marks = []
+            for m in pending + self._trakt_backfill(watched, {**tmap, **links}):
+                if mark_id(m) not in sent_before and all(mark_id(m) != mark_id(x) for x in marks):
+                    marks.append(m)
             sent = []
-            for mark in pending:
+            for mark in marks:
                 if mark["kind"] == "movie":
                     api.mark_movie(mark["trakt"])
                 else:
@@ -789,7 +916,32 @@ class Library:
                             "next": {"season": nxt.get("season"), "number": nxt.get("number"),
                                      "title": nxt.get("title")} if nxt else None,
                             "last_watched_at": w.get("last_watched_at")})
-            return sent, out
+            try:
+                mv = sorted(api.watched_movies(), key=lambda w: w.get("last_watched_at") or "", reverse=True)[:60]
+            except trakt_api.TraktAuthExpired:
+                raise
+            except Exception as e:  # noqa: BLE001 - the movies list is extra
+                log.info("Trakt: watched movies not read: %s", e)
+                mv = []
+            movies = [{"trakt": (w.get("movie") or {}).get("ids", {}).get("trakt"),
+                       "slug": (w.get("movie") or {}).get("ids", {}).get("slug"),
+                       "imdb": (w.get("movie") or {}).get("ids", {}).get("imdb"),
+                       "title": (w.get("movie") or {}).get("title"), "year": (w.get("movie") or {}).get("year"),
+                       "last_watched_at": w.get("last_watched_at"), "plays": w.get("plays")} for w in mv]
+            # pictures: everything linked or watched, fetched once
+            want = {(v["kind"], v["trakt"]) for v in {**tmap, **links}.values() if v.get("trakt")}
+            want |= {("show", s["trakt"]) for s in out if s.get("trakt")}
+            want |= {("movie", m["trakt"]) for m in movies if m.get("trakt")}
+            pics = {}
+            for kind, tid in want:
+                if f"{kind}:{tid}" in have_pics:
+                    continue
+                try:
+                    pics[f"{kind}:{tid}"] = api.images(kind, tid)
+                except Exception as e:  # noqa: BLE001 - pictures are extra
+                    log.info("Trakt: pictures not read: %s", e)
+                    break
+            return links, tried, sent, out, movies, pics
 
         def finished(result, err):
             if isinstance(err, trakt_api.TraktAuthExpired):
@@ -797,10 +949,22 @@ class Library:
                 return
             if err:
                 self.trakt_state, self.trakt_error = "error", str(err)
+                log.warning("Trakt sync: %s", err)
             else:
-                sent, shows = result
+                links, tried, sent, shows, movies, pics = result
+                for k, v in links.items():
+                    self.trakt_map.setdefault(k, v)
+                    log.info("Trakt: '%s' on this PC linked to %s '%s' (only match)", k, v["kind"], v["title"])
+                now = time.time()
+                for k in tried:
+                    self.trakt_tried[k] = now
                 self.trakt_pending = [m for m in self.trakt_pending if m not in sent]
-                self.trakt_shows = shows
+                self.trakt_sent = list(dict.fromkeys(self.trakt_sent + [mark_id(m) for m in sent]))[-5000:]
+                if sent:
+                    log.info("Trakt: %d watched item(s) sent", len(sent))
+                    self.listener.library_message(f"Sent {len(sent)} watched item(s) to Trakt")
+                self.trakt_shows, self.trakt_movies = shows, movies
+                self.trakt_images.update(pics)
                 self.trakt_state, self.trakt_error = "idle", ""
             self.save()
             self.listener.library_changed()
@@ -820,6 +984,7 @@ class Library:
                 for ep in sorted(u.get("episodes") or []):
                     self._trakt_mark(key, season or 1, ep, f"{series} S{season or 1:02d}E{ep:02d}")
         self.listener.library_changed()
+        self.trakt_refresh()   # what was already watched on this PC goes to Trakt now (each only once)
 
     def _trakt_mark(self, key: str, season, episode, label: str) -> str:
         t = self.trakt_map[key]
@@ -997,8 +1162,9 @@ class Library:
     def linked_to(self, series: str, season) -> str:
         """Where a show's watched episodes go: "AniList: <title>", "Trakt: <title>" or "" (not linked)."""
         key = show_key(series, season)
-        if key in self.trakt_map:
-            return "Trakt: " + (self.trakt_map[key].get("title") or series)
+        tk = self.trakt_key_for(series, season)
+        if tk:
+            return "Trakt: " + (self.trakt_map[tk].get("title") or series)
         mid = self.map.get(key)
         if mid:
             return "AniList: " + (title_of((self.entries.get(mid) or {}).get("media") or {}) or f"#{mid}")
@@ -1026,7 +1192,8 @@ class Library:
 
     def imdb_for(self, series: str, season) -> str | None:
         """IMDb id of a show/movie matched to Trakt (for intro times and subtitles)."""
-        t = self.trakt_map.get(show_key(series, season)) or self.trakt_map.get("movie|" + (series or "").lower().strip())
+        tk = self.trakt_key_for(series, season)
+        t = (self.trakt_map.get(tk) if tk else None) or self.trakt_map.get("movie|" + (series or "").lower().strip())
         return (t or {}).get("imdb")
 
     def _watched_movie(self, page_url: str, title: str, duration: float) -> str:
@@ -1330,6 +1497,10 @@ def _when_text(sec: float) -> str:
         return f"in {int(sec // 3600)} h"
     return f"in {int(round(sec / 86400))} days" if sec < 14 * 86400 else \
         "on " + time.strftime("%d/%m/%Y", time.localtime(time.time() + sec))
+
+
+def _hebrew(s: str) -> bool:
+    return any("֐" <= ch <= "׿" for ch in s or "")
 
 
 def _norm(s) -> str:

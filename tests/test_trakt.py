@@ -58,6 +58,13 @@ class FakeTrakt:
         self._net()
         return FakeTrakt.watched
 
+    def watched_movies(self):
+        self._net()
+        return []
+
+    def images(self, kind, tid):
+        return {"poster": f"https://img.example/{kind}-{tid}.jpg"}
+
     def show_progress(self, tid):
         return {"aired": 62, "completed": 2, "next_episode": {"season": 1, "number": 3, "title": "...And the Bag's in the River"}}
 

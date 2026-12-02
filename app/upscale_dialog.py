@@ -4,7 +4,8 @@ Opened from the player (More -> Picture -> Compare...) and from an episode's rig
   * three cards side by side with the differences, for THIS video (its size and length) and THIS PC's speeds
     (upscale.DEFAULT_FPS measured here, replaced by real job speeds)
   * "See the difference": one frame of the video made three ways at 4K, the same crop side by side
-  * the 4K jobs (progress, speed, time left, pause / go on / cancel, open the folder, play)
+  * how many 4K jobs there are, and a button to their own window (JobsWindow below: order, progress,
+    pause / go on / cancel, open the folder, play)
 """
 
 from __future__ import annotations
@@ -199,38 +200,26 @@ class UpscaleDialog(QDialog):
         pl.addLayout(zl)
         root.addWidget(prev)
 
-        # ------------------------------------------------------------ jobs
-        jf = QFrame()
-        jf.setObjectName("card")
-        self.jl = QVBoxLayout(jf)
-        self.jl.setContentsMargins(16, 14, 16, 14)
-        jt = QHBoxLayout()
-        jt.addWidget(_label("4K files being made", "sectionTitle", wrap=False))
-        jt.addStretch(1)
-        clr = QPushButton("Clear finished")
-        clr.clicked.connect(self.jobs.clear_finished)
-        jt.addWidget(clr)
-        self.jl.addLayout(jt)
-        self.job_box = QVBoxLayout()
-        self.jl.addLayout(self.job_box)
-        root.addWidget(jf)
         root.addStretch(1)
 
+        # the 4K jobs have their own window (JobsWindow): here only how many, and the way there
+        self.jobs_sum = _label("", "muted", wrap=False)
+        jobs_btn = QPushButton("4K files…")
+        jobs_btn.setToolTip("Every 4K file being made or waiting: order (which goes first), pause, cancel, play")
+        jobs_btn.clicked.connect(lambda: open_jobs_window(self.parent() or self, self.settings, self.save_settings,
+                                                          self.c))
         close = QPushButton("Close")
         close.clicked.connect(self.accept)
         bl = QHBoxLayout()
         bl.setContentsMargins(22, 0, 22, 14)
+        bl.addWidget(self.jobs_sum)
         bl.addStretch(1)
+        bl.addWidget(jobs_btn)
         bl.addWidget(close)
         outer.addLayout(bl)
 
-        self.job_rows: dict[str, dict] = {}
-        self._dirty = True
-        self.jobs.changed.connect(self._mark)
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self._refresh_jobs)
-        self.timer.start(700)
-        self._refresh_jobs()
+        self.jobs.changed.connect(self._jobs_summary)
+        self._jobs_summary()
         self.prev_dir = Path(tempfile.gettempdir()) / "VideoCapture-upscale-preview"
         self.resize(1240, 980)
 
@@ -327,7 +316,13 @@ class UpscaleDialog(QDialog):
             return
         self.jobs.add(self.src, key, self.settings.get("player_anime4k") or "balanced",
                       mult=upscale.smooth_mult(self.settings))
-        self.buttons[key].setText("Added below")
+        self.buttons[key].setText("Added - see 4K files…")
+
+    def _jobs_summary(self):
+        run = sum(1 for j in self.jobs.jobs if j["status"] == "running")
+        wait = sum(1 for j in self.jobs.jobs if j["status"] in ("queued", "paused"))
+        parts = ([f"{run} being made"] if run else []) + ([f"{wait} waiting"] if wait else [])
+        self.jobs_sum.setText("4K files: " + (", ".join(parts) if parts else "none in progress"))
 
     # ------------------------------------------------------------------ preview
     def make_preview(self):
@@ -392,7 +387,82 @@ class UpscaleDialog(QDialog):
         super().resizeEvent(ev)
         QTimer.singleShot(0, self._show_shots)
 
-    # ------------------------------------------------------------------ jobs
+    def done(self, r):
+        try:
+            self.jobs.changed.disconnect(self._jobs_summary)
+        except (RuntimeError, TypeError):
+            pass
+        super().done(r)
+
+
+# ====================================================================== the 4K jobs window
+_jobs_window: "JobsWindow | None" = None
+
+
+def open_jobs_window(parent, settings: dict, save_settings, colors: dict | None = None) -> "JobsWindow":
+    """One window for all 4K jobs (from the 4K bar's "All 4K files…" and the Better picture window); opening it
+    again brings it to the front. It doesn't block the app."""
+    global _jobs_window
+    if _jobs_window is None:
+        _jobs_window = JobsWindow(parent, settings, save_settings, colors)
+    _jobs_window.show()
+    _jobs_window.raise_()
+    _jobs_window.activateWindow()
+    return _jobs_window
+
+
+class JobsWindow(QDialog):
+    """Every 4K file being made or waiting, in the order they are made (top first): move a job up / down (a
+    waiting job moved above the one being made takes over at once; that one waits, losing at most the piece in
+    progress), pause / go on, cancel, and the finished ones: open the folder, play."""
+
+    def __init__(self, parent, settings: dict, save_settings, colors: dict | None = None):
+        super().__init__(parent)
+        self.setWindowTitle("4K files")
+        self.setModal(False)
+        self.c = colors or getattr(parent, "colors", None) or theme.DARK
+        self.setStyleSheet(theme.stylesheet(self.c))
+        self.jobs = upscale.jobs(settings, save_settings)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        outer.addWidget(scroll)
+        body = QWidget()
+        scroll.setWidget(body)
+        root = QVBoxLayout(body)
+        root.setContentsMargins(22, 18, 22, 18)
+        root.setSpacing(10)
+        jt = QHBoxLayout()
+        jt.addWidget(_label("4K files", "dialogTitle", wrap=False))
+        jt.addStretch(1)
+        clr = QPushButton("Clear finished")
+        clr.clicked.connect(self.jobs.clear_finished)
+        jt.addWidget(clr)
+        root.addLayout(jt)
+        root.addWidget(_label("Made one at a time, from the top. ▲ / ▼ change the order.", "muted"))
+        self.job_box = QVBoxLayout()
+        root.addLayout(self.job_box)
+        root.addStretch(1)
+        close = QPushButton("Close")
+        close.clicked.connect(self.close)
+        bl = QHBoxLayout()
+        bl.setContentsMargins(22, 0, 22, 14)
+        bl.addStretch(1)
+        bl.addWidget(close)
+        outer.addLayout(bl)
+
+        self.job_rows: dict[str, dict] = {}
+        self._order: list[str] = []
+        self._dirty = True
+        self.jobs.changed.connect(self._mark)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._refresh_jobs)
+        self.timer.start(700)
+        self._refresh_jobs()
+        self.resize(900, 640)
+
     def _mark(self):
         self._dirty = True
 
@@ -404,14 +474,19 @@ class UpscaleDialog(QDialog):
         for jid in list(self.job_rows):
             if jid not in ids:
                 self.job_rows.pop(jid)["w"].deleteLater()
-        if not ids and not hasattr(self, "_empty"):
+        if not hasattr(self, "_empty"):
             self._empty = _label("No 4K files yet. They are saved in a \"4K\" folder next to the episode.", "muted")
             self.job_box.addWidget(self._empty)
-        if hasattr(self, "_empty"):
-            self._empty.setVisible(not ids)
+        self._empty.setVisible(not ids)
+        live = [j for j in self.jobs.jobs if j["status"] not in ("done", "cancelled")]
         for j in self.jobs.jobs:
             row = self.job_rows.get(j["id"]) or self._job_row(j)
-            self._update_row(row, j)
+            self._update_row(row, j, live)
+        if ids != self._order:            # the list's order changed: the rows follow it
+            self._order = ids
+            for k, jid in enumerate(ids):
+                self.job_box.removeWidget(self.job_rows[jid]["w"])
+                self.job_box.insertWidget(k, self.job_rows[jid]["w"])
 
     def _job_row(self, j: dict) -> dict:
         w = QWidget()
@@ -423,20 +498,27 @@ class UpscaleDialog(QDialog):
         bar.setTextVisible(False)
         bar.setFixedHeight(8)
         state = _label("", "muted")
+        up, down = QPushButton("▲"), QPushButton("▼")
+        up.setToolTip("Make it earlier")
+        down.setToolTip("Make it later")
+        for b in (up, down):
+            b.setFixedWidth(40)
         pause, cancel, folder, play = (QPushButton(t) for t in ("Pause", "Cancel", "Open folder", "Play"))
+        up.clicked.connect(lambda: self.jobs.move(j["id"], -1))
+        down.clicked.connect(lambda: self.jobs.move(j["id"], 1))
         pause.clicked.connect(lambda: self._toggle(j["id"]))
         cancel.clicked.connect(lambda: self.jobs.cancel(j["id"]))
         folder.clicked.connect(lambda: os.startfile(str(Path(j["out"]).parent)))
         play.clicked.connect(lambda: os.startfile(j["out"]))
-        lay.addWidget(name, 0, 0, 1, 5)
+        lay.addWidget(name, 0, 0, 1, 7)
         lay.addWidget(bar, 1, 0)
-        for i, b in enumerate((pause, cancel, folder, play)):
+        for i, b in enumerate((up, down, pause, cancel, folder, play)):
             lay.addWidget(b, 1, 1 + i)
-        lay.addWidget(state, 2, 0, 1, 5)
+        lay.addWidget(state, 2, 0, 1, 7)
         lay.setColumnStretch(0, 1)
         self.job_box.addWidget(w)
-        row = {"w": w, "bar": bar, "state": state, "pause": pause, "cancel": cancel, "folder": folder,
-               "play": play}
+        row = {"w": w, "bar": bar, "state": state, "up": up, "down": down, "pause": pause, "cancel": cancel,
+               "folder": folder, "play": play}
         self.job_rows[j["id"]] = row
         return row
 
@@ -447,7 +529,7 @@ class UpscaleDialog(QDialog):
         else:
             self.jobs.pause(jid)
 
-    def _update_row(self, row: dict, j: dict):
+    def _update_row(self, row: dict, j: dict, live: list):
         st, done, total, fps = j["status"], j.get("done", 0), j.get("total", 0), j.get("fps", 0.0)
         row["bar"].setValue(int(1000 * done / total) if total else (1000 if st == "done" else 0))
         if st == "running":
@@ -469,11 +551,19 @@ class UpscaleDialog(QDialog):
         row["cancel"].setText("Remove" if st == "done" else "Cancel")
         row["folder"].setVisible(st == "done")
         row["play"].setVisible(st == "done")
+        k = live.index(j) if j in live else -1
+        row["up"].setVisible(k >= 0)
+        row["down"].setVisible(k >= 0)
+        row["up"].setEnabled(k > 0)
+        row["down"].setEnabled(0 <= k < len(live) - 1)
 
-    def done(self, r):
+    def closeEvent(self, ev):
+        global _jobs_window
         self.timer.stop()
         try:
             self.jobs.changed.disconnect(self._mark)
         except (RuntimeError, TypeError):
             pass
-        super().done(r)
+        _jobs_window = None
+        self.deleteLater()
+        super().closeEvent(ev)

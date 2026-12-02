@@ -128,6 +128,28 @@ def shape_image(kind: str, color: str, size: int, width: float = 1.8) -> str:
     return base.with_suffix(".png").as_posix()
 
 
+def palette(c: dict):
+    """A full Qt palette from the theme colors. Fusion otherwise takes its colors from Windows' own light/dark
+    setting, so with Windows in light mode every area the stylesheet doesn't paint (scroll areas, dialogs,
+    menus) turned light grey under the dark theme's light text."""
+    from PySide6.QtGui import QPalette
+    pal = QPalette()
+    roles = {
+        QPalette.Window: c["bg"], QPalette.WindowText: c["text"], QPalette.Base: c["surface"],
+        QPalette.AlternateBase: c["surface2"], QPalette.ToolTipBase: c["surface2"], QPalette.ToolTipText: c["text"],
+        QPalette.PlaceholderText: c["muted"], QPalette.Text: c["text"], QPalette.Button: c["surface2"],
+        QPalette.ButtonText: c["text"], QPalette.BrightText: c["danger"], QPalette.Highlight: c["accent"],
+        QPalette.HighlightedText: c["accent_text"], QPalette.Link: c["accent"], QPalette.LinkVisited: c["accent"],
+        QPalette.Light: c["hover"], QPalette.Midlight: c["surface2"], QPalette.Mid: c["border"],
+        QPalette.Dark: c["side"], QPalette.Shadow: "#000000",
+    }
+    for role, color in roles.items():
+        pal.setColor(role, QColor(color))
+    for role in (QPalette.WindowText, QPalette.Text, QPalette.ButtonText):
+        pal.setColor(QPalette.Disabled, role, QColor(c["muted"]))
+    return pal
+
+
 def stylesheet(c: dict) -> str:
     check = shape_image("check", c["accent_text"], 14, 2.2)
     plus, minus = shape_image("plus", c["text"], 12), shape_image("minus", c["text"], 12)

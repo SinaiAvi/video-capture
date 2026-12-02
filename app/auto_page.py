@@ -4,7 +4,7 @@
   In Chrome   episode pages being tried right now (minimized / small window, how long): Stop one / everything
   Downloading aniplus downloads not finished yet: Pause / Resume / Cancel (pieces deleted, not fetched again)
   Line        episodes waiting (asked for by hand / whole seasons): remove (several at once), move to the top,
-              add a page
+              up / down one place, add a page
   Shows       shows on auto-download (their next episodes are fetched by themselves): add, remove
   Recent      what happened: started downloads (server, quality) and failures (why)
 """
@@ -79,6 +79,8 @@ class AutoPage(QWidget):
         lrow = QHBoxLayout()
         self._btn(lrow, "Add an episode page…", self._add_page, "Paste an aniplus episode address")
         self._btn(lrow, "Move to the top", lambda: self._line_action("top"))
+        self._btn(lrow, "▲ Up", lambda: self._line_action("up"), "Earlier in the line (several picked: together)")
+        self._btn(lrow, "▼ Down", lambda: self._line_action("down"), "Later in the line")
         self._btn(lrow, "Remove", lambda: self._line_action("remove"))
         self._btn(lrow, "Clear the line", self._clear_line)
         lrow.addStretch()
@@ -252,6 +254,23 @@ class AutoPage(QWidget):
         if what == "top":
             for n, k in enumerate(sorted(rows)):
                 self.w.auto.move_waiting(k, n)
+        elif what in ("up", "down"):
+            # each picked one swaps with its neighbour (a block of picked ones moves together); they stay picked
+            step = -1 if what == "up" else 1
+            picked, n = set(rows), len(self.w.auto.waiting)
+            for k in (sorted(rows) if step < 0 else sorted(rows, reverse=True)):
+                t = k + step
+                if 0 <= t < n and t not in picked:
+                    self.w.auto.move_waiting(k, t)
+                    picked.discard(k)
+                    picked.add(t)
+            self.line.clearSelection()
+            self.refresh()
+            for k in picked:
+                it = self.line.topLevelItem(k)
+                if it is not None:
+                    it.setSelected(True)
+            return
         else:
             for k in rows:          # from the end, so the numbers of the others don't change
                 self.w.auto.remove_waiting(k)

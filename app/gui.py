@@ -391,7 +391,9 @@ class MainWindow(QMainWindow):
 
     def apply_theme(self):
         self.colors = theme.DARK if setting(self.m.settings, "theme") == "dark" else theme.LIGHT
-        QApplication.instance().setStyleSheet(theme.stylesheet(self.colors))
+        app = QApplication.instance()
+        app.setPalette(theme.palette(self.colors))   # not Windows' light/dark setting
+        app.setStyleSheet(theme.stylesheet(self.colors))
         self.logo.setPixmap(theme.icon("video", self.colors["accent"], 24).pixmap(24, 24))
         self.settings_btn.setIcon(theme.icon("settings", self.colors["text"], 18))
         for b in self.nav.values():

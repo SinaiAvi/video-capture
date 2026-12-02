@@ -350,6 +350,7 @@ class Jobs(QObject):
         self.jobs: list[Job] = []
         self.stop = threading.Event()
         self.proc: subprocess.Popen | None = None
+        self.procs: set[subprocess.Popen] = set()   # every running tool (Best overlaps up to 3) - Pause stops all
         self.thread: threading.Thread | None = None
         try:
             self.jobs = [Job(j) for j in json.loads(self.file.read_text(encoding="utf-8"))]
@@ -407,6 +408,29 @@ class Jobs(QObject):
         self.changed.emit()
         self.kick()
 
+    def move(self, jid: str, step: int):
+        """Earlier (step -1) / later (+1) among the unfinished jobs; the first waiting one is made next. When a
+        waiting job ends up above the one being made, it takes over now: that one goes back to waiting (its
+        finished pieces stay; at most the piece in progress is made again)."""
+        with self.lock:
+            j = self.get(jid)
+            live = [x for x in self.jobs if x["status"] not in ("done", "cancelled")]
+            if not j or j not in live:
+                return
+            t = live.index(j) + step
+            if not 0 <= t < len(live):
+                return
+            a, b = self.jobs.index(j), self.jobs.index(live[t])
+            self.jobs[a], self.jobs[b] = self.jobs[b], self.jobs[a]
+            run = next((x for x in self.jobs if x["status"] == "running"), None)
+            first = next((x for x in self.jobs if x["status"] in ("queued", "running")), None)
+            if run is not None and first is not run:
+                run["status"] = "queued"
+                self._interrupt()
+            self.save()
+        self.changed.emit()
+        self.kick()
+
     def cancel(self, jid: str):
         """Stop and forget it (the unfinished pieces are deleted; a finished 4K file is kept)."""
         with self.lock:
@@ -431,12 +455,12 @@ class Jobs(QObject):
 
     def _interrupt(self):
         self.stop.set()
-        p = self.proc
-        if p is not None and p.poll() is None:
-            try:
-                p.kill()
-            except OSError:
-                pass
+        for p in list(self.procs) + [self.proc]:
+            if p is not None and p.poll() is None:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
 
     def shutdown(self):
         """App closing: stop the running piece; it goes on next time."""
@@ -532,9 +556,12 @@ class Jobs(QObject):
         if self.stop.is_set():
             raise Stopped()
         flags = NO_WINDOW | (BELOW_NORMAL if low else 0)
-        self.proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                     creationflags=flags)
-        return self.proc
+        p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
+        self.proc = p
+        self.procs.add(p)
+        if self.stop.is_set():   # (Pause pressed while it was starting: _interrupt may have missed it)
+            p.kill()
+        return p
 
     def _wait(self, p: subprocess.Popen, what: str, progress=None) -> str:
         err: list[bytes] = []
@@ -545,7 +572,9 @@ class Jobs(QObject):
                 progress(line.decode("utf-8", "replace").strip())
         p.wait()
         t.join(5)
-        self.proc = None
+        self.procs.discard(p)
+        if self.proc is p:
+            self.proc = None
         if self.stop.is_set():
             raise Stopped()
         text = b"".join(err).decode("utf-8", "replace")
@@ -639,59 +668,103 @@ class Jobs(QObject):
         j["done"] = done_frames
         self.changed.emit()
         t0, start_done = time.time(), done_frames
-        for i in range(n_chunks):
-            seg = work / f"seg_{i:05d}.mkv"
-            if seg.exists():
-                continue
-            first = i * per
-            count = min(per, total - first)
-            fin, fout = work / "in", work / "out"
-            for d in (fin, fout):
+        # The three steps of a piece overlap: while the GPU upscales piece N, ffmpeg already reads piece N+1's
+        # frames and encodes piece N-1 (one after the other, the GPU sat idle ~8 s of every ~38 s piece on the
+        # 2080 Ti). Same frames, same model, same encoder settings: the file is identical, only made sooner.
+        # Each piece has its own folders (in_N / out_N), removed once its piece is encoded.
+        for d in work.iterdir():   # (folders of an earlier run: "in" / "out" before 2026-12-02, in_N / out_N)
+            if d.is_dir() and (d.name in ("in", "out") or d.name.startswith(("in_", "out_"))):
                 shutil.rmtree(d, ignore_errors=True)
-                d.mkdir()
+        todo = [i for i in range(n_chunks) if not (work / f"seg_{i:05d}.mkv").exists()]
+        scale_vf = [] if info["h"] * scale == h else ["-vf", f"scale={w}:{h}:flags=lanczos"]
+
+        def frames(i):
+            """Piece i's frames as PNGs; False = none (the last piece's count was an estimate)."""
+            first = i * per
+            fin = work / f"in_{i}"
+            shutil.rmtree(fin, ignore_errors=True)
+            fin.mkdir()
             seek = [] if first == 0 else ["-ss", f"{(first - 0.5) / fps:.4f}"]
             self._wait(self._popen([ff, "-v", "error", "-y", *seek, "-i", j["src"], "-map", "0:v:0",
-                                    "-frames:v", str(count), "-fps_mode", "passthrough", str(fin / "%06d.png")]),
-                       "ffmpeg (frames)")
-            if not any(fin.iterdir()):
-                if i == n_chunks - 1:   # the count was an estimate: the video ended a few frames earlier
-                    break
-                raise RuntimeError(f"no frames read at {first / fps:.0f} s")
-            ecmd = [exe, "-i", str(fin), "-o", str(fout), "-n", "realesr-animevideov3", "-s", str(scale),
-                    "-f", "png", *(["-g", str(gpu["index"])] if gpu else []), *ncnn_threads(gpu)]
-            p = self._popen(ecmd, cwd=str(Path(exe).parent), low=True)
-            watch = threading.Event()
+                                    "-frames:v", str(min(per, total - first)), "-fps_mode", "passthrough",
+                                    str(fin / "%06d.png")]), "ffmpeg (frames)")
+            if any(fin.iterdir()):
+                return True
+            if i == n_chunks - 1:
+                return False
+            raise RuntimeError(f"no frames read at {first / fps:.0f} s")
 
-            def count_out(base=j["done"]):
-                while not watch.wait(2):
-                    try:
-                        j["done"] = base + sum(1 for _ in os.scandir(fout))
-                    except OSError:
-                        continue
-                    el = time.time() - t0
-                    j["fps"] = (j["done"] - start_done) / el if el > 5 else 0.0
-                    self.changed.emit()
-
-            threading.Thread(target=count_out, daemon=True).start()
-            try:
-                self._wait(p, "Real-ESRGAN")
-            finally:
-                watch.set()
-            self._check_frames(ecmd, fout, sum(1 for _ in os.scandir(fin)), "Real-ESRGAN", str(Path(exe).parent))
-            scale_vf = [] if info["h"] * scale == h else ["-vf", f"scale={w}:{h}:flags=lanczos"]
+        def encode(i):
+            seg, fout = work / f"seg_{i:05d}.mkv", work / f"out_{i}"
             tmp = seg.with_suffix(".tmp.mkv")
             self._wait(self._popen([ff_enc, "-v", "error", "-y", "-framerate", str(fps), "-start_number", "1",
                                     "-i", str(fout / "%06d.png"), *scale_vf, "-pix_fmt", "nv12", *enc,
                                     str(tmp)]), "ffmpeg (encode piece)")
             os.replace(tmp, seg)
-            j["done"] = sum(min(per, total - k * per) for k in range(i + 1) if (work / f"seg_{k:05d}.mkv").exists())
-            el = time.time() - t0
-            j["fps"] = (j["done"] - start_done) / el if el > 5 else 0.0
+            shutil.rmtree(fout, ignore_errors=True)
             with self.lock:
                 self.save()
-            self.changed.emit()
-        for d in ("in", "out"):
-            shutil.rmtree(work / d, ignore_errors=True)
+
+        from concurrent.futures import ThreadPoolExecutor
+        pool = ThreadPoolExecutor(2, thread_name_prefix="upscale-io")
+        reading = pool.submit(frames, todo[0]) if todo else None
+        encoding = None
+        try:
+            for k, i in enumerate(todo):
+                has_frames = reading.result()
+                reading = pool.submit(frames, todo[k + 1]) if k + 1 < len(todo) and has_frames else None
+                fin, fout = work / f"in_{i}", work / f"out_{i}"
+                if not has_frames:
+                    shutil.rmtree(fin, ignore_errors=True)
+                    break
+                shutil.rmtree(fout, ignore_errors=True)
+                fout.mkdir()
+                ecmd = [exe, "-i", str(fin), "-o", str(fout), "-n", "realesr-animevideov3", "-s", str(scale),
+                        "-f", "png", *(["-g", str(gpu["index"])] if gpu else []), *ncnn_threads(gpu)]
+                base = j["done"]
+                p = self._popen(ecmd, cwd=str(Path(exe).parent), low=True)
+                watch = threading.Event()
+
+                def count_out(base=base, fout=fout):
+                    while not watch.wait(2):
+                        try:
+                            j["done"] = base + sum(1 for _ in os.scandir(fout))
+                        except OSError:
+                            continue
+                        el = time.time() - t0
+                        j["fps"] = (j["done"] - start_done) / el if el > 5 else 0.0
+                        self.changed.emit()
+
+                threading.Thread(target=count_out, daemon=True).start()
+                try:
+                    self._wait(p, "Real-ESRGAN")
+                finally:
+                    watch.set()
+                want = sum(1 for _ in os.scandir(fin))
+                self._check_frames(ecmd, fout, want, "Real-ESRGAN", str(Path(exe).parent))
+                shutil.rmtree(fin, ignore_errors=True)
+                if encoding is not None:
+                    encoding.result()      # piece N-1 encoded (an error there stops the job here)
+                encoding = pool.submit(encode, i)
+                j["done"] = base + want   # (count_out may lag 2 s)
+                el = time.time() - t0
+                j["fps"] = (j["done"] - start_done) / el if el > 5 else 0.0
+                self.changed.emit()
+            if encoding is not None:
+                encoding.result()
+        finally:
+            # a failure / Pause: wait for the other steps (Pause has killed their tools: seconds at most)
+            for f in (reading, encoding):
+                if f is not None:
+                    try:
+                        f.result()
+                    except Exception:
+                        pass
+            pool.shutdown(wait=True)
+        j["done"] = sum(min(per, total - k * per) for k in range(n_chunks) if (work / f"seg_{k:05d}.mkv").exists())
+        for d in work.iterdir():
+            if d.is_dir() and d.name.startswith(("in_", "out_")):
+                shutil.rmtree(d, ignore_errors=True)
         lst = work / "list.txt"
         lst.write_text("".join(f"file 'seg_{i:05d}.mkv'\n" for i in range(n_chunks)
                                if (work / f"seg_{i:05d}.mkv").exists()), encoding="utf-8")

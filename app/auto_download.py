@@ -390,6 +390,10 @@ class AutoDownloader:
             self._resolving_eps.discard((mid, ep))
             if "/episode/" not in (url or ""):
                 self._note_fail(mid, ep, "no exact aniplus page yet (open the show on aniplus once)")
+            elif self._has_download(url):
+                # (candidates() only knew the page once its link was looked up: an episode whose download
+                # had just started was offered to the browser a second time - 2026-12-02, Re:Zero S4E02)
+                log.info("auto-download: %s is already on this PC / downloading - skipped", url)
             elif not self._busy_with(url):
                 self.start(mid, ep, url)
             QTimer.singleShot(500, self.tick)

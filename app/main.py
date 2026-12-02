@@ -5,6 +5,7 @@ Hidden test mode (used to verify the built .exe without clicking anything):
 """
 
 import ctypes
+import faulthandler
 import json
 import sys
 import time
@@ -141,6 +142,13 @@ def main():
         return
     prepare_data_dir()
     logs.setup(DATA_DIR / "logs")
+    # a hard crash (inside Qt / a DLL) leaves nothing in the normal log: Python then writes every thread's
+    # stack to logs\crash.log (2026-12-02: a Qt6Core access violation with no clue where)
+    global _crash_file
+    _crash_file = open(DATA_DIR / "logs" / "crash.log", "a", encoding="utf-8")
+    _crash_file.write(f"\n=== start {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+    _crash_file.flush()
+    faulthandler.enable(_crash_file, all_threads=True)
     logs.log.info("program: %s (frozen=%s), data: %s", PROGRAM_DIR, FROZEN, DATA_DIR)
     try:  # own taskbar icon/group instead of "python.exe"
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("VideoCapture.App")

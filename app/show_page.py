@@ -197,6 +197,8 @@ class ShowWindow(QWidget):
             QPushButton#chip:checked {{ background: {c['accent']}; color: {c['accent_text']}; border-color: {c['accent']}; }}
             QPushButton#primary {{ background: {c['accent']}; color: {c['accent_text']}; border-radius: 8px;
                                    padding: 6px 14px; font-weight: 600; }}
+            QPushButton#primary:disabled {{ background: {c['surface2']}; color: {c['muted']};
+                                            border: 1px solid {c['border']}; }}
         """)
         self._blank = QPixmap(128, 72)
         self._blank.fill(QColor(c["surface2"]))
@@ -247,7 +249,14 @@ class ShowWindow(QWidget):
         from flow_layout import FlowLayout
         btns_w = QWidget()
         btns_w.setAttribute(Qt.WA_TranslucentBackground, True)
-        btns_w.setStyleSheet("background: transparent;")
+        # see-through buttons over the banner - but "Watch next" (no border) needs its own color to be seen
+        btns_w.setStyleSheet(f"""
+            QWidget {{ background: transparent; }}
+            QPushButton#primary {{ background: {c['accent']}; color: {c['accent_text']}; }}
+            QPushButton#primary:hover {{ background: {c['accent_hover']}; }}
+            QPushButton#primary:disabled {{ background: {c['surface2']}; color: {c['muted']};
+                                            border: 1px solid {c['border']}; }}
+        """)
         btns = FlowLayout(btns_w, spacing=8)     # wraps in a narrow window
         self.watch_btn = QPushButton("Watch next")
         self.watch_btn.setObjectName("primary")
