@@ -345,9 +345,45 @@ class StatsPage(QWidget):
         s.layout().addStretch()
         row2.addWidget(s, 1)
         v.addLayout(row2)
+        try:
+            v.addWidget(self._everything())
+        except Exception:   # noqa: BLE001 - the rest of the page still shows
+            from logs import log
+            log.exception("watch log review")
         if d["missing_details"] and not self.busy:
             v.addWidget(self._muted(f"{d['missing_details']} shows without AniList details yet - "
                                     f"their episodes count as {stats.DEFAULT_MINUTES} min."))
+
+    def _everything(self) -> QFrame:
+        """All your watching this year, from the watch log: TV, movies and anime from every source and person."""
+        year = datetime.now().year
+        r = stats.watch_review(self.lib.watch_log.events(), year)
+        f = self._card(f"All your watching in {year}", "every source - PC, phone / TV, Netflix (all profiles)")
+        lay = f.layout()
+        if not r["total"]:
+            lay.addWidget(self._muted("Nothing in the watch log yet - it fills as you watch anywhere."))
+            return f
+        lay.addWidget(self._muted(
+            f"<b>{r['episodes']:,}</b> episode{'s' if r['episodes'] != 1 else ''} ({r['anime']:,} anime) · "
+            f"<b>{r['movies']}</b> movie{'s' if r['movies'] != 1 else ''} · "
+            f"about <b>{_hours(r['hours'])}</b> hours" + (
+                f" · busiest month: <b>{MONTHS[r['busiest_month'][0]]}</b>" if r["busiest_month"] else "")))
+        row = QHBoxLayout()
+        row.setSpacing(16)
+        for title, rows in (("Most watched", [(n, c, f"{n}: {c} episodes") for n, c in r["top"]]),
+                            ("Who", [(n, c, f"{n}: {c}") for n, c in r["who"]]),
+                            ("Where", [(n, c, f"{n}: {c}") for n, c in r["sources"]])):
+            col = QVBoxLayout()
+            t = QLabel(title)
+            t.setObjectName("muted")
+            col.addWidget(t)
+            col.addWidget(HBars(rows, self.c))
+            col.addStretch()
+            row.addLayout(col, 2 if title == "Most watched" else 1)
+        lay.addLayout(row)
+        if r["movies_list"]:
+            lay.addWidget(self._muted("Movies: " + _esc(", ".join(r["movies_list"]))))
+        return f
 
     def _muted(self, text: str) -> QLabel:
         lab = QLabel(text)

@@ -297,3 +297,45 @@ def compute(entries: dict[int, dict], details: dict[int, dict], activity: list[d
         "has_activity": bool(events) or bool(local),
         "missing_details": sum(1 for mid, e in entries.items() if (e.get("progress") or 0) > 0 and mid not in details),
     }
+
+
+# ---- everything watched (the watch log: every source, not only AniList)
+LOG_MINUTES = {"anime": 24, "show": 42, "movie": 110, "unlinked": 30}
+
+
+def watch_review(events: list[dict], year: int) -> dict:
+    """A year of the watch log: totals, estimated hours, top shows / movies, per person (Netflix profiles; the rest
+    is "this PC"), per source and per month."""
+    ev = [e for e in events if datetime.fromtimestamp(e["t"]).year == year]
+    out = {"year": year, "total": len(ev), "episodes": 0, "movies": 0, "anime": 0, "hours": 0.0,
+           "top": [], "movies_list": [], "who": [], "sources": [], "months": [0] * 13, "busiest_month": None}
+    shows: dict[str, int] = {}
+    who: dict[str, int] = {}
+    src: dict[str, int] = {}
+    movies: list[str] = []
+    for e in ev:
+        k = e.get("kind") or "unlinked"
+        out["hours"] += LOG_MINUTES.get(k, 30) / 60
+        if k == "movie":
+            out["movies"] += 1
+            if e["title"] not in movies:
+                movies.append(e["title"])
+        else:
+            out["episodes"] += 1
+            if k == "anime":
+                out["anime"] += 1
+            shows[e["title"]] = shows.get(e["title"], 0) + 1
+        for w in e.get("who") or ["this PC"]:
+            who[w] = who.get(w, 0) + 1
+        s = e.get("source") or "app"
+        s = "Netflix" if s == "Netflix" else ("phone / TV" if s.startswith("phone") else
+                                              ("PC player" if s in ("Video Capture player", "player") else s))
+        src[s] = src.get(s, 0) + 1
+        out["months"][datetime.fromtimestamp(e["t"]).month] += 1
+    out["top"] = sorted(shows.items(), key=lambda x: -x[1])[:8]
+    out["movies_list"] = movies[-12:]
+    out["who"] = sorted(who.items(), key=lambda x: -x[1])
+    out["sources"] = sorted(src.items(), key=lambda x: -x[1])
+    m = max(range(1, 13), key=lambda i: out["months"][i])
+    out["busiest_month"] = (m, out["months"][m]) if out["months"][m] else None
+    return out

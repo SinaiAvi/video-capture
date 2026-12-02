@@ -652,6 +652,20 @@ class SettingsDialog(QDialog):
         row.addWidget(nf_now)
         row.addStretch()
         lay.addLayout(row)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Send to AniList / Trakt:"))
+        self.nf_push = QComboBox()
+        self.nf_push.addItems(["Automatically", "Ask me first (a list to tick)", "Don't send"])
+        self.nf_push.setCurrentIndex({"auto": 0, "review": 1, "off": 2}.get(str(setting(settings, "netflix_push")), 0))
+        row.addWidget(self.nf_push)
+        if hasattr(parent, "netflix_review"):
+            n_rev = len(getattr(getattr(parent, "lib", None), "netflix_review", []) or [])
+            rev = QPushButton(f"Review ({n_rev})…")
+            rev.setEnabled(bool(n_rev))
+            rev.clicked.connect(lambda: (parent.netflix_review(), self._accounts_refresh()))
+            row.addWidget(rev)
+        row.addStretch()
+        lay.addLayout(row)
         self.nf_text = _label("", "muted", True)
         lay.addWidget(self.nf_text)
         page.addWidget(card)
@@ -719,6 +733,7 @@ class SettingsDialog(QDialog):
             auto_subs=self.auto_subs.isChecked(), netflix_sync=self.nf_sync.isChecked(),
             netflix_hour=int(self.nf_hour.value()), chrome_on_demand=self.chrome_od.isChecked(),
             trakt_scrobble=self.tr_scrobble.isChecked(),
+            netflix_push=["auto", "review", "off"][self.nf_push.currentIndex()],
             library_accounts_line=self.acc_line.isChecked())
         msg = self._disk_save(self.settings)
         if msg.startswith("Couldn't"):

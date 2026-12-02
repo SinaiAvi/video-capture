@@ -29,6 +29,7 @@ import titles_he
 import trakt as trakt_api
 import local_library
 import watch_log
+from netflix import base_name as netflix_base_name
 from anilist import AniList, AniListError, AuthExpired, TokenStore, title_of
 from logs import log
 
@@ -90,6 +91,9 @@ class Library:
         #                                                                send would be a 2nd play on Trakt)
         self.trakt_tried: dict = d.get("trakt_tried", {})              # key -> time an automatic link found none
         self.trakt_images: dict = d.get("trakt_images", {})            # "show:<id>" / "movie:<id>" -> {poster..}
+        self.netflix_review: list = d.get("netflix_review", [])        # Netflix watches waiting for your OK
+        self.netflix_mode = lambda: "auto"     # auto (send) / review (ask first) / off - set by the app's settings
+        self.watch_log_filled = bool(d.get("watch_log_filled"))         # past watches copied into the log once
         self.netflix_done: list = d.get("netflix_done", [])            # Netflix episodes / movies already handled
         self.trakt_state, self.trakt_error = "idle", ""
         # videos on this PC (library folders) and how far each file was watched (any player)
@@ -129,6 +133,7 @@ class Library:
                 "franchise": self.franchise, "trakt_map": self.trakt_map, "trakt_pending": self.trakt_pending,
                 "trakt_shows": self.trakt_shows, "trakt_movies": self.trakt_movies, "trakt_sent": self.trakt_sent,
                 "trakt_tried": self.trakt_tried, "trakt_images": self.trakt_images, "netflix_done": self.netflix_done,
+                "netflix_review": self.netflix_review, "watch_log_filled": self.watch_log_filled,
                 "local_folders": self.local_folders,
                 "local_files": self.local_files, "local_progress": self.local_progress, "entries": {str(k): v for k, v in self.entries.items()},
                 "last_sync": self.last_sync}
@@ -787,6 +792,7 @@ class Library:
         sent after you (or the automatic Trakt link) link its show."""
         done = set(self.netflix_done)
         marks, al, waiting = [], {}, 0
+        mark_labels: list[str] = []
         for x in eps:
             key = f"{x['showId']}:{x['s']}:{x['e']}"
             if key in done:
@@ -799,6 +805,7 @@ class Library:
             if tk:
                 t = self.trakt_map[tk]
                 marks.append({"kind": "show", "trakt": t["trakt"], "season": s, "episode": e, "at": x["t"]})
+                mark_labels.append(label)
                 done.add(key)
                 continue
             mid = self.map.get(show_key(series, s)) or self._auto_match(series, s)
@@ -823,24 +830,102 @@ class Library:
             if mk in self.trakt_map:
                 marks.append({"kind": "movie", "trakt": self.trakt_map[mk]["trakt"], "season": None,
                               "episode": None, "at": m["t"]})
+                mark_labels.append(m["title"])
                 done.add(key)
             else:
                 self.unmatched.setdefault(mk, {"series": m["title"], "season": None, "episodes": [],
                                                "kind": "movie", "source": "netflix"})
                 waiting += 1
+        mode = self.netflix_mode()
+        if mode == "review":        # nothing sent: listed for you (Library → Review Netflix…)
+            have = {(r["to"], r["label"]) for r in self.netflix_review}
+            for mid, (ep, label) in al.items():
+                if ("AniList", label) not in have:
+                    self.netflix_review.append({"to": "AniList", "label": label, "mid": mid, "ep": ep})
+            for m, label in zip(marks, mark_labels):
+                if ("Trakt", label) not in have:
+                    self.netflix_review.append({"to": "Trakt", "label": label, "mark": m})
+        elif mode != "off":
+            self._netflix_send(al, marks)
+        self.netflix_done = sorted(done)[-60000:]
+        self.save()
+        if waiting and self.trakt_signed_in and mode == "auto" and not marks:
+            self.trakt_refresh()   # links what it can, then this runs again (on_trakt_linked)
+        self.listener.library_changed()
+        if mode == "review":
+            n = len(self.netflix_review)
+            return f"Netflix: {n} watches waiting for your OK (Library → Review Netflix…)" if (marks or al) else ""
+        if mode == "off":
+            return ""
+        bits = ([f"{len(marks)} to Trakt"] if marks else []) + ([f"{len(al)} shows on AniList"] if al else []) + \
+            ([f"{waiting} waiting for a link"] if waiting else [])
+        return "Netflix → " + ", ".join(bits) if bits else ""
+
+    def _netflix_send(self, al: dict, marks: list):
         for mid, (ep, label) in al.items():   # AniList: the furthest episode anyone watched
             self._mark(mid, ep, label, log_watch=False)
         for m in marks:
             if m not in self.trakt_pending:
                 self.trakt_pending.append(m)
-        self.netflix_done = sorted(done)[-60000:]
         self.save()
-        if (marks or waiting) and self.trakt_signed_in:
+        if marks and self.trakt_signed_in:
             self.trakt_refresh()   # sends the marks; links what it can, then this runs again (on_trakt_linked)
+
+    def netflix_review_done(self, send: list[int], drop: list[int]) -> str:
+        """From the review list: send these (indexes) to AniList / Trakt, forget those. The rest stay."""
+        al, marks = {}, []
+        for i in send:
+            r = self.netflix_review[i]
+            if r["to"] == "AniList":
+                if r["ep"] > al.get(r["mid"], (0, ""))[0]:
+                    al[r["mid"]] = (r["ep"], r["label"])
+            else:
+                marks.append(r["mark"])
+        gone = set(send) | set(drop)
+        self.netflix_review = [r for i, r in enumerate(self.netflix_review) if i not in gone]
+        self._netflix_send(al, marks)
+        self.save()
         self.listener.library_changed()
-        bits = ([f"{len(marks)} to Trakt"] if marks else []) + ([f"{len(al)} shows on AniList"] if al else []) + \
-            ([f"{waiting} waiting for a link"] if waiting else [])
-        return "Netflix → " + ", ".join(bits) if bits else ""
+        bits = ([f"{len(marks)} to Trakt"] if marks else []) + ([f"{len(al)} shows on AniList"] if al else [])
+        return ("Sent " + ", ".join(bits) if bits else "Nothing sent") + (
+            f" · {len(set(drop))} left out" if drop else "")
+
+    def fill_watch_log(self, netflix=None) -> int:
+        """Once: watches from before the log (files watched on this PC, each Netflix profile's history) go into
+        it with their own time, so the year in review has them. Newer Netflix watches are noted by netflix_import."""
+        if self.watch_log_filled:
+            return 0
+        n = 0
+        for path, p in list(self.local_progress.items()):
+            if not p.get("watched") or not p.get("updated"):
+                continue
+            src = p.get("player") or "this PC"
+            exact = self.file_episode(path)
+            if exact:
+                name = title_of(self.media_for(exact[0]) or {}) or Path(path).stem
+                n += self.watch_log.add("anime", name, None, exact[1], src, ref=exact[0], when=p["updated"])
+                continue
+            f = next((x for x in self.local_files if x.get("path") == path), None) or \
+                {"path": path, **local_library.parse_release(Path(path).name)}
+            if f.get("series") and f.get("episode") is not None:
+                kind = "anime" if self.is_anime_file(f) else "show"
+                n += self.watch_log.add(kind, f["series"], f.get("season"), f["episode"], src, when=p["updated"])
+            elif f.get("title"):
+                n += self.watch_log.add("movie", f["title"], source=src, when=p["updated"])
+        if netflix is not None:
+            for p in netflix.profiles.values():
+                who = [netflix_base_name(p.get("name") or "")]
+                for i in p.get("items") or []:
+                    t = i["t"] / 1000 if i["t"] > 1e11 else i["t"]
+                    if i.get("show"):
+                        se = (netflix.shows.get(str(i.get("showId"))) or {}).get(str(i.get("id")))
+                        n += self.watch_log.add("show", i["show"], se[0] if se else None, se[1] if se else None,
+                                                "Netflix", who=who, when=t)
+                    elif i.get("title"):
+                        n += self.watch_log.add("movie", i["title"], source="Netflix", who=who, when=t)
+        self.watch_log_filled = True
+        self.save()
+        return n
 
     def trakt_key_for(self, series: str, season, tmap: dict | None = None) -> str | None:
         """The trakt_map key a show's episodes go to. A Trakt show is the whole show: a link made for one season

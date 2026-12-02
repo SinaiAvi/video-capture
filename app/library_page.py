@@ -109,6 +109,12 @@ class LibraryPage(QWidget):
         self.acc_text = QLabel()
         self.acc_text.setObjectName("muted")
         al.addWidget(self.acc_text, 1)
+        self.nf_review_btn = QPushButton()
+        self.nf_review_btn.setObjectName("chip")
+        self.nf_review_btn.setCursor(Qt.PointingHandCursor)
+        self.nf_review_btn.setToolTip("Netflix watches waiting for your OK before they go to AniList / Trakt")
+        self.nf_review_btn.clicked.connect(lambda: self.w.netflix_review())
+        al.addWidget(self.nf_review_btn)
         for text, tip, fn in (("Sync now", "AniList and Trakt", self._sync_all),
                               ("Accounts…", "Sign in / out, Netflix, Chrome", lambda: self.w.open_settings("Accounts")),
                               ("✕", "Hide this line (Settings → Accounts brings it back)", self._hide_acc_line)):
@@ -620,6 +626,9 @@ class LibraryPage(QWidget):
                     "synced " + _t.strftime("%d.%m %H:%M", _t.localtime(nf.last_run)))
                 parts.append(f"<b>Netflix</b> {len(nf.profiles)} profiles {state}")
             self.acc_text.setText(sep.join(parts))
+        n_rev = len(getattr(lib, "netflix_review", []) or [])
+        self.nf_review_btn.setText(f"Review Netflix ({n_rev})…")
+        self.nf_review_btn.setVisible(bool(n_rev) and show_line)
         need_id = not lib.signed_in and not lib.client_id
         self.client_id.setVisible(need_id)
         self.sign_in_btn.setVisible(not lib.signed_in)

@@ -106,6 +106,12 @@ class FakeApi:
 lib = Library(DIR, listener=L(), api_factory=FakeApi)
 lib.entries = entries
 lib.user = {"id": 77, "name": "tester"}
+for k, (kind, title, src, who) in enumerate([("show", "Smallville", "Video Capture player", None),
+                                             ("show", "Wednesday", "Netflix", ["דנה"]),
+                                             ("movie", "Glass Onion", "Netflix", ["אבי", "דנה"]),
+                                             ("anime", "Frieren", "phone / TV", None),
+                                             ("show", "Smallville", "VLC", None)]):
+    lib.watch_log.add(kind, title, 1, k + 1, src, who=who, when=time.time() - k * 86400)
 
 
 class W:
@@ -129,6 +135,8 @@ check("fetched details + activity once", sorted(calls) == ["activity", "details"
 texts = " ".join(x.text() for x in page.body.findChildren(QLabel))
 check("tiles shown", "Hours watched" in texts and "Streak" in texts and "Shows finished" in texts)
 check("year in review card", f"{datetime.now().year} in review" in texts and "Most watched" in texts)
+check("all your watching card (watch log)", f"All your watching in {datetime.now().year}" in texts
+      and "Glass Onion" in texts, texts[-400:])
 check("cache saved", (DIR / "cache" / "stats.json").exists())
 page.refresh()
 check("no refetch within the hour", len(calls) == 2, str(calls))

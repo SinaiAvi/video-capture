@@ -187,6 +187,13 @@ class MainWindow(QMainWindow):
         from paths import DATA_DIR
         self.netflix = netflix.NetflixHistory(DATA_DIR, str(setting(self.m.settings, "netflix_from")))
         self.lib.on_trakt_linked = lambda: self.lib.netflix_import(*self.netflix.watched())
+        self.lib.netflix_mode = lambda: str(setting(self.m.settings, "netflix_push"))
+        try:   # once: past watches (this PC, every Netflix profile) into the watch log, for the year in review
+            n = self.lib.fill_watch_log(self.netflix)
+            if n:
+                log.info("watch log: %d earlier watches added", n)
+        except Exception:   # noqa: BLE001
+            log.exception("watch log fill")
         self._netflix_timer = QTimer(self)
         self._netflix_timer.timeout.connect(self._netflix_tick)
         self._netflix_timer.start(5 * 60 * 1000)
@@ -843,6 +850,12 @@ class MainWindow(QMainWindow):
             hour = 4
         if setting(self.m.settings, "netflix_sync") and self.netflix.due(hour):
             self.netflix_sync_now(by_hand=False)
+
+    def netflix_review(self):
+        import netflix_review
+        msg = netflix_review.open_review(self, self.lib)
+        if msg:
+            self.status(msg)
 
     def netflix_sync_now(self, by_hand: bool = True) -> str:
         """Ask the browser extension to read every profile's Netflix history (it asks the app every 30 s)."""
