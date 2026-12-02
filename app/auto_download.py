@@ -68,6 +68,8 @@ class AutoDownloader:
         # page -> {label, mid, ep, n (rounds failed), next (time)}
         self.retry: dict[str, dict] = dict(st.get("auto_retry") or {})
         self._saved_line = None
+        self._has_dl_eps: dict[tuple, float] = {}   # (show, episode) found downloading when its page was looked up
+        self._tick_waiting = False
         self.history: list[dict] = []          # last results, newest first (Auto-download page)
         self.run_now_until = 0.0               # "Run now": ignore the schedule until then
         self.refusals = 0                      # aniplus refusals in a row (pacing)
@@ -479,7 +481,10 @@ class AutoDownloader:
                 continue
             if not self._wants_auto():
                 return
-            cands = [c for c in self.candidates() if c not in getattr(self, "_resolving_eps", set())]
+            now = time.time()
+            self._has_dl_eps = {k: t for k, t in self._has_dl_eps.items() if now - t < 600}
+            cands = [c for c in self.candidates() if c not in getattr(self, "_resolving_eps", set())
+                     and c not in self._has_dl_eps]
             if not cands:
                 return
             self._resolve(*cands[0])
@@ -507,12 +512,26 @@ class AutoDownloader:
                 self._note_fail(mid, ep, "no exact aniplus page yet (open the show on aniplus once)")
             elif self._has_download(url):
                 # (candidates() only knew the page once its link was looked up: an episode whose download
-                # had just started was offered to the browser a second time - 2026-12-02, Re:Zero S4E02)
+                # had just started was offered to the browser a second time - 2026-12-02, Re:Zero S4E02).
+                # Set aside for 10 min: else every tick picked it again - with an instant answer, in a loop
+                # that froze the app (2026-12-02, Dr. Stone episode 7)
+                self._has_dl_eps[(mid, ep)] = time.time()
                 log.info("auto-download: %s is already on this PC / downloading - skipped", url)
             elif not self._busy_with(url):
                 self.start(mid, ep, url)
-            QTimer.singleShot(500, self.tick)
+            self._tick_soon()
         self.lib.watch_link(mid, ep, got)
+
+    def _tick_soon(self):
+        """One more tick in half a second - only one waits at a time (many at once multiplied: the app froze)."""
+        if self._tick_waiting:
+            return
+        self._tick_waiting = True
+
+        def go():
+            self._tick_waiting = False
+            self.tick()
+        QTimer.singleShot(500, go)
 
     def try_now(self, url: str, label: str = "", visible: bool = False) -> str:
         """Download this aniplus episode page soon (best free server, no window), whatever the schedule.

@@ -343,6 +343,33 @@ check("not offered to the browser a second time (2026-12-02: Re:Zero S4E02, then
       len(Server.offered) == n_offered and not any(j["ep"] == 6 for j in auto.jobs.values()),
       str(Server.offered[n_offered:]))
 
+print("\n--- an auto episode already downloading, page looked up instantly: no loop (froze the app 2026-12-02)")
+for jj in list(auto.jobs.values()):
+    auto._finish(jj)
+auto.waiting.clear()
+lib.set_auto(7, True)
+auto.failures.clear()
+auto.unskip(7, 5)   # (cancelled in an earlier part of this test)
+w.m.items = [{"id": "dl4", "pageUrl": "https://aniplus.co/episode/9004", "job_state": "downloading",
+              "time": time.time() * 1000}]
+real_episode_url, lib.episode_url = lib.episode_url, lambda mid, ep: None   # (the page isn't known before the lookup)
+looked = []
+real_watch = lib.watch_link
+lib.watch_link = lambda mid, ep, done, _retry=True: looked.append(ep) or real_watch(mid, ep, done)
+auto.tick()
+t0 = time.time()
+while time.time() - t0 < 3:
+    app.processEvents()
+    time.sleep(0.02)
+check("episode 4 (downloading) looked up once, then left alone - no storm of ticks",
+      looked.count(4) <= 2 and len(looked) < 10, f"{len(looked)} look-ups: {looked[:20]}")
+check("... episode 5 still offered", any(j["ep"] == 5 for j in auto.jobs.values()),
+      f"jobs {list(auto.jobs.values())} cands {auto.candidates()} wants {auto._wants_auto()} "
+      f"paused {auto.paused()} pace {auto.pace()} fails {auto.failures} skipped {auto.skipped()}")
+lib.watch_link, lib.episode_url = real_watch, real_episode_url
+lib.set_auto(7, False)
+w.m.items = []
+
 print("\n--- the line survives a restart; a failing episode is tried again LATER (not dropped)")
 for jj in list(auto.jobs.values()):
     auto._finish(jj)
