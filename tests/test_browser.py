@@ -34,8 +34,9 @@ k.tick(True, T - 10, 0, T)
 check("work, and the extension answers: nothing started", not calls)
 k.tick(True, T - 200, None, T)
 check("work, the extension silent: Chrome started in the background with the extension's profile",
-      calls and calls[0][1] == [r"C:\Chrome\chrome.exe", "--profile-directory=Profile 4", "--start-minimized",
-                               "--new-window", browser.KEEPALIVE],
+      calls and calls[0][1][:2] == [r"C:\Chrome\chrome.exe", "--profile-directory=Profile 4"]
+      and calls[0][1][-3:] == ["--start-minimized", "--new-window", browser.KEEPALIVE]
+      and "--disable-backgrounding-occluded-windows" in calls[0][1],
       str(calls))
 check("... noted as started by the app (it wasn't running)", k.started_at)
 k.tick(True, T - 200, None, T + 30)

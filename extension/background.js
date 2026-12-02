@@ -358,11 +358,21 @@ async function userWindows() {
 }
 
 async function openAuto(job) {
-  // own window, minimized (out of the way), tab muted: nothing is ever heard, nothing takes the focus
-  // retry of a stalled page: small and unfocused (Chrome runs it; it never takes the focus)
-  const win = await chrome.windows.create(job.visible
-    ? { url: job.url, focused: false, state: "normal", width: 520, height: 420, left: 0, top: 0 }
-    : { url: job.url, focused: false, state: "minimized" });
+  // own small window, never focused, tab muted. Not minimized: Chrome stops minimized pages' players, so the key never
+  // came and most episodes needed a second try (2026-12-02 log: 11 times). Bottom-right of the last Chrome window's
+  // area, out of the way; other windows may cover it (a Chrome the app starts doesn't slow covered windows -
+  // browser.py's switches).
+  const W = 480, H = 300;
+  let left = 0, top = 0;
+  try {
+    const last = await chrome.windows.getLastFocused();
+    if (last && last.width && last.height) {
+      left = Math.max(0, (last.left || 0) + last.width - W - 8);
+      top = Math.max(0, (last.top || 0) + last.height - H - 8);
+    }
+  } catch (e) { /* no window yet: top-left */ }
+  const win = await chrome.windows.create({ url: job.url, focused: false, state: "normal", width: W, height: H,
+                                            left, top });
   const tab = win.tabs && win.tabs[0];
   if (!tab) return;
   chrome.tabs.update(tab.id, { muted: true }).catch(() => {});

@@ -173,7 +173,11 @@ class ChromeKeeper:
         was_running = bool(chrome_main_pids())
         # not running: one minimized window with the app's page (keeps Chrome alive). Running: just make sure the
         # profile is loaded (the extension wakes with it) - no window opens in the user's Chrome.
-        args = ["--no-startup-window"] if was_running else ["--start-minimized", "--new-window", KEEPALIVE]
+        # A Chrome the app starts doesn't slow down covered / background windows: the small auto-download windows
+        # keep playing (and the player's key arrives) even when other windows are over them.
+        awake = ["--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
+                 "--disable-background-timer-throttling"]
+        args = ["--no-startup-window"] if was_running else [*awake, "--start-minimized", "--new-window", KEEPALIVE]
         try:
             subprocess.Popen([exe, f"--profile-directory={prof}", *args], creationflags=NO_WINDOW, close_fds=True)
         except OSError as e:
