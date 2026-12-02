@@ -25,6 +25,7 @@ from config import get as setting, in_schedule
 from fmt import fmt_duration, fmt_size, fmt_speed
 from gui_dialogs import DetailsDialog, DownloadDialog, SettingsDialog, confirm_remove
 from manager import Manager
+import tray_menu
 from tray import TrayIcon
 from library import Library
 from library_page import LibraryPage
@@ -213,7 +214,8 @@ class MainWindow(QMainWindow):
                 pass
         self.players = []
         self.colors = theme.DARK if setting(self.m.settings, "theme") == "dark" else theme.LIGHT
-        self.tray = TrayIcon("Video Capture")
+        self.tray = TrayIcon("Video Capture", self._tray_icon_file())
+        self._tray_menu_at = 0.0
         self._closing = False
         self._build()
         self.apply_theme()
@@ -737,6 +739,17 @@ class MainWindow(QMainWindow):
                 self.show_window()
                 self.close()
                 return
+            elif ev.startswith("act:"):
+                try:
+                    tray_menu.run(self, ev[4:])
+                except Exception:  # noqa: BLE001
+                    log.exception("tray menu action %s", ev)
+        if self.tray.available and time.time() - self._tray_menu_at > 2:
+            self._tray_menu_at = time.time()
+            try:
+                self.tray.set_menu(tray_menu.build(self))
+            except Exception:  # noqa: BLE001
+                log.exception("tray menu")
         try:
             self.lib.poll()
             self._library_events()
@@ -1126,6 +1139,19 @@ class MainWindow(QMainWindow):
                 self.tray.notify("Video Capture is still running", "It keeps downloading. Click the tray icon to "
                                                                    "open it.")
         super().changeEvent(event)
+
+    @staticmethod
+    def _tray_icon_file() -> str:
+        """The app's own symbol as an .ico for the tray icon and its notifications."""
+        try:
+            from paths import DATA_DIR
+            path = DATA_DIR / "cache" / "tray_icon.ico"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if theme.app_pixmap(128).save(str(path), "ICO"):
+                return str(path)
+        except Exception:  # noqa: BLE001
+            log.exception("tray icon")
+        return ""
 
     def show_window(self):
         self.showNormal()
