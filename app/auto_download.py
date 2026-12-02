@@ -11,7 +11,11 @@ Every minute (inside the download schedule, e.g. at night, when one is set in Se
      each page reports back (`/auto-done`);
   4. the captured servers OF THAT PAGE are compared (`servers.py`: working, sound, resolution, real bitrate,
      speed) and the best one is downloaded straight away - no window to confirm.
-An episode that fails is retried later (at most 3 times a day; from the hand line: 2 more times at its end).
+An episode that fails is retried later (at most 3 times a day; from the hand line: 2 more times at its end, then
+again after 1 / 3 / 6 / 12 h and once a day, 10 rounds - not if it was watched or downloaded meanwhile). The hand
+line is kept in settings (an app restart doesn't lose it). A season that is complete (every episode on this PC or
+watched, none coming) leaves auto-download with a message; switching it on again asks first (`turn_on`).
+Watched episodes are never fetched by themselves - only when you ask for them.
 Needs Chrome (with the extension) running while the PC is on.
 
 Smarts:
@@ -57,7 +61,13 @@ class AutoDownloader:
         self._resolving = 0
         self.failures: dict[str, list] = {}   # "mid:ep" -> [count, last time]
         self.last_result = ""
-        self.waiting: list[tuple] = []        # (episode page, label, visible, tries) asked for by hand
+        st = window.m.settings
+        # (episode page, label, visible, tries) asked for by hand - kept in settings: an app restart doesn't lose it
+        self.waiting: list[tuple] = [tuple(x) for x in (st.get("auto_line") or []) if isinstance(x, list) and x]
+        # episodes of the hand line that kept failing (aniplus page broken...): tried again LATER, not dropped
+        # page -> {label, mid, ep, n (rounds failed), next (time)}
+        self.retry: dict[str, dict] = dict(st.get("auto_retry") or {})
+        self._saved_line = None
         self.history: list[dict] = []          # last results, newest first (Auto-download page)
         self.run_now_until = 0.0               # "Run now": ignore the schedule until then
         self.refusals = 0                      # aniplus refusals in a row (pacing)
@@ -311,6 +321,15 @@ class AutoDownloader:
             while nxt and (self.lib.entries.get(nxt["id"]) or {}).get("status") == "COMPLETED":
                 nxt = self.lib.next_season(nxt["id"])
             if not nxt or nxt["id"] in self.lib.auto_shows:
+                # nothing left to fetch and nowhere to move on to: off auto-download, and say why
+                self.lib.set_auto(mid, False)
+                old = title_of(m) or f"#{mid}"
+                why = "the next season is on auto-download already" if nxt else "no more episodes are coming"
+                text = f"{old} is off auto-download: all {total} episodes are on this PC or watched, and {why}"
+                log.info("auto-download: %s", text)
+                self._record(old, text, True)
+                self.w.notify("Auto-download", text, False)
+                msgs.append(text)
                 continue
             if (self.lib.entries.get(nxt["id"]) or {}).get("status") == "DROPPED" or self.lib.not_out(nxt["id"], 1):
                 continue
@@ -325,8 +344,104 @@ class AutoDownloader:
             msgs.append(text)
         return msgs
 
+    def season_complete(self, mid: int) -> list[int] | None:
+        """None = there is still something to fetch. Else the season is finished on AniList and every episode is on
+        this PC or watched: the list of watched episodes that are NOT on this PC (what "download again" would get)."""
+        m = self.lib.media_for(mid)
+        total = m.get("episodes")
+        if not total or m.get("status") != "FINISHED":
+            return None
+        prog = (self.lib.entries.get(mid) or {}).get("progress") or 0
+        have = self.lib.downloaded(self.w.m.items).get(mid, {})
+        if any(ep not in have for ep in range(prog + 1, total + 1)):
+            return None
+        return [ep for ep in range(1, min(prog, total) + 1) if ep not in have]
+
+    def turn_on(self, parent, mid: int) -> bool:
+        """Auto-download on for a show (show page, Library, Auto-download page). A complete season isn't: you're told
+        why, and asked whether to download its watched episodes that aren't on this PC (only then are they)."""
+        from PySide6.QtWidgets import QMessageBox
+        missing = self.season_complete(mid)
+        if missing is None:
+            self.lib.set_auto(mid, True)
+            self.tick()
+            return True
+        name = title_of(self.lib.media_for(mid)) or f"#{mid}"
+        total = self.lib.media_for(mid).get("episodes")
+        why = (f"{name} is complete: all {total} episodes are on this PC or watched, and no more are coming - "
+               "auto-download has nothing to fetch, so it stays off.")
+        if not missing:
+            QMessageBox.information(parent, "Auto-download", why)
+            return False
+        eps = ", ".join(str(e) for e in missing[:12]) + ("…" if len(missing) > 12 else "")
+        if QMessageBox.question(parent, "Auto-download",
+                                why + "\n\n" + f"Download the watched episodes that aren't on this PC again ({eps})?",
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return False
+        for ep in missing:   # you asked: into the line (also watched ones)
+            def got(url, message, ep=ep):
+                if "/episode/" in (url or ""):
+                    self.try_now(url, f"{name} episode {ep}")
+            self.lib.watch_link(mid, ep, got)
+        self.w.status(f"{len(missing)} watched episodes of {name} in the auto-download line")
+        return False
+
     # ------------------------------------------------------------------ the loop
+    RETRY_AFTER = [3600, 3 * 3600, 6 * 3600, 12 * 3600]   # then once a day
+    RETRY_ROUNDS = 10
+
+    def _episode_done(self, mid, ep) -> str:
+        """Why an episode needn't be fetched by itself any more ("" = it still should)."""
+        if not mid or not ep:
+            return ""
+        e = self.lib.entries.get(int(mid)) or {}
+        if (e.get("progress") or 0) >= int(ep):
+            return "watched"
+        if int(ep) in self.lib.downloaded(self.w.m.items).get(int(mid), {}):
+            return "on this PC"
+        if f"{mid}:{ep}" in self.skipped():
+            return "you cancelled it"
+        return ""
+
+    def _retry_due(self):
+        now = time.time()
+        for url, r in list(self.retry.items()):
+            if r.get("queued"):
+                if not any(_same_page(w[0], url) for w in self.waiting) and not self._busy_with(url):
+                    del self.retry[url]   # you took it off the line: no more retries
+                continue
+            if now < r.get("next", 0):
+                continue
+            why = self._episode_done(r.get("mid"), r.get("ep"))
+            if why:
+                log.info("auto-download: %s - no more retries (%s)", r.get("label") or url, why)
+                del self.retry[url]
+                continue
+            if not any(_same_page(w[0], url) for w in self.waiting) and not self._busy_with(url):
+                r["queued"] = True
+                self.waiting.append((url, r.get("label") or "", False, 0))
+                log.info("auto-download: %s - trying again (round %d)", r.get("label") or url, r.get("n", 0) + 1)
+
+    def _save_line(self):
+        line = [list(w) for w in self.waiting]
+        if (line, self.retry) == self._saved_line:
+            return
+        self._saved_line = (line, {k: dict(v) for k, v in self.retry.items()})
+        self.w.m.settings["auto_line"] = line
+        self.w.m.settings["auto_retry"] = self.retry
+        try:
+            self.w.m.save_settings()
+        except Exception:  # noqa: BLE001
+            log.exception("auto-download: saving the line")
+
     def tick(self):
+        try:
+            self._retry_due()
+            self._tick()
+        finally:
+            self._save_line()
+
+    def _tick(self):
         for j in list(self.jobs.values()):
             if time.time() - j["start"] > JOB_TIMEOUT:
                 self._fail(j, "the browser didn't report back (is Chrome open with the Video Capture extension?)")
@@ -544,6 +659,7 @@ class AutoDownloader:
             self.w.status(self.last_result)
             self.w.notify("Auto-download", f"{cur['label']} is downloading ({label})", False)
             self._record(cur["label"], f"downloading · {label}", True)
+            self.retry.pop(cur["url"], None)
             self.succeeded()
             self._finish(cur)
 
@@ -571,6 +687,18 @@ class AutoDownloader:
         if job.get("manual") is not None and job["manual"] < 2:   # from the line: back to its end
             self.waiting.append((job["url"], job["label"], job.get("visible", False), job["manual"] + 1))
             why += " - will try again at the end of the line"
+        elif job.get("manual") is not None:   # its last try in the line: again later (hours), not dropped
+            r = self.retry.setdefault(job["url"], {"label": job["label"], "mid": job.get("mid"), "ep": job.get("ep"),
+                                                   "n": 0})
+            r["n"] = r.get("n", 0) + 1
+            r["queued"] = False
+            if r["n"] > self.RETRY_ROUNDS:
+                del self.retry[job["url"]]
+                why += f" - gave up after {self.RETRY_ROUNDS} rounds"
+            else:
+                wait = self.RETRY_AFTER[r["n"] - 1] if r["n"] <= len(self.RETRY_AFTER) else 86400
+                r["next"] = time.time() + wait
+                why += f" - will try again in {wait // 3600} h"
         self._note_fail(job["mid"], job["ep"], why, job["label"])
         self.w.notify("Auto-download", f"{job['label']}: {why}", True)
 

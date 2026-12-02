@@ -303,6 +303,7 @@ async function checkAuto() {
       if (r.ok) {
         const d = await r.json();
         job = d.job;
+        if (n === 0) tidyKeepalive().catch(() => {});
         if (d.cancel && d.cancel.length) await cancelAuto(d.cancel);
       }
     } catch (e) { return; }   // app not running
@@ -321,6 +322,24 @@ async function noteStartupTabs() {
   await chrome.storage.session.set({ startupTabs: tabs.some(isKeepalive) ? tabs.map((t) => t.id) : [] });
 }
 setTimeout(() => noteStartupTabs().catch(() => {}), 8000);
+
+// Keep-alive pages pile up: Chrome saves them in its session and restores them at the next start. Keep at most one,
+// and none in a window that has tabs of the user's (there it isn't needed to keep Chrome alive).
+async function tidyKeepalive() {
+  const wins = await chrome.windows.getAll({ windowTypes: ["normal"], populate: true });
+  let kept = false;
+  for (const w of wins) {
+    const keep = (w.tabs || []).filter(isKeepalive);
+    const other = (w.tabs || []).length - keep.length;
+    for (const t of keep) {
+      if (other > 0 || kept) {
+        await chrome.tabs.remove(t.id).catch(() => {});   // a duplicate, or not needed beside the user's tabs
+      } else {
+        kept = true;   // (the only window: closing it would end Chrome - the app does that when its work is done)
+      }
+    }
+  }
+}
 
 // Chrome windows of the user's own (not the minimized ones this extension opened, not the keep-alive page or the
 // restored tabs of a Chrome the app started): the app may close a Chrome it started only when there are none.

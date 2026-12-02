@@ -982,7 +982,8 @@ class LibraryPage(QWidget):
                 auto = menu.addAction("Auto-download new episodes")
                 auto.setCheckable(True)
                 auto.setChecked(mid in self.w.lib.auto_shows)
-                auto.toggled.connect(lambda on, m=mid: self.w.lib.set_auto(m, on))
+                auto.toggled.connect(lambda on, m=mid: self.w.auto.turn_on(self, m) if on
+                                     else self.w.lib.set_auto(m, False))
                 menu.addSeparator()
                 menu.addAction(theme.icon("clear", self.w.colors["text"], 16), "Remove from list…\tDel",
                                self.remove_selected)

@@ -342,4 +342,57 @@ auto._resolve(7, 6)
 check("not offered to the browser a second time (2026-12-02: Re:Zero S4E02, then a crash)",
       len(Server.offered) == n_offered and not any(j["ep"] == 6 for j in auto.jobs.values()),
       str(Server.offered[n_offered:]))
+
+print("\n--- the line survives a restart; a failing episode is tried again LATER (not dropped)")
+for jj in list(auto.jobs.values()):
+    auto._finish(jj)
+w.m.items = []
+auto.waiting[:] = [("https://aniplus.co/episode/9010", "Rock episode 10", False, 0)]
+auto.retry.clear()
+auto._save_line()
+again = auto_download.AutoDownloader(w)
+check("the hand line is kept after an app restart", again.waiting == auto.waiting, str(again.waiting))
+auto.waiting.clear()
+job = {"id": "r9", "mid": 7, "ep": 9, "url": "https://aniplus.co/episode/9009", "label": "Rock episode 9",
+       "start": time.time(), "visible": True, "manual": 2}
+auto.jobs["r9"] = job
+auto._fail(job, "aniplus's own page for it is broken (Application error)")
+r = auto.retry.get(job["url"]) or {}
+check("its last try in the line failed: kept for later, not dropped", r.get("n") == 1 and
+      3500 < r.get("next", 0) - time.time() < 3700 and not any(x[0] == job["url"] for x in auto.waiting), str(r))
+r["next"] = time.time() - 1
+auto._retry_due()
+check("... an hour later: back in the line", any(x[0] == job["url"] for x in auto.waiting) and r.get("queued"))
+auto.waiting[:] = [x for x in auto.waiting if x[0] != job["url"]]
+auto._retry_due()
+check("taken off the line by you: no more retries", job["url"] not in auto.retry)
+auto.retry["https://aniplus.co/episode/9002"] = {"label": "Rock episode 2", "mid": 7, "ep": 2, "n": 3, "next": 0}
+auto._retry_due()
+check("watched meanwhile (progress 3): never fetched again by itself",
+      "https://aniplus.co/episode/9002" not in auto.retry and not any("9002" in x[0] for x in auto.waiting))
+
+print("\n--- a complete season leaves auto-download; switching it on again asks first")
+from PySide6.QtWidgets import QMessageBox  # noqa: E402
+lib.set_auto(7, True)
+real_dl = lib.downloaded
+lib.downloaded = lambda items=None: {7: {e: f"C:/v/Rock {e}.mkv" for e in range(4, 13)}}
+check("every episode on this PC or watched: complete (watched ones not here: 1-3)", auto.season_complete(7) == [1, 2, 3],
+      str(auto.season_complete(7)))
+lib.next_season = lambda mid: None
+w.msgs.clear()
+msgs = auto.move_on()
+check("... off auto-download, and you're told why", 7 not in lib.auto_shows and msgs and
+      "all 12 episodes are on this PC or watched" in msgs[0], str(msgs))
+asked = []
+QMessageBox.question = lambda *a, **k: asked.append(a[2]) or QMessageBox.No
+check("switched on again: not on, you're asked about the watched ones", auto.turn_on(None, 7) is False
+      and 7 not in lib.auto_shows and asked and "1, 2, 3" in asked[0], str(asked))
+QMessageBox.question = lambda *a, **k: QMessageBox.Yes
+auto.waiting.clear()
+auto.turn_on(None, 7)
+asked_for = sorted([x[0] for x in auto.waiting] + [j["url"] for j in auto.jobs.values()])
+check("... approved: exactly those episodes fetched (line / browser) - auto-download stays off",
+      asked_for == [f"https://aniplus.co/episode/{9000 + e}" for e in (1, 2, 3)] and 7 not in lib.auto_shows,
+      str(asked_for))
+lib.downloaded = real_dl
 finish()

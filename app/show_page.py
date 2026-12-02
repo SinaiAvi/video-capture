@@ -272,7 +272,7 @@ class ShowWindow(QWidget):
         self.auto_btn.setToolTip("Download the next episodes of this show by itself (inside the download schedule, "
                                  "e.g. at night): it opens the episode in Chrome, tries the free servers and "
                                  "downloads the best one.")
-        self.auto_btn.clicked.connect(lambda on: self.lib.set_auto(self.mid, on))
+        self.auto_btn.clicked.connect(self._auto_clicked)
         self.a4k_btn = QPushButton()
         self.a4k_btn.setToolTip("Make a 4K copy of every episode of this show that downloads (Fast, Best or 4K 144 "
                                 "smooth), and of the ones already here that you haven't watched.")
@@ -752,6 +752,12 @@ class ShowWindow(QWidget):
         import upscale_dialog
         upscale_dialog.UpscaleDialog(self, source=path, settings=self.w.m.settings, save_settings=self.w.m.save_settings,
                                      colors=self.w.colors).exec()
+
+    def _auto_clicked(self, on: bool):
+        if not on:
+            self.lib.set_auto(self.mid, False)
+        elif not self.w.auto.turn_on(self, self.mid):
+            self.auto_btn.setChecked(False)   # a complete season: it said why (and maybe queued what you asked)
 
     def _auto_season(self, mid: int):
         """Every episode that is out, not on this PC yet and not watched yet (your AniList progress), into the

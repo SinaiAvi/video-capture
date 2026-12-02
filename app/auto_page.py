@@ -95,7 +95,11 @@ class AutoPage(QWidget):
         self.shows = self._section(v, "Shows on auto-download", ["Show", "Progress", "Next to fetch"])
         srow = QHBoxLayout()
         self._btn(srow, "Add a show…", self._add_show, "Shows on your list (Watching / Planned)")
-        self._btn(srow, "Remove", self._remove_show)
+        self._btn(srow, "Remove from auto-download", self._remove_show,
+                  "Its new episodes aren't fetched by themselves any more (right-click a show for this too)")
+        self.shows.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.shows.customContextMenuRequested.connect(self._shows_menu)
+        self.shows.itemDoubleClicked.connect(lambda *_: self._open_show())
         self._btn(srow, "Show page", self._open_show)
         srow.addStretch()
         v.addLayout(srow)
@@ -350,8 +354,7 @@ class AutoPage(QWidget):
         name, ok = QInputDialog.getItem(self, "Add a show", "Fetch the next episodes of:", [n for n, _ in pick], 0,
                                         False)
         if ok and name:
-            lib.set_auto(dict(pick)[name], True)
-            self.w.auto.tick()
+            self.w.auto.turn_on(self, dict(pick)[name])
             self.refresh()
 
     def _selected_show(self):
@@ -360,9 +363,24 @@ class AutoPage(QWidget):
 
     def _remove_show(self):
         mid = self._selected_show()
-        if mid:
-            self.w.lib.set_auto(mid, False)
-            self.refresh()
+        if not mid:
+            self.w.status("Select a show in \"Shows on auto-download\" first.")
+            return
+        name = self.shows.currentItem().text(0)
+        self.w.lib.set_auto(mid, False)
+        self.w.status(f"{name} is off auto-download.")
+        self.refresh()
+
+    def _shows_menu(self, pos):
+        it = self.shows.itemAt(pos)
+        if it is None or it.data(0, Qt.UserRole) is None:
+            return
+        self.shows.setCurrentItem(it)
+        from PySide6.QtWidgets import QMenu
+        menu = QMenu(self)
+        menu.addAction("Remove from auto-download", self._remove_show)
+        menu.addAction("Show page", self._open_show)
+        menu.exec(self.shows.viewport().mapToGlobal(pos))
 
     def _open_show(self):
         mid = self._selected_show()
