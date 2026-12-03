@@ -15,9 +15,9 @@ import time
 import zipfile
 from pathlib import Path
 
-FILES = ["library.json", "watch_log.jsonl", "id_map.json", "netflix.json", "captures.json", "intros_local.json", "player.json",
+FILES = ["library.json", "watch_log.jsonl", "find.json", "id_map.json", "netflix.json", "captures.json", "intros_local.json", "player.json",
          "settings.json", "upscale_jobs.json"]
-NEVER = {"anilist_account.json", "trakt_account.json", "keys.json"}   # sign-ins / keys
+NEVER = {"anilist_account.json", "trakt_account.json", "tmdb_account.json", "keys.json"}   # sign-ins / keys
 KEEP = 14
 
 

@@ -55,6 +55,7 @@ ACTIONS = {  # page -> toolbar actions
     "home": [],
     "auto": [],
     "stats": [],
+    "find": [],
 }
 ACTION_INFO = {  # key -> (label, icon, tooltip)
     "download": ("Download", "download", "Open the download window for the selected video"),
@@ -197,6 +198,7 @@ class MainWindow(QMainWindow):
         self._netflix_timer = QTimer(self)
         self._netflix_timer.timeout.connect(self._netflix_tick)
         self._netflix_timer.timeout.connect(self._backup_tick)
+        self._netflix_timer.timeout.connect(lambda: self.find_page.check_watchlist())
         self._netflix_timer.start(5 * 60 * 1000)
         QTimer.singleShot(90_000, self._netflix_tick)
         import browser   # Chrome doesn't need to be open: started for the extension's work, closed after
@@ -305,6 +307,11 @@ class MainWindow(QMainWindow):
         group.addButton(hb)
         sv.addWidget(hb)
         self.nav["home"] = hb
+        fb = NavButton("Find", "search", self.colors)
+        fb.clicked.connect(lambda _=False: self.show_page("find"))
+        group.addButton(fb)
+        sv.addWidget(fb)
+        self.nav["find"] = fb
         sb = NavButton("Stats", "stats", self.colors)
         sb.clicked.connect(lambda _=False: self.show_page("stats"))
         group.addButton(sb)
@@ -416,6 +423,9 @@ class MainWindow(QMainWindow):
         from stats_page import StatsPage
         self.stats_page = StatsPage(self)
         self.stack.addWidget(self.stats_page)  # index len(PAGES) + 3
+        from find_page import FindPage
+        self.find_page = FindPage(self)
+        self.stack.addWidget(self.find_page)  # index len(PAGES) + 4
         cv.addWidget(self.stack)
         from upscale_bar import UpscaleBar
         self.upscale_bar = UpscaleBar(self)   # 4K copies being made (hidden when none)
@@ -450,6 +460,8 @@ class MainWindow(QMainWindow):
         if hasattr(self, "stats_page"):
             self.stats_page.recolor()
             self.stats_page.refresh()
+        if hasattr(self, "find_page"):
+            self.find_page.recolor()
 
     def _build_actions(self):
         while self.action_bar.count():
@@ -525,6 +537,13 @@ class MainWindow(QMainWindow):
             self._build_actions()
             self.auto_page.refresh()
             self._update_header()
+            return
+        if key == "find":
+            self.stack.setCurrentIndex(len(PAGES) + 4)
+            self.page_title.setText("Find")
+            self._build_actions()
+            self._update_header()
+            self.find_page.opened()
             return
         if key == "stats":
             self.stack.setCurrentIndex(len(PAGES) + 3)

@@ -477,3 +477,10 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
 ## Git
 Branch `anime-suite` (repo created here). Remote: private GitHub repo `SinaiAvi/video-capture` (remote URL names the SinaiAvi account; this PC's Git has another saved account too). `.gitignore` keeps out personal data, ffmpeg,
 build/dist, test output. Author is set in the repo-local git config. No remote.
+
+## Added 2026-12-03
+- **Find** (`find.py`, `find_page.py`): movies / series by Hebrew or English name (Trakt + Wikidata) and where to watch:
+  this PC, Netflix in Israel (TMDB token, `tmdb_account.json`, encrypted), free legal sites; watchlist in `find.json`.
+  Torrent / pirate-site search was asked for and declined - don't add it.
+- VLC's handled positions are kept (`library.vlc_seen`): without them every start flipped finished movies back.
+- `awake.py`: screen on while playing; the fullscreen border that keeps menus above the OpenGL picture.
