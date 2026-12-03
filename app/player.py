@@ -374,6 +374,8 @@ class PlayerWindow(QWidget):
         self.player.durationChanged.connect(self._duration)
         self.player.positionChanged.connect(self._position)
         self.player.tracksChanged.connect(self._tracks)
+        import awake
+        self._awake = awake.ScreenAwake()      # the screen stays on while the video plays (not when paused)
         self.player.playbackStateChanged.connect(self._state)
         self.player.mediaStatusChanged.connect(self._media_status)
         self.player.errorOccurred.connect(lambda e, s: self._show_text(f"Cannot play this file: {s}"))
@@ -759,6 +761,7 @@ class PlayerWindow(QWidget):
         self.player.setPosition(max(0, min(self.player.duration(), self.player.position() + int(sec * 1000))))
 
     def _state(self, st):
+        self._awake.set(st == QMediaPlayer.PlayingState)
         self.play_btn.setIcon(theme.icon("pause" if st == QMediaPlayer.PlayingState else "play",
                                          self.colors["text"], 18))
 
@@ -1632,6 +1635,8 @@ class PlayerWindow(QWidget):
         self._overlay = True
         self._controls_style(True)
         self.showFullScreen()
+        self._fs_border(True)
+        QTimer.singleShot(100, lambda: self._fs_border(True))   # (after Windows has applied the fullscreen)
         QTimer.singleShot(300, self._match_hz)
         self._last_mouse = QCursor.pos()
         self._idle_since = time.monotonic()
@@ -1644,6 +1649,7 @@ class PlayerWindow(QWidget):
             return
         self._mouse_timer.stop()
         self._overlay = False
+        self._fs_border(False)
         self._hz_restore()
         self._set_cursor(True)
         self._controls_style(False)
@@ -1652,6 +1658,17 @@ class PlayerWindow(QWidget):
         if self.isFullScreen():
             self.showMaximized() if getattr(self, "_was_max", False) else self.showNormal()
         QTimer.singleShot(0, self._layout)
+
+    def _fs_border(self, on: bool):
+        """Menus / lists (settings, Sync, Audio, speed) opened behind the fullscreen picture: with the live
+        upscale (OpenGL) Windows hands it the whole screen. A 1-px border keeps them on top (Qt's own fix)."""
+        if on and not self._overlay:
+            return
+        try:
+            import awake
+            awake.fullscreen_border(int(self.winId()), on)
+        except Exception:   # noqa: BLE001 - never break fullscreen over this
+            pass
 
     def escape(self):
         if self.help.isVisible():
@@ -2302,6 +2319,7 @@ class PlayerWindow(QWidget):
             pass
 
     def closeEvent(self, ev):
+        self._awake.close()
         self._pip_timer.stop()
         self._cd_timer.stop()
         self._stats_timer.stop()
