@@ -486,3 +486,6 @@ build/dist, test output. Author is set in the repo-local git config. No remote.
 - `awake.py`: screen on while playing; the fullscreen border that keeps menus above the OpenGL picture.
 - **Clean space** (`clean_space.py`, `clean_dialog.py`, `/api/clean`; the app's CleanScreen): deletes watched videos with their
   4K copies + subtitles. Phones send ids of the app's own list, never paths; what's playing or upscaling stays.
+- **Torrents** (`torrents.py`, Find box, `/api/torrent`): a link is looked up first; only public-domain films in the Internet
+  Archive's curated collections and the Blender films (`OPEN`) pass. Keep that check - it's the condition the feature was built on.
+  aria2 is bundled from `app/tools/aria2` (git-ignored).

@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (QFrame, QHBoxLayout, QInputDialog, QLabel, QLineE
                                QVBoxLayout, QWidget)
 
 import find
+import torrents
 from show_page import Images, _Bus, _rounded, run
 
 POSTER = QSize(84, 126)
@@ -85,6 +86,9 @@ class Row(QFrame):
             tip = url if sure == "yes" else "Opens the page - not confirmed that it can be watched in Israel"
             self._button(text, lambda u=url: webbrowser.open(u), primary=sure == "yes", tip=tip, at=at)
             at += 1
+            if url.startswith("https://archive.org/details/"):
+                self._button("Download", lambda u=url: self.page.add_torrent(u), tip="Free to download (torrent)", at=at)
+                at += 1
         if not res:
             self.wait.setText("Couldn't check" if err else "Not on Netflix in Israel or the free sites now")
             self.wait.show()
@@ -122,7 +126,7 @@ class FindPage(QWidget):
         v.setSpacing(10)
         top = QHBoxLayout()
         self.box = QLineEdit()
-        self.box.setPlaceholderText("Movie or series, in Hebrew or English")
+        self.box.setPlaceholderText("Movie or series, in Hebrew or English - or paste a torrent link / magnet")
         self.box.setClearButtonEnabled(True)
         self.box.returnPressed.connect(self.search)
         top.addWidget(self.box, 1)
@@ -172,6 +176,9 @@ class FindPage(QWidget):
         text = self.box.text().strip()
         if not text:
             return
+        if torrents.is_link(text):
+            self.add_torrent(text)
+            return
         if not self.lib.trakt_client_id:
             self._show([], "Connect Trakt first (Library → Trakt): the titles come from there.")
             return
@@ -184,6 +191,17 @@ class FindPage(QWidget):
                 self._show(items or [], f"Search failed: {err}" if err else
                            " ".join(self.finder.notes) or ("" if items else "Nothing found with that name."))
         run(self.bus, lambda: self.finder.search(text), done)
+
+    def add_torrent(self, link: str):
+        """Checks that the title is free to share, then downloads it (torrents.py)."""
+        self.note.setText("Checking the link…")
+        self.note.show()
+
+        def done(src, err):
+            self.note.setText(str(err) if err else torrents.add(self.w.m, src) + " See Downloads.")
+            if not err and self.box.text().strip() == link:
+                self.box.clear()
+        run(self.bus, lambda: torrents.resolve(link), done)
 
     def show_watchlist(self):
         self._asked += 1

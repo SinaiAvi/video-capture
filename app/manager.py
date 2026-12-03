@@ -494,7 +494,10 @@ class Manager:
             busy = {Path(d.job["output"]).resolve() for d in self.active.values()}
             if Path(item["job"]["output"]).resolve() in busy:
                 continue  # same file already downloading (shared pieces folder) - wait for it
-            d = Download(item, item["job"], key_lookup=self.key_lookup)
+            kind = Download
+            if item["kind"] == "torrent":
+                from torrents import TorrentDownload as kind
+            d = kind(item, item["job"], key_lookup=self.key_lookup)
             self.active[item["id"]] = d
             item["job_state"] = "downloading"
             item["status"] = "Starting…"

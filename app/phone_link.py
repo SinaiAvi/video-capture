@@ -754,6 +754,14 @@ class _Handler(BaseHTTPRequestHandler):
             if self._ui(lambda: self.link.cleaned(res)) is None:
                 return
             return self._json(200, {"ok": True, **res})
+        if path == "/api/torrent" and isinstance(body, dict):    # a link from the phone / TV: the PC checks and downloads
+            import torrents
+            try:
+                src = torrents.resolve(str(body.get("link") or "")[:4000])
+            except Exception as e:   # noqa: BLE001 - refused, or the source doesn't answer
+                return self._json(400, {"ok": False, "error": str(e)[:300], "message": str(e)[:300]})
+            r = self._ui(lambda: {"ok": True, "message": torrents.add(self.link.w.m, src)})
+            return r is not None and self._json(200, r)
         if path == "/api/download" and isinstance(body, dict):
             r = self._ui(lambda: self.link.download(body))
             return r is not None and self._json(200 if r.get("ok") else 400, r)
