@@ -1635,8 +1635,7 @@ class PlayerWindow(QWidget):
         self._overlay = True
         self._controls_style(True)
         self.showFullScreen()
-        self._fs_border(True)
-        QTimer.singleShot(100, lambda: self._fs_border(True))   # (after Windows has applied the fullscreen)
+        QTimer.singleShot(400, lambda: self._fs_border(True))   # (sooner, a window just opened drops out of fullscreen)
         QTimer.singleShot(300, self._match_hz)
         self._last_mouse = QCursor.pos()
         self._idle_since = time.monotonic()
@@ -1662,7 +1661,7 @@ class PlayerWindow(QWidget):
     def _fs_border(self, on: bool):
         """Menus / lists (settings, Sync, Audio, speed) opened behind the fullscreen picture: with the live
         upscale (OpenGL) Windows hands it the whole screen. A 1-px border keeps them on top (Qt's own fix)."""
-        if on and not self._overlay:
+        if on and not (self._overlay and self.isFullScreen()):
             return
         try:
             import awake
