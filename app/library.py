@@ -106,6 +106,7 @@ class Library:
                 f["path"] = ppath(f["path"])
         self.local_progress: dict = d.get("local_progress", {})       # ppath -> {pos, dur, watched, updated, player}
         self.local_progress, self.resume = _merge_paths(self.local_progress, self.resume)
+        self.vlc_seen: dict | None = d.get("vlc_seen")   # VLC's recent files: {name: stop position} already handled
         self._scanning = False
         self.franchise: dict[str, dict] = d.get("franchise", {})       # AniList relation graph cache
         self._franchise_busy = False
@@ -137,7 +138,7 @@ class Library:
                 "trakt_tried": self.trakt_tried, "trakt_images": self.trakt_images, "netflix_done": self.netflix_done,
                 "netflix_review": self.netflix_review, "netflix_ids": self.netflix_ids, "air_times": self.air_times, "watch_log_filled": self.watch_log_filled,
                 "local_folders": self.local_folders,
-                "local_files": self.local_files, "local_progress": self.local_progress, "entries": {str(k): v for k, v in self.entries.items()},
+                "local_files": self.local_files, "local_progress": self.local_progress, "vlc_seen": self.vlc_seen, "entries": {str(k): v for k, v in self.entries.items()},
                 "last_sync": self.last_sync}
         tmp = self.file.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
@@ -1432,6 +1433,44 @@ class Library:
         if p.get("watched") and pos < (duration or 1) * 0.5:
             p["watched"] = False  # watching it again
         p.update(pos=pos, dur=duration, updated=time.time(), player=player)
+
+    def vlc_start(self, recent: dict) -> dict:
+        """What the player watcher starts from: VLC's stop positions handled before. Without them every app start
+        took VLC's whole recent list for new watching, and finished movies became "not watched" again. The first
+        time: nothing in the list is new, and the files that happened to are put right."""
+        if self.vlc_seen is None:
+            n = self._undo_vlc_replay(recent)
+            self.vlc_seen = {name: pos for name, (_, pos) in recent.items()}
+            self.save()
+            if n:
+                log.info("%d watched files were 'not watched' again because of VLC's old list: restored", n)
+        return dict(self.vlc_seen)
+
+    def vlc_handled(self, seen: dict):
+        if seen != self.vlc_seen:
+            self.vlc_seen = dict(seen)
+            self.save()                # together with the progress just noted
+
+    def _undo_vlc_replay(self, recent: dict) -> int:
+        """Only a file standing exactly at VLC's old spot AND in the watch log as watched on this PC / the phone
+        (a Netflix watch may be someone else's)."""
+        done = set()
+        for e in self.watch_log.events():
+            if e.get("source") != "Netflix":
+                done.add((str(e.get("title") or "").casefold(), e.get("s"), e.get("e")))
+        n = 0
+        for path, pos in recent.values():
+            path = ppath(path)
+            p = self.local_progress.get(path)
+            if not p or p.get("watched") or not pos or abs((p.get("pos") or 0) - pos) > 1:
+                continue
+            info = local_library.parse_release(Path(path).name)
+            key = ((info["series"], info["season"], info["episode"]) if info["series"] else (info["title"], None, None))
+            if (key[0].casefold(), key[1], key[2]) in done:
+                p["watched"] = True
+                self.resume.pop(path, None)
+                n += 1
+        return n
 
     def continue_watching(self) -> list[str]:
         """Files started but not finished, most recent first."""

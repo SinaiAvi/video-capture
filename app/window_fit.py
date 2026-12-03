@@ -75,6 +75,44 @@ def _frame_buttons(w: QWidget):
         pass
 
 
+_class_icon = {"file": "", "done": set()}
+
+
+def set_class_icon_file(path: str):
+    _class_icon["file"] = path
+
+
+def _set_class_icon(w: QWidget):
+    """Qt gives its window classes Windows' plain program symbol; the taskbar shows that one whenever the app is
+    too busy to answer "what's your icon?" (starting, a long job). The app's own symbol instead, once per class."""
+    if sys.platform != "win32" or not _class_icon["file"] or QGuiApplication.platformName() != "windows":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes as wt
+        u = ctypes.WinDLL("user32")               # (own copy: argtypes here don't touch other modules')
+        u.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+        u.GetDpiForWindow.argtypes = [wt.HWND]
+        u.LoadImageW.argtypes = [wt.HINSTANCE, wt.LPCWSTR, wt.UINT, ctypes.c_int, ctypes.c_int, wt.UINT]
+        u.LoadImageW.restype = wt.HANDLE
+        u.SetClassLongPtrW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_void_p]
+        u.SetClassLongPtrW.restype = ctypes.c_void_p
+        hwnd = int(w.winId())
+        name = ctypes.create_unicode_buffer(200)
+        u.GetClassNameW(hwnd, name, 200)
+        if not name.value or name.value in _class_icon["done"]:
+            return
+        dpi = u.GetDpiForWindow(hwnd) or 96
+        for index, metric in ((-14, 11), (-34, 49)):      # GCLP_HICON, GCLP_HICONSM <- SM_CXICON, SM_CXSMICON
+            size = u.GetSystemMetricsForDpi(metric, dpi)
+            icon = u.LoadImageW(None, _class_icon["file"], 1, size, size, 0x10)   # IMAGE_ICON, LR_LOADFROMFILE
+            if icon:
+                u.SetClassLongPtrW(hwnd, index, icon)
+                _class_icon["done"].add(name.value)
+    except Exception:  # noqa: BLE001 - only looks
+        pass
+
+
 def wants_fit(w: QWidget) -> bool:
     if not w.isWindow() or w.property("vc_fitted") or w.property("vc_no_fit"):
         return False
@@ -90,6 +128,8 @@ def wants_fit(w: QWidget) -> bool:
 
 class WindowFitter(QObject):
     def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.Show and isinstance(obj, QWidget) and obj.isWindow():
+            _set_class_icon(obj)
         if ev.type() == QEvent.Show and isinstance(obj, QWidget) and wants_fit(obj):
             obj.setProperty("vc_fitted", True)
             if not (obj.windowState() & (Qt.WindowFullScreen | Qt.WindowMaximized)):

@@ -189,13 +189,13 @@ class PlayerWatcher:
     WATCHED = 0.90
 
     def __init__(self, resolve, ffprobe: str | None, interval: float = 5.0, windows=player_windows,
-                 recent=vlc_recent, clock=time.monotonic):
+                 recent=vlc_recent, clock=time.monotonic, vlc_seen: dict | None = None):
         self.resolve = resolve            # file name -> full path (library index) or None
         self.ffprobe = ffprobe
         self.interval = interval
         self.windows, self.recent, self.clock = windows, recent, clock
         self.seen: dict[tuple, dict] = {}  # (exe, name) -> {first, last, open_seconds, reported}
-        self._last_vlc = {}
+        self._last_vlc = dict(vlc_seen or {})   # (kept between runs: Library.vlc_start / vlc_handled)
 
     def poll(self) -> list[dict]:
         now = self.clock()

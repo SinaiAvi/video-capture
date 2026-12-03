@@ -225,7 +225,10 @@ class MainWindow(QMainWindow):
         import scrobble
         self.scrobbler = scrobble.Scrobbler(self.lib, enabled=lambda: bool(setting(self.m.settings, "trakt_scrobble")))
         self.lib.scrobbler = self.scrobbler
-        self.tray = TrayIcon("Video Capture", self._tray_icon_file())
+        ico = self._tray_icon_file()
+        self.tray = TrayIcon("Video Capture", ico)
+        import window_fit
+        window_fit.set_class_icon_file(ico)   # (never Windows' plain program symbol in the taskbar)
         self._tray_menu_at = 0.0
         self._closing = False
         self._build()
@@ -258,9 +261,10 @@ class MainWindow(QMainWindow):
                                                       self.lib.trakt_signed_in and self.lib.trakt_refresh()))
         self._lib_sync_timer.start(10 * 60 * 1000)
         # follow VLC and other players (window titles + VLC's recent files), off the GUI thread
-        from local_library import PlayerWatcher
+        from local_library import PlayerWatcher, vlc_recent
         from downloader import find_tool
-        self.watcher = PlayerWatcher(lambda name: self.lib.resolve_name(name, self.m.items), find_tool("ffprobe"))
+        self.watcher = PlayerWatcher(lambda name: self.lib.resolve_name(name, self.m.items), find_tool("ffprobe"),
+                                     vlc_seen=self.lib.vlc_start(vlc_recent()))
         self._watch_busy = False
         self._watch_timer = QTimer(self)
         self._watch_timer.timeout.connect(self._watch_players)
@@ -916,6 +920,8 @@ class MainWindow(QMainWindow):
                     if msg:
                         self.status(msg)
                         self.notify("Anime Tracker", msg, False)
+            if err is None:
+                self.lib.vlc_handled(self.watcher._last_vlc)
         self.lib._run(self.watcher.poll, done)
 
     def library_changed(self):
@@ -1198,7 +1204,7 @@ class MainWindow(QMainWindow):
             from paths import DATA_DIR
             path = DATA_DIR / "cache" / "tray_icon.ico"
             path.parent.mkdir(parents=True, exist_ok=True)
-            if theme.app_pixmap(128).save(str(path), "ICO"):
+            if theme.save_app_ico(path):
                 return str(path)
         except Exception:  # noqa: BLE001
             log.exception("tray icon")

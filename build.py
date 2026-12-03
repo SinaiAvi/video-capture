@@ -14,14 +14,16 @@ sys.path.insert(0, str(APP))
 
 
 def make_icon(path: Path):
-    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    os.environ["QT_QPA_PLATFORM"] = "windows"   # (off-screen Qt has no icon font: the tile came out without its camera)
     from PySide6.QtGui import QImageWriter
     from PySide6.QtWidgets import QApplication
     app = QApplication.instance() or QApplication([])
     import theme
     if b"ico" not in [bytes(f) for f in QImageWriter.supportedImageFormats()]:
         raise SystemExit("Qt cannot write .ico files")
-    theme.app_pixmap(256).save(str(path), "ICO")
+    if theme.icon_font_family() == "Segoe UI Symbol":
+        raise SystemExit("the icon font isn't available - the app's icon would be an empty tile")
+    theme.save_app_ico(path)
     theme.app_pixmap(256).save(str(path.with_suffix(".png")), "PNG")
 
 

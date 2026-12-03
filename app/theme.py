@@ -73,6 +73,7 @@ def app_pixmap(size: int = 256) -> QPixmap:
     p.fillPath(path, grad)
     f = QFont(icon_font_family())
     f.setPixelSize(int(size * 0.52))
+    f.setStyleStrategy(QFont.NoSubpixelAntialias)   # (no colour fringes on the small icons)
     p.setFont(f)
     p.setPen(QColor("#ffffff"))
     p.drawText(QRectF(0, size * 0.02, size, size), Qt.AlignCenter, ICONS["video"])
@@ -80,11 +81,41 @@ def app_pixmap(size: int = 256) -> QPixmap:
     return pm
 
 
+ICON_SIZES = (16, 20, 24, 28, 32, 40, 48, 60, 64, 72, 96, 128, 256)   # 100 % ... 300 % screens
+
+
 def app_icon() -> QIcon:
     ic = QIcon()
-    for s in (16, 24, 32, 48, 64, 128, 256):
+    for s in ICON_SIZES:
         ic.addPixmap(app_pixmap(s))
     return ic
+
+
+def save_app_ico(path) -> bool:
+    """The app's symbol as one .ico with every size drawn on its own (Qt writes one size per file: those are joined).
+    Windows shrinking a single big picture - or stretching a 16 px one - looked blurry."""
+    import os
+    import struct
+    from PySide6.QtCore import QBuffer, QIODevice
+    heads, datas = [], []
+    for s in ICON_SIZES:
+        buf = QBuffer()
+        buf.open(QIODevice.WriteOnly)
+        if not app_pixmap(s).save(buf, "ICO"):
+            return False
+        b = bytes(buf.data())
+        heads.append(b[6:14])                     # width, height, colours, planes, bits
+        datas.append(b[struct.unpack_from("<I", b, 18)[0]:])
+    out = struct.pack("<HHH", 0, 1, len(heads))
+    at = 6 + 16 * len(heads)
+    for h, d in zip(heads, datas):
+        out += h + struct.pack("<II", len(d), at)
+        at += len(d)
+    tmp = str(path) + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(out + b"".join(datas))
+    os.replace(tmp, path)
+    return True
 
 
 # Small shapes for the stylesheet (checkmark, + / -, chevrons), drawn with lines - not from the icon

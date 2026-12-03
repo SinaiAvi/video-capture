@@ -24,6 +24,7 @@ WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
 
 WM_USER, WM_CLOSE, WM_DESTROY, WM_COMMAND = 0x0400, 0x0010, 0x0002, 0x0111
 WM_TRAY = WM_USER + 20
+WM_SETTINGCHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED = 0x001A, 0x007E, 0x02E0
 WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_RBUTTONUP = 0x0202, 0x0203, 0x0205
 NIN_BALLOONUSERCLICK = WM_USER + 5
 NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
@@ -82,11 +83,28 @@ def _setup_prototypes():
     user32.LoadImageW.argtypes = [wt.HINSTANCE, wt.LPCWSTR, wt.UINT, ctypes.c_int, ctypes.c_int, wt.UINT]
     user32.LoadImageW.restype = wt.HANDLE
     user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    user32.FindWindowW.argtypes = [wt.LPCWSTR, wt.LPCWSTR]
+    user32.FindWindowW.restype = wt.HWND
+    user32.GetDpiForWindow.argtypes = [wt.HWND]
+    user32.DestroyIcon.argtypes = [wt.HICON]
+    user32.RegisterWindowMessageW.argtypes = [wt.LPCWSTR]
     user32.SetMenuDefaultItem.argtypes = [wt.HMENU, wt.UINT, wt.UINT]
     shell32.Shell_NotifyIconW.argtypes = [wt.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
     shell32.Shell_NotifyIconW.restype = wt.BOOL
     kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
     kernel32.GetModuleHandleW.restype = wt.HMODULE
+
+
+def icon_size(metric: int = SM_CXSMICON) -> int:
+    """The icon size at the taskbar's own scale. GetSystemMetrics says the scale from when Windows was signed in to
+    (wrong after the scale or the main screen changes, e.g. to the TV)."""
+    try:
+        dpi = user32.GetDpiForWindow(user32.FindWindowW("Shell_TrayWnd", None))
+        if dpi:
+            return user32.GetSystemMetricsForDpi(metric, dpi)
+    except (AttributeError, OSError):      # before Windows 10 1607
+        pass
+    return user32.GetSystemMetrics(metric)
 
 
 def _menu_text(text: str) -> str:
@@ -122,8 +140,10 @@ class TrayIcon:
             user32.RegisterClassW(ctypes.byref(wc))
             self.hwnd = user32.CreateWindowExW(0, wc.lpszClassName, "Video Capture tray", 0, 0, 0, 0, 0,
                                                None, None, hinst, None)
-            self._icon = self._load_icon(user32.GetSystemMetrics(SM_CXSMICON) or 16)
-            self._big_icon = self._load_icon(user32.GetSystemMetrics(SM_CXICON) or 32) if self.icon_path else None
+            self._taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
+            self._size = icon_size() or 16
+            self._icon = self._load_icon(self._size)
+            self._big_icon = self._load_icon(icon_size(SM_CXICON) or 32) if self.icon_path else None
             if not self._icon:
                 self._icon = user32.LoadIconW(None, ctypes.c_void_p(IDI_APPLICATION))
             nid = self._nid(NIF_MESSAGE | NIF_ICON | NIF_TIP)
@@ -144,6 +164,15 @@ class TrayIcon:
             return None
         return user32.LoadImageW(None, self.icon_path, IMAGE_ICON, size, size, LR_LOADFROMFILE) or None
 
+    def _rescale(self):
+        """The taskbar's scale changed (another screen, another zoom): the icon in its new size."""
+        size = icon_size() or 16
+        new = self._load_icon(size) if size != self._size else None
+        if new:
+            old, self._icon, self._size = self._icon, new, size
+            shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(self._nid(NIF_ICON)))
+            user32.DestroyIcon(old)
+
     def _nid(self, flags: int) -> NOTIFYICONDATAW:
         nid = NOTIFYICONDATAW()
         nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
@@ -162,6 +191,13 @@ class TrayIcon:
             elif event == WM_RBUTTONUP:
                 self._menu()
             return 0
+        if msg in (WM_DISPLAYCHANGE, WM_SETTINGCHANGE, WM_DPICHANGED) and self.available:
+            self._rescale()
+        elif msg == getattr(self, "_taskbar_created", None) and self.available:   # Explorer started again
+            self._rescale()
+            nid = self._nid(NIF_MESSAGE | NIF_ICON | NIF_TIP)
+            nid.szTip = self.tooltip
+            shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
         if msg == WM_CLOSE:
             shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._nid(0)))
             user32.DestroyWindow(hwnd)

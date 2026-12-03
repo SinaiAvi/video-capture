@@ -13,7 +13,7 @@ TESTS = ["test_naming.py", "test_engine.py", "test_manager.py", "test_extension.
          "test_trakt_pc.py", "test_order.py", "test_browser.py", "test_netflix.py", "test_netflix_sync.py",
          "test_netflix_review.py", "test_intro_detect.py", "test_tray.py", "test_watch_log.py", "test_dups.py",
          "test_backup.py", "test_id_map.py", "test_where.py", "test_subs_time.py",
-         "test_awake.py"]
+         "test_awake.py", "test_vlc_replay.py"]
 if (here.parent / "dist" / "Video Capture" / "VideoCapture.exe").exists():
     TESTS.append("test_exe.py")  # the built program (after: python build.py)
 results = []

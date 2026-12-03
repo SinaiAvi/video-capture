@@ -103,10 +103,14 @@ app = QApplication.instance() or QApplication([])
 import theme  # noqa: E402
 import tray  # noqa: E402
 ico = WORK / "tray_icon.ico"
-check("the app symbol written as .ico", theme.app_pixmap(128).save(str(ico), "ICO") and ico.stat().st_size > 1000)
+check("the app symbol written as .ico, every size in it", theme.save_app_ico(ico)
+      and int.from_bytes(ico.read_bytes()[4:6], "little") == len(theme.ICON_SIZES))
 t = tray.TrayIcon("Video Capture test", str(ico))
 check("tray icon shown", t.available)
 check("... with the app's own symbol (not Windows' plain one)", bool(t._load_icon(32)) and bool(t._big_icon))
+t._size = 1
+t._rescale()
+check("the taskbar's scale changed: the icon follows", t._size == tray.icon_size() and bool(t._icon))
 t.set_menu(tray_menu.build(Obj()))
 check("menu data kept (a broken window gives the plain Open / Settings / Exit)", len(t.menu_data) >= 3)
 t.close()
