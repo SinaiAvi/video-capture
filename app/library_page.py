@@ -48,12 +48,13 @@ ACTIONS = [
                                          "window, about a minute). It also happens by itself every night."),
     ("dups", "Find duplicates…", "search", "Episodes / movies saved more than once on this PC (4K copies don't "
                                            "count) - the extra copies can go to the Recycle Bin"),
+    ("clean", "Clean space…", "delete", "Delete episodes and movies you watched, with their 4K copies"),
     ("add", "Add show…", "add", "Search AniList and add a show to your list"),
     ("page", "Show page", "info", "Banner, seasons & movies, episodes, cast and 4K wallpapers (Ctrl+I)"),
 ]
-VIEW_ACTIONS = {"anilist": {"next", "play", "minus", "plus", "set", "add", "page"},
-                "local": {"lplay", "lstart", "lwatched", "lunwatched", "lfolder", "lmatch", "dups"},
-                "trakt": {"lplay", "lstart", "lwatched", "lunwatched", "lfolder", "lmatch", "topen", "nsync", "dups"}}
+VIEW_ACTIONS = {"anilist": {"next", "play", "minus", "plus", "set", "clean", "add", "page"},
+                "local": {"lplay", "lstart", "lwatched", "lunwatched", "lfolder", "lmatch", "dups", "clean"},
+                "trakt": {"lplay", "lstart", "lwatched", "lunwatched", "lfolder", "lmatch", "topen", "nsync", "dups", "clean"}}
 BIG_GROUP = 4  # AniList groups with more rows than this start folded (except in Watching)
 
 
@@ -836,6 +837,10 @@ class LibraryPage(QWidget):
             return
         if key == "nsync":
             self.w.netflix_sync_now()
+            return
+        if key == "clean":
+            import clean_dialog
+            clean_dialog.open_clean(self.w)
             return
         if key == "dups":
             import dup_dialog

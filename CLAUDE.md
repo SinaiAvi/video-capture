@@ -484,3 +484,5 @@ build/dist, test output. Author is set in the repo-local git config. No remote.
   Torrent / pirate-site search was asked for and declined - don't add it.
 - VLC's handled positions are kept (`library.vlc_seen`): without them every start flipped finished movies back.
 - `awake.py`: screen on while playing; the fullscreen border that keeps menus above the OpenGL picture.
+- **Clean space** (`clean_space.py`, `clean_dialog.py`, `/api/clean`; the app's CleanScreen): deletes watched videos with their
+  4K copies + subtitles. Phones send ids of the app's own list, never paths; what's playing or upscaling stays.

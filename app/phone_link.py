@@ -9,6 +9,8 @@ forwarding). Off until switched on in Settings → Phone. Every request needs th
     GET  /api/downloaded            {"shows": {"<AniList id>": {"<episode>": {"size": bytes, "name": file,
                                      "copies": {"fast": bytes, ...} (4K copies, if any)}}}, "play4k": setting,
                                      "busy": [{"id", "ep", "state": "line"|"chrome"|"downloading", "progress"}]}
+    GET  /api/clean                 videos on the PC that can be deleted: {items, drives}
+    POST /api/clean                 {"ids": [...], "what": "all"|"copies", "forever": false} -> deletes those
     GET  /api/status                auto-download: paused, Chrome seen, in Chrome now, line, history
     POST /api/download              {"id": <AniList id>, "episodes": [3, 4]} or {"id": .., "season": true}
                                     -> into the auto-download line (best free server, no window)
@@ -537,6 +539,16 @@ class PhoneLink:
                 pass
         return {"ok": True}
 
+    def clean_list(self) -> list[dict]:
+        import clean_space
+        return clean_space.scan(self.w.lib, self.w.m.items, clean_space.in_use(self.w))
+
+    def cleaned(self, res: dict) -> bool:
+        import clean_space
+        clean_space.forget(self.w.lib)
+        self.w.status(f"Phone: deleted {res['deleted']} videos ({res['freed'] / 2**30:.1f} GB)")
+        return True
+
     def profiles(self) -> dict:
         nf = getattr(self.w, "netflix", None)
         names = sorted(nf.groups()) if nf is not None else []
@@ -645,6 +657,14 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/downloaded":
             r = self._ui(self.link.downloaded)
             return r is not None and self._json(200, r)
+        if path == "/api/clean":
+            xs = self._ui(self.link.clean_list)
+            if xs is None:
+                return
+            import clean_space
+            return self._json(200, {"drives": clean_space.drives(xs), "items": [
+                {k: x[k] for k in ("id", "show", "label", "watched", "size", "busy", "orphan")} |
+                {"at": int(x["at"]), "copies": sum(x["copies"].values())} for x in xs]})
         if path == "/api/profiles":    # the TV's "Who's watching?": the household (Netflix profiles, joined)
             r = self._ui(self.link.profiles)
             return r is not None and self._json(200, r)
@@ -721,6 +741,19 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/position" and isinstance(body, dict):
             r = self._ui(lambda: self.link.set_position(body))
             return r is not None and self._json(200 if r.get("ok") else 400, r)
+        if path == "/api/clean" and isinstance(body, dict):
+            ids, what = body.get("ids"), body.get("what") or "all"
+            if not isinstance(ids, list) or not ids or what not in ("all", "copies"):
+                return self._json(400, {"ok": False, "message": "nothing chosen"})
+            xs = self._ui(self.link.clean_list)
+            if xs is None:
+                return
+            import clean_space
+            ids = {str(i) for i in ids}       # only videos of the app's own list, never a path from outside
+            res = clean_space.delete([x for x in xs if x["id"] in ids], what, body.get("forever") is True)
+            if self._ui(lambda: self.link.cleaned(res)) is None:
+                return
+            return self._json(200, {"ok": True, **res})
         if path == "/api/download" and isinstance(body, dict):
             r = self._ui(lambda: self.link.download(body))
             return r is not None and self._json(200 if r.get("ok") else 400, r)
