@@ -12,6 +12,7 @@ import ctypes
 import hashlib
 import os
 import shutil
+import stat
 import sys
 import time
 from pathlib import Path
@@ -205,18 +206,23 @@ def fits_recycle_bin(path: str) -> bool:
 
 def _remove(path: str, forever: bool) -> str:
     """"" when gone, else why not."""
+    try:
+        if not os.access(path, os.W_OK):
+            os.chmod(path, stat.S_IWRITE)            # downloaded films are often read-only: Windows won't delete those
+    except OSError:
+        pass
     if forever:
         try:
             os.remove(path)
         except FileNotFoundError:
             return ""
-        except OSError:
-            return "in use"
+        except OSError as e:
+            return "open in another program" if getattr(e, "winerror", 0) == 32 else f"Windows refused: {e.strerror}"
         return ""
     if not fits_recycle_bin(path):
         return "doesn't fit in the Recycle Bin - choose Delete for good"
     import dup_scan
-    return "in use" if dup_scan.to_recycle_bin([path]) else ""
+    return "Windows couldn't move it - it may be open in another program" if dup_scan.to_recycle_bin([path]) else ""
 
 
 def delete(entries: list[dict], what: str = "all", forever: bool = False) -> dict:

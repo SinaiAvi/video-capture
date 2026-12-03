@@ -95,6 +95,14 @@ cs.forget(lib)
 check("gone from the list, still known as watched", len(lib.local_files) == 4 and lib.local_progress[ppath(eps[0])]["watched"])
 
 
+ro = make("Movies/Read.Only.2010.mkv", 10)
+os.chmod(ro, 0o444)
+check("a read-only film can be deleted too (downloaded ones often are)", cs._remove(ro, True) == "" and not os.path.exists(ro))
+held = make("Movies/Held.2010.mkv", 10)
+with open(held, "rb"):
+    check("really open elsewhere: says so", cs._remove(held, True) == "open in another program")
+os.remove(held)
+
 # ---------------------------------------------------------------- the window
 class M:
     settings, items = {"phone_link": False}, []
