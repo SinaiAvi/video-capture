@@ -554,6 +554,27 @@ class SettingsDialog(QDialog):
         lay.addLayout(trow)
         root.addWidget(card)
 
+        import display_hz
+        import upscale
+        card, lay = _card()
+        lay.addWidget(_label("4K copies", "sectionTitle"))
+        hrow = QHBoxLayout()
+        hrow.addWidget(_label("Make smooth copies for", "muted"))
+        self.smooth_hz = QComboBox()
+        self.smooth_hz.setMinimumWidth(240)
+        now = display_hz.saved_hz()
+        self.smooth_hz.addItem(f"This screen ({upscale.mult_hz(upscale.smooth_mult({}))} Hz)" if now >= 100 else
+                               "This screen", 0)
+        for hz in (120, 144):
+            self.smooth_hz.addItem(f"{hz} Hz", hz)
+        self.smooth_hz.setCurrentIndex(max(0, self.smooth_hz.findData(int(settings.get("smooth_hz") or 0))))
+        hrow.addWidget(self.smooth_hz)
+        hrow.addStretch()
+        lay.addLayout(hrow)
+        lay.addWidget(_label("The menus offer only this one. Copies you already have, or that are in the list, stay "
+                             "as they are.", "muted", True))
+        root.addWidget(card)
+
         import backup   # nightly export of the app's data (no sign-ins)
         from paths import DATA_DIR
         card, self._backup_save = backup.settings_card(self, settings, DATA_DIR)
@@ -735,6 +756,7 @@ class SettingsDialog(QDialog):
             organize=self.organize.isChecked(), minimize_to_tray=self.tray.isChecked(),
             notify=self.notify.isChecked(), theme="dark" if self.theme.currentIndex() == 0 else "light",
             auto_ahead=int(self.ahead.value()), auto_parallel=int(self.auto_par.value()),
+            smooth_hz=self.smooth_hz.currentData(),
             auto_subs=self.auto_subs.isChecked(), netflix_sync=self.nf_sync.isChecked(),
             netflix_hour=int(self.nf_hour.value()), chrome_on_demand=self.chrome_od.isChecked(),
             trakt_scrobble=self.tr_scrobble.isChecked(),

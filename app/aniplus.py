@@ -55,9 +55,11 @@ def parse_show(html: str, anime_id: int) -> dict:
     so the library also matches by name + season number (library.Library._resolve)."""
     d = page_data(html)
     episodes = {}
-    for m in re.finditer(r'\{"episode_id":(\d+),[^{}]*?"anime_id":(\d+)[^{}]*?"episodeNumber":(\d+)', d):
-        if int(m.group(2)) == anime_id:
-            episodes[int(m.group(3))] = f"{BASE}/episode/{m.group(1)}"
+    # an entry is one flat {...}; since mid-December 2026 without "anime_id" (the list is only this show's)
+    for entry in re.findall(r'\{"episode_id":\d+[^{}]*\}', d):
+        n, owner = _int(r'"episodeNumber":(\d+)', entry), _int(r'"anime_id":(\d+)', entry)
+        if n is not None and owner in (None, anime_id):
+            episodes[n] = f"{BASE}/episode/{_int(r'"episode_id":(\d+)', entry)}"
     seasons = {}
     for m in re.finditer(r'"animeId":(\d+),"seasonNumber":(\d+)', d):
         seasons[int(m.group(2))] = int(m.group(1))

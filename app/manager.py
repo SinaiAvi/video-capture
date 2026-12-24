@@ -23,6 +23,7 @@ from urllib.parse import urlparse
 
 import media_info
 import naming
+import nakama
 from capture_server import PORT, CaptureServer
 from fmt import fmt_duration, fmt_size
 from downloader import Download, DownloadError, estimate_size
@@ -484,6 +485,12 @@ class Manager:
                 return
             if item.get("job_state") != "queued" or item["id"] in self.active:
                 continue
+            if item["kind"] == "mega" and nakama.mega_wait():
+                text = f"Waiting for MEGA's free allowance - tries again at {nakama.mega_until_text()}"
+                if item.get("status") != text:
+                    item["status"] = text
+                    self._changed(item)
+                continue
             if not self._may_start(item):
                 text = (f"Waiting for schedule ({setting(self.settings, 'schedule_from')}–"
                         f"{setting(self.settings, 'schedule_to')})")
@@ -497,6 +504,8 @@ class Manager:
             kind = Download
             if item["kind"] == "torrent":
                 from torrents import TorrentDownload as kind
+            elif item["kind"] == "mega":
+                kind = nakama.MegaDownload
             d = kind(item, item["job"], key_lookup=self.key_lookup)
             self.active[item["id"]] = d
             item["job_state"] = "downloading"
@@ -521,6 +530,8 @@ class Manager:
             self._finished.put((item, "done", d.run()))
         except Stopped:
             self._finished.put((item, "paused", None))
+        except nakama.MegaLimit:
+            self._finished.put((item, "queued", None))   # stays in the line; _pump starts it when MEGA is back
         except (DownloadError, HttpError) as e:
             self._finished.put((item, "failed", str(e)))
         except Exception as e:  # never let a worker die silently
@@ -689,7 +700,9 @@ class Manager:
             it.setdefault("info", None)
             it.setdefault("hidden", None)
             if it.get("job_state") in ("queued", "downloading"):
-                it["job_state"] = "paused"  # app was closed mid-download; pieces are kept
+                # app was closed mid-download; pieces are kept. MEGA links don't expire (and may wait hours for
+                # the allowance): those just go on
+                it["job_state"] = "queued" if it.get("kind") == "mega" else "paused"
             if it.get("job_state") == "done" and not it.get("headers_scrubbed"):
                 it["headers"] = scrub_headers(it.get("headers", {}))
                 it["headers_scrubbed"] = True

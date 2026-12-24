@@ -309,6 +309,7 @@ class PlayerWindow(QWidget):
         self._countdown = 0
         self._countdown_cancelled = False
         self._overlay = False
+        self._window_geo = self.saveGeometry()
         self._last_mouse = QPoint(-1, -1)
         self._idle_since = time.monotonic()
         self._cursor_hidden = False
@@ -586,12 +587,9 @@ class PlayerWindow(QWidget):
         pic.addSeparator()
         pic.addAction("E = switch on / off").setEnabled(False)
         pic.addAction("Show upscaling stats (frames upscaled live)\tI", self.toggle_stats)
-        pic.addAction("Make a 4K copy of this episode - Fast (Anime4K)", lambda: self.make_4k("fast"))
-        pic.addAction("Make a 4K copy of this episode - Best (Real-ESRGAN)", lambda: self.make_4k("best"))
-        pic.addAction("Make a 4K 144 copy of this episode - smooth motion (RIFE + Anime4K)",
-                      lambda: self.make_4k("smooth"))
-        pic.addAction("Make a 4K 144 Best copy of this episode - smooth motion + Real-ESRGAN (slowest)",
-                      lambda: self.make_4k("smooth_best"))
+        self.make4k_menu = pic.addMenu("Make a 4K copy of this episode")
+        self.make4k_menu.addAction("…")
+        self.make4k_menu.aboutToShow.connect(self._fill_make4k)
         pic.addAction("Compare: live upscaling vs a 4K file...", self.open_upscale_info)
         self.gpu_action = pic.addAction("")
         self.gpu_action.setEnabled(False)
@@ -1619,10 +1617,22 @@ class PlayerWindow(QWidget):
     def toggle_fullscreen(self):
         if self._pip:
             self.exit_pip()
-        if self.isFullScreen() or self._overlay:
+        if self.is_full():
             self.exit_fullscreen()
         else:
             self.enter_fullscreen()
+
+    def is_full(self) -> bool:
+        return self._overlay or self.isFullScreen()
+
+    def _fill_screen(self):
+        """Full screen on Windows is awake.fill_screen (Qt's own lets the graphics driver take the screen over: black)."""
+        import awake
+        self._full_saved = None
+        if QApplication.platformName() == "windows":
+            self._full_saved = awake.fill_screen(int(self.winId()))
+        if self._full_saved is None:
+            self.showFullScreen()
 
     def enter_fullscreen(self):
         if self._overlay:
@@ -1631,11 +1641,11 @@ class PlayerWindow(QWidget):
             self.exit_pip()
         if not hasattr(self, "_was_max_given"):
             self._was_max = self.isMaximized()
+        self._window_geo = self.saveGeometry()      # (with the border Qt takes the full screen for the window's size)
         self.layout().removeWidget(self.controls)
         self._overlay = True
         self._controls_style(True)
-        self.showFullScreen()
-        QTimer.singleShot(400, lambda: self._fs_border(True))   # (sooner, a window just opened drops out of fullscreen)
+        self._fill_screen()
         QTimer.singleShot(300, self._match_hz)
         self._last_mouse = QCursor.pos()
         self._idle_since = time.monotonic()
@@ -1648,26 +1658,30 @@ class PlayerWindow(QWidget):
             return
         self._mouse_timer.stop()
         self._overlay = False
-        self._fs_border(False)
         self._hz_restore()
         self._set_cursor(True)
         self._controls_style(False)
         self.layout().addWidget(self.controls)
         self.controls.show()
-        if self.isFullScreen():
-            self.showMaximized() if getattr(self, "_was_max", False) else self.showNormal()
+        saved, self._full_saved = getattr(self, "_full_saved", None), None
+        was_max = getattr(self, "_was_max", False)
+        if saved:
+            import awake
+            awake.restore_window(int(self.winId()), saved)
+            if was_max and not self.isMaximized():
+                self.showMaximized()
+        elif self.isFullScreen():
+            self.showMaximized() if was_max else self.showNormal()
+        self.__dict__.pop("_was_max_given", None)
         QTimer.singleShot(0, self._layout)
 
-    def _fs_border(self, on: bool):
-        """Menus / lists (settings, Sync, Audio, speed) opened behind the fullscreen picture: with the live
-        upscale (OpenGL) Windows hands it the whole screen. A 1-px border keeps them on top (Qt's own fix)."""
-        if on and not (self._overlay and self.isFullScreen()):
-            return
-        try:
+    def _refill_screen(self):
+        """Qt built the window anew while it was full screen: it fills the screen again (and still knows its old place)."""
+        saved = getattr(self, "_full_saved", None)
+        if self._overlay and saved:
             import awake
-            awake.fullscreen_border(int(self.winId()), on)
-        except Exception:   # noqa: BLE001 - never break fullscreen over this
-            pass
+            awake.fill_screen(int(self.winId()))
+            self._full_saved = saved
 
     def escape(self):
         if self.help.isVisible():
@@ -1755,6 +1769,7 @@ class PlayerWindow(QWidget):
     def _set_on_top(self, on: bool):
         self.setWindowFlag(Qt.WindowStaysOnTopHint, on)
         self.show()
+        self._refill_screen()
         self.show_toast("Always on top" if on else "Not on top any more", ms=1500)
 
     def screenshot(self) -> Path | None:
@@ -1804,7 +1819,7 @@ class PlayerWindow(QWidget):
     def window_state(self) -> dict:
         """How this window is now, for the next episode's window: same place, full screen / maximized / mini
         player, the Anime4K level that runs well here."""
-        st = {"geometry": self.saveGeometry(), "fullscreen": self.isFullScreen() or self._overlay,
+        st = {"geometry": self._window_geo if self._overlay else self.saveGeometry(), "fullscreen": self.is_full(),
               "maximized": self.isMaximized() or bool(getattr(self, "_was_max", False)), "pip": self._pip,
               "on_top": self.top_action.isChecked()}
         if self._pip and self._pip_saved:      # the big window's place to go back to + the mini window's place
@@ -1855,9 +1870,10 @@ class PlayerWindow(QWidget):
     def enter_pip(self):
         if self._pip:
             return
-        if self.isFullScreen() or self._overlay:
+        geo = self._window_geo if self.is_full() else None
+        if self.is_full():
             self.exit_fullscreen()
-        self._pip_saved = (self.saveGeometry(), self.windowFlags(), self.isMaximized())
+        self._pip_saved = (geo or self.saveGeometry(), self.windowFlags(), self.isMaximized())
         self._pip = True
         self.controls.hide()
         self.help.hide()
@@ -1999,7 +2015,7 @@ class PlayerWindow(QWidget):
         w, h = s.size[0] * dpr, s.size[1] * dpr
         fw, fh = s.fw or src[0], s.fh or src[1]
         if fw and fh and w and h:
-            k = min(w / fw, h / fh)
+            k = sharpen.fit_scale(w, h, fw, fh)
             d["out"], d["scale"] = (int(fw * k), int(fh * k)), k
         d["total"] = (s.shown, s.received)
         if self._stats_samples:
@@ -2129,8 +2145,8 @@ class PlayerWindow(QWidget):
             return
         import display_hz
         d = self.hz_info()
-        if not d["pick"] or d["pick"] == d["hz"]:
-            return
+        if not d["pick"] or d["pick"] == d["hz"] or d["even"] and d["hz"] >= 100:
+            return      # (a 120 Hz screen already shows 24 fps evenly: it stays at the rate the user chose)
         dev = self._screen_dev()
         ok, why = display_hz.set_hz(dev, d["pick"], keep=False)
         if ok:
@@ -2162,13 +2178,22 @@ class PlayerWindow(QWidget):
             cpu = any(x in r.lower() for x in ("llvmpipe", "software", "gdi generic", "warp"))
             self.gpu_action.setText(f"Live picture drawn by: {r}" + ("  - the CPU (no GPU driver!)" if cpu else ""))
 
+    def _fill_make4k(self):
+        """The kinds of 4K copy this episode doesn't have yet."""
+        import upscale
+        m, have = self.make4k_menu, upscale.copies(str(self.src))
+        m.clear()
+        for e in upscale.ENGINES:
+            if e not in have:
+                m.addAction(upscale.full_name(e, self.settings), lambda k=e: self.make_4k(k))
+        if m.isEmpty():
+            m.addAction("It has them all").setEnabled(False)
+
     def make_4k(self, engine: str):
         import upscale
-        if engine in upscale.SMOOTH and not upscale.rife_exe():
-            self.show_toast("RIFE is missing (tools\\rife).", ms=4000)
-            return
-        if engine in ("fast", "smooth") and not upscale.placebo_ffmpeg():
-            self.show_toast("A Fast 4K copy needs the full ffmpeg: winget install Gyan.FFmpeg", ms=5000)
+        why = upscale.missing(engine)
+        if why:
+            self.show_toast(why, ms=5000)
             return
         if self.src.parent.name == "4K":
             self.show_toast("This is a 4K copy already.", ms=2500)
@@ -2179,9 +2204,7 @@ class PlayerWindow(QWidget):
         upscale.jobs(self.settings, self.save_settings).add(str(self.src), engine,
                                                              self.settings.get("player_anime4k") or "balanced",
                                                              mult=upscale.smooth_mult(self.settings))
-        name = {"fast": "Fast", "best": "Best", "smooth": "4K 144, smooth",
-                "smooth_best": "4K 144 Best, smooth"}.get(engine, engine)
-        self.show_toast(f"4K copy ({name}) in the list - progress at the bottom of "
+        self.show_toast(f"{upscale.full_name(engine, self.settings)} is in the list - progress at the bottom of "
                         "the main window. It goes on in the background while you watch.", ms=5000)
 
     def open_upscale_info(self):
@@ -2203,6 +2226,7 @@ class PlayerWindow(QWidget):
 
     def _set_viewport(self, vp: QWidget):
         self.view.setViewport(vp)
+        self._refill_screen()     # the first OpenGL picture makes Qt build the window anew, as a normal one
         vp.installEventFilter(self)
         vp.setMouseTracking(True)
         if self._cursor_hidden:

@@ -3,7 +3,7 @@
 
   ScreenAwake().set(True)   screen + PC stay on;  set(False) / close() = Windows' own timers again.
 
-Also: fullscreen_border(hwnd) - menus and lists behind a fullscreen OpenGL window (Windows hands the
+Also: fill_screen(hwnd) - menus and lists behind a fullscreen OpenGL window (Windows hands the
 screen straight to it); the 1-px border Qt recommends (QWindowsWindowFunctions::setHasBorderInFullScreen)
 keeps the normal desktop composition, so popups show on top."""
 import ctypes
@@ -65,22 +65,58 @@ class ScreenAwake:
         self._h = None
 
 
-GWL_STYLE, WS_BORDER = -16, 0x00800000
-SWP_FLAGS = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020     # NOSIZE|NOMOVE|NOZORDER|NOACTIVATE|FRAMECHANGED
+GWL_STYLE, WS_BORDER, WS_POPUP = -16, 0x00800000, 0x80000000
+FRAME = 0x00C00000 | 0x00040000 | 0x00080000 | 0x00020000 | 0x00010000 | 0x01000000
+#       caption      resize edge  menu         minimize     maximize     maximized now
+SWP_FRAME = 0x0004 | 0x0010 | 0x0020 | 0x0100              # NOZORDER|NOACTIVATE|FRAMECHANGED|NOCOPYBITS
 
 
-def fullscreen_border(hwnd: int, on: bool = True) -> bool:
-    if sys.platform != "win32" or not hwnd:
-        return False
-    u = ctypes.windll.user32
-    get = getattr(u, "GetWindowLongPtrW", u.GetWindowLongW)
-    put = getattr(u, "SetWindowLongPtrW", u.SetWindowLongW)
-    get.restype = put.restype = ctypes.c_ssize_t
-    get.argtypes = [wintypes.HWND, ctypes.c_int]
-    put.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
-    style = get(hwnd, GWL_STYLE)
-    new = (style | WS_BORDER) if on else (style & ~WS_BORDER)
-    if new != style:
-        put(hwnd, GWL_STYLE, new)
-        u.SetWindowPos(wintypes.HWND(hwnd), None, 0, 0, 0, 0, SWP_FLAGS)
-    return True
+class _Placement(ctypes.Structure):
+    _fields_ = [("length", wintypes.UINT), ("flags", wintypes.UINT), ("showCmd", wintypes.UINT),
+                ("min", wintypes.POINT), ("max", wintypes.POINT), ("normal", wintypes.RECT)]
+
+
+class _Monitor(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("area", wintypes.RECT), ("work", wintypes.RECT), ("flags", wintypes.DWORD)]
+
+
+def _user32():
+    u = ctypes.WinDLL("user32")          # (own copy: other modules set other argtypes on ctypes.windll)
+    u.GetWindowLongPtrW.restype = u.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+    u.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+    u.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+    u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND] + [ctypes.c_int] * 4 + [wintypes.UINT]
+    u.MonitorFromWindow.restype = wintypes.HMONITOR
+    u.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+    u.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
+    u.GetWindowPlacement.argtypes = u.SetWindowPlacement.argtypes = [wintypes.HWND, ctypes.c_void_p]
+    return u
+
+
+def fill_screen(hwnd: int) -> tuple | None:
+    """The window covers its whole screen, with only a 1-px border. Returns what restore_window needs.
+
+    Not Qt's showFullScreen: a live-upscaled (OpenGL) window that covers the screen WITHOUT a border is taken over by
+    the graphics driver (menus behind the picture, a black screen / "no signal" when that starts or ends). Here the
+    border is there in the same step, and never goes while the window is that big."""
+    u = _user32()
+    h = wintypes.HWND(hwnd)
+    place, mon = _Placement(), _Monitor()
+    place.length, mon.cbSize = ctypes.sizeof(place), ctypes.sizeof(mon)
+    if not u.GetWindowPlacement(h, ctypes.byref(place)) or \
+            not u.GetMonitorInfoW(u.MonitorFromWindow(h, 2), ctypes.byref(mon)):
+        return None
+    style = u.GetWindowLongPtrW(h, GWL_STYLE) & 0xFFFFFFFF
+    u.SetWindowLongPtrW(h, GWL_STYLE, ctypes.c_int32((style & ~FRAME) | WS_POPUP | WS_BORDER).value)
+    a = mon.area
+    u.SetWindowPos(h, None, a.left, a.top, a.right - a.left, a.bottom - a.top, SWP_FRAME)
+    return style, place
+
+
+def restore_window(hwnd: int, saved: tuple):
+    """Back to the window it was (size, place, maximized), in one step."""
+    u = _user32()
+    h, (style, place) = wintypes.HWND(hwnd), saved
+    u.SetWindowLongPtrW(h, GWL_STYLE, ctypes.c_int32(style & ~0x01000000).value)    # (SetWindowPlacement maximizes it)
+    u.SetWindowPlacement(h, ctypes.byref(place))
+    u.SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAME | 0x0001 | 0x0002)

@@ -23,6 +23,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 import aniplus
+import nakama
 import franchise
 import naming
 import titles_he
@@ -77,6 +78,7 @@ class Library:
             self.aniplus.setdefault(str(sh["anime_id"]), {**sh, "media_id": int(mid)})
         self.ui: dict = d.get("ui", {})                                 # Library page state (folds, columns)
         self._learning: set = set()
+        self._learn_waiting: dict = {}   # url -> done callbacks of asks made while it was being read
         # Trakt (TV & movies that aren't anime)
         self.trakt_client_id = trakt_client_id
         self.trakt_factory = trakt_factory
@@ -498,7 +500,12 @@ class Library:
             return
         if m_ep and not done and self._read_recently(url):
             return  # show already read, just not linked to AniList yet (relinked after each sync)
-        if url in self._learning and not done:
+        if url in self._learning:
+            # being read already: wait for that read. (Each ask used to read the page again: 40 episodes of
+            # One Piece asked at once = 40 reads of a 1,180-episode page, each saved + redrawn: the app froze and
+            # Windows closed it - 2026-12-06)
+            if done:
+                self._learn_waiting.setdefault(url, []).append(done)
             return
         self._learning.add(url)
 
@@ -519,18 +526,21 @@ class Library:
 
         def finished(result, err):
             self._learning.discard(url)
+            waiting = [d for d in [done] + self._learn_waiting.pop(url, []) if d]
             if err:
                 log.warning("aniplus page %s not read: %s", url, err)
-                if done:
-                    done(None)
-                return
-            info, shows = result
-            for sh in shows:
-                self._store_show(sh)
-            self.save()
-            self.listener.library_changed()
-            if done:
-                done(info)
+                info = None
+            else:
+                info, shows = result
+                for sh in shows:
+                    self._store_show(sh)
+                self.save()
+                self.listener.library_changed()
+            for d in waiting:
+                try:
+                    d(info)
+                except Exception:  # noqa: BLE001 - one asker failing must not stop the others
+                    log.exception("after reading %s", url)
         self._run(work, finished)
 
     def _read_recently(self, url: str) -> bool:
@@ -554,8 +564,13 @@ class Library:
             for n in rec["episodes"]:
                 if n not in old["episodes"] and n not in rec["seen"]:
                     rec["seen"][n] = time.time()
-        if old.get("media_id") and not rec["anilist_id"]:
+        if old.get("media_id") and rec["anilist_id"] in (None, 0, old["media_id"]):
             rec["media_id"] = old["media_id"]  # keep an earlier link
+        if old.get("episodes") and not rec["episodes"]:
+            # aniplus changed its pages (2026-12) and every read came back without episodes: never lose known links
+            log.warning("aniplus show %s: no episodes on its page any more - keeping the %d known", sh["anime_id"],
+                        len(old["episodes"]))
+            rec["episodes"] = old["episodes"]
         self.aniplus[str(sh["anime_id"])] = rec
         self._link(rec)
 
@@ -1511,7 +1526,11 @@ class Library:
 
     def watch_link(self, media_id: int, episode: int, done, _retry: bool = True):
         """done(url, message): the exact aniplus page for an episode. Re-reads the show page when the
-        episode isn't known yet (new weekly episode). Unknown shows open the aniplus search."""
+        episode isn't known yet (new weekly episode). Unknown shows open the aniplus search.
+        One Piece: onepiece-nakama.com's page, worked out from the number (no page read)."""
+        if nakama.handles(media_id):
+            done(nakama.page_url(episode), "")
+            return
         sh = self.shows.get(str(media_id))
         if not sh and self.relink_shows():
             self.save()
@@ -1668,7 +1687,10 @@ class Library:
 
     def episode_url(self, media_id: int, episode: int) -> str:
         """The aniplus page for an episode: known exactly, worked out from a nearby known episode
-        (aniplus numbers a season's episodes one after another), or an aniplus search."""
+        (aniplus numbers a season's episodes one after another), or an aniplus search.
+        One Piece: its page on onepiece-nakama.com (where it is downloaded from, not aniplus)."""
+        if nakama.handles(media_id):
+            return nakama.page_url(episode)
         for key in self.keys_for(media_id):
             eps = {int(k): v for k, v in self.urls.get(key, {}).items()}
             if episode in eps:
@@ -1690,6 +1712,9 @@ class Library:
                 continue
             m = aniplus.EPISODE_URL.match(it.get("pageUrl") or "")
             known = self.episode_ids.get(m.group(1)) if m else None
+            op = nakama.episode_of(it.get("pageUrl"))
+            if op:
+                known = [nakama.ANILIST_ID, op]   # One Piece from onepiece-nakama.com: exact too
             if known:
                 mid, ep = int(known[0]), int(known[1])
             else:

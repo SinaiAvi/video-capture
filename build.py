@@ -11,6 +11,10 @@ ROOT = Path(__file__).parent
 APP, BUILD, DIST = ROOT / "app", ROOT / "build", ROOT / "dist"
 TARGET = DIST / "Video Capture"
 sys.path.insert(0, str(APP))
+# Installed on this PC for other things; onnxruntime / numpy only mention them, but PyInstaller would pack them
+# (PyTorch with CUDA: gigabytes, and a build of many minutes - 2026-12-24)
+NOT_OURS = ("torch", "torchvision", "torchaudio", "functorch", "sympy", "networkx", "lxml", "jinja2", "fsspec",
+            "setuptools", "pkg_resources")
 
 
 def make_icon(path: Path):
@@ -45,7 +49,8 @@ def main():
                     "--name", "VideoCapture", "--icon", str(icon),
                     "--distpath", str(DIST), "--workpath", str(BUILD / "work"), "--specpath", str(BUILD),
                     "--paths", str(APP), "--exclude-module", "tkinter", "--exclude-module", "unittest",
-                    "--exclude-module", "pydoc", str(APP / "main.py")], check=True)
+                    "--exclude-module", "pydoc", *[x for m in NOT_OURS for x in ("--exclude-module", m)],
+                    str(APP / "main.py")], check=True)
     shutil.rmtree(TARGET, ignore_errors=True)
     (DIST / "VideoCapture").rename(TARGET)
     # software-OpenGL fallback (20 MB): the player's GPU picture modes need the real driver anyway

@@ -84,6 +84,20 @@ GL_LINEAR, GL_CLAMP_TO_EDGE = 0x2601, 0x812F
 GL_MIN_FILTER, GL_MAG_FILTER, GL_WRAP_S, GL_WRAP_T = 0x2801, 0x2800, 0x2802, 0x2803
 
 
+
+def fit_scale(w: float, h: float, iw: float, ih: float) -> float:
+    """How much the video is scaled to fit a w x h area. When the area is just a few pixels short of a whole number
+    times the video (full screen keeps a 1-px window border: 3838x2158 for 1920x1080 on a 4K screen), it is that
+    whole number (x2: 3840x2160, every pixel exact) and the outermost pixel row is cut, not the whole picture
+    shrunk and softened."""
+    if not (w and h and iw and ih):
+        return 1.0
+    fit = min(w / iw, h / ih)
+    n = round(fit)
+    if n >= 1 and 0 <= n - fit < n * 0.004:
+        return float(n)
+    return max(w / iw, h / ih) if max(w / iw, h / ih) - fit < fit * 0.004 else fit
+
 class SharpenItem(QGraphicsObject):
     """Draws the current video frame, scaled to fit (letterboxed) and sharpened (or Anime4K), with OpenGL."""
 
@@ -274,7 +288,7 @@ class SharpenItem(QGraphicsObject):
             if not self.src:
                 return
             iw, ih = self.fw, self.fh
-            scale = min(w / iw, h / ih)
+            scale = fit_scale(w, h, iw, ih)
             tw, th = iw * scale, ih * scale
             x, y = (w - tw) / 2, (h - th) / 2
             # viewport in device pixels, GL's origin is bottom-left

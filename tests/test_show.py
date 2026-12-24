@@ -115,7 +115,7 @@ check("Auto 4K button on the banner", win.a4k_btn.isVisibleTo(win) and win.a4k_b
       win.a4k_btn.text())
 win.set_auto_4k(11, "smooth")
 check("Auto 4K on: saved for this show, shown on the button", M.settings.get("auto_4k") == {"11": "smooth"}
-      and "4K 144" in win.a4k_btn.text(), (M.settings, win.a4k_btn.text()))
+      and "4K 1" in win.a4k_btn.text() and "Auto" in win.a4k_btn.text(), (M.settings, win.a4k_btn.text()))
 win.set_auto_4k(11, "")
 check("Auto 4K off", M.settings.get("auto_4k") == {} and win.a4k_btn.text() == "✨ Auto 4K")
 win.open(13)

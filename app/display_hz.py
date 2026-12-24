@@ -19,6 +19,7 @@ import sys
 from ctypes import wintypes
 
 ENUM_CURRENT_SETTINGS = -1
+ENUM_REGISTRY_SETTINGS = -2
 DM_DISPLAYFREQUENCY = 0x00400000
 CDS_UPDATEREGISTRY = 0x00000001
 DISP_CHANGE_SUCCESSFUL = 0
@@ -78,6 +79,12 @@ def current(dev: str | None) -> dict:
     if dm is None:
         return {}
     return {"w": dm.dmPelsWidth, "h": dm.dmPelsHeight, "hz": dm.dmDisplayFrequency, "bpp": dm.dmBitsPerPel}
+
+
+def saved_hz(dev: str | None = None) -> int:
+    """The rate saved in Windows (a switch for one video doesn't change it); 0 = unknown."""
+    dm = _mode(dev, ENUM_REGISTRY_SETTINGS)
+    return int(dm.dmDisplayFrequency) if dm else 0
 
 
 def rates(dev: str | None) -> list[int]:

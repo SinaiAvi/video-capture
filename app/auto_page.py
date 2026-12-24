@@ -333,14 +333,15 @@ class AutoPage(QWidget):
 
     def _add_page(self):
         url, ok = QInputDialog.getText(self, "Add an episode page", "aniplus episode address "
-                                       "(https://aniplus.co/episode/…):")
+                                       "(https://aniplus.co/episode/…), or One Piece's on onepiece-nakama.com:")
         url = (url or "").strip()
         if ok and url:
-            if "aniplus.co/episode/" not in url:
-                self.w.status("That isn't an aniplus episode address.")
+            import nakama
+            if "aniplus.co/episode/" not in url and not nakama.episode_of(url):
+                self.w.status("That isn't an aniplus or onepiece-nakama.com episode address.")
                 return
             msg = self.w.auto.try_now(url.split("?")[0])
-            self.w.status(msg or "Added - Chrome will try it shortly.")
+            self.w.status(msg or "Added - it starts shortly.")
             self.refresh()
 
     def _add_show(self):

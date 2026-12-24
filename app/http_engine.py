@@ -37,6 +37,20 @@ class HttpError(Exception):
         self.status = status
 
 
+def replace_busy(src, dst, secs: float = 30):
+    """os.replace, waiting while another program (virus scanner, indexer, a player) holds one of the files for a
+    moment: a finished 570 MB episode was reported as failed because of that (2026-12-20)."""
+    end = time.monotonic() + secs
+    while True:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if time.monotonic() >= end:
+                raise
+            time.sleep(0.5)
+
+
 class Stopped(Exception):
     """Raised inside workers when the user pressed Stop."""
 
@@ -329,7 +343,7 @@ def run_tasks(tasks: list[Task], http: Http, progress: Progress, stop: threading
                         raise HttpError("server sent an empty piece")
                     if t.expected_size is not None and got != t.expected_size:
                         raise HttpError(f"invalid data: expected {t.expected_size} bytes, got {got}", 403)
-                    os.replace(tmp, t.path)
+                    replace_busy(tmp, t.path)
                 with progress.lock:
                     progress.done_parts += 1
                 if on_task_done:
@@ -342,7 +356,8 @@ def run_tasks(tasks: list[Task], http: Http, progress: Progress, stop: threading
                     limiter.throttle()
                     log.warning("server busy -> connections limited to %d", limiter.limit)
                 # 401/403/404: allow a few retries (some servers refuse bursts), then stop
-                expired = e.status in EXPIRED_CODES and attempt >= 4
+                expired = (e.status in EXPIRED_CODES and attempt >= 4) or \
+                    (e.status == 509 and attempt >= 2)   # a used-up transfer allowance: hours, not seconds
                 if attempt >= MAX_ATTEMPTS or expired:
                     msg = f"{t.name or t.url}: {e}"
                     if e.status in EXPIRED_CODES:

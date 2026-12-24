@@ -38,6 +38,7 @@ import time
 from PySide6.QtCore import QTimer
 
 import jobs
+import nakama
 import servers
 from anilist import title_of
 from config import in_schedule
@@ -68,6 +69,7 @@ class AutoDownloader:
         # page -> {label, mid, ep, n (rounds failed), next (time)}
         self.retry: dict[str, dict] = dict(st.get("auto_retry") or {})
         self._saved_line = None
+        self._dl_fails: dict[str, int] = {}    # One Piece page -> downloads failed in a row
         self._has_dl_eps: dict[tuple, float] = {}   # (show, episode) found downloading when its page was looked up
         self._tick_waiting = False
         self.history: list[dict] = []          # last results, newest first (Auto-download page)
@@ -139,6 +141,9 @@ class AutoDownloader:
         """From the manager: a download ended (done / failed / paused)."""
         if outcome == "done":
             self.auto_4k(item)
+        if nakama.episode_of(item.get("pageUrl")):
+            self._nakama_finished(item, outcome, payload)
+            return
         if "aniplus.co" not in (item.get("pageUrl") or ""):
             return
         if outcome == "done":
@@ -147,6 +152,23 @@ class AutoDownloader:
             m = REFUSED.search(str(payload or ""))
             if m:
                 self.refused(f"download refused ({m.group(0)})")
+
+    def _nakama_finished(self, item: dict, outcome: str, payload):
+        """A One Piece download that failed is tried again in an hour, then later and later (from its pieces).
+        (MEGA's used-up allowance is no failure: that download just waits in the list.)"""
+        url, n = item["pageUrl"], nakama.episode_of(item["pageUrl"])
+        if outcome == "done":
+            self._dl_fails.pop(url, None)
+        elif outcome == "failed":
+            k = self._dl_fails[url] = self._dl_fails.get(url, 0) + 1
+            label = f"One Piece episode {n}"
+            why = str(payload or "download failed")
+            if k <= len(self.RETRY_AFTER):
+                wait = self.RETRY_AFTER[k - 1]
+                self.retry[url] = {"label": label, "mid": nakama.ANILIST_ID, "ep": n, "n": k, "queued": False,
+                                   "next": time.time() + wait}
+                why += f" - will try again in {wait // 3600} h"
+            self._note_fail(nakama.ANILIST_ID, n, why, label)
 
     def auto_4k(self, item: dict):
         """A finished episode of a show with "Auto 4K" on: its 4K copy goes into the list (made in the background)."""
@@ -159,9 +181,10 @@ class AutoDownloader:
             engine = (s.get("auto_4k") or {}).get(str(got[0])) if got else None
             if not engine:
                 return
+            import upscale
             import upscale_menu
             if upscale_menu.queue(s, self.w.m.save_settings, [path], engine):
-                self._record(Path(path).name, f"4K copy ({upscale_menu.NAMES.get(engine, engine)}) in the list", True)
+                self._record(Path(path).name, f"{upscale.full_name(engine, s)} copy in the list", True)
                 bar = getattr(self.w, "upscale_bar", None)
                 if bar is not None:
                     bar.refresh()
@@ -223,7 +246,8 @@ class AutoDownloader:
 
     def downloads(self) -> list[dict]:
         """aniplus downloads not finished yet (started by auto-download or by hand): for the Auto page."""
-        return [it for it in self.w.m.items if "aniplus.co" in (it.get("pageUrl") or "")
+        return [it for it in self.w.m.items
+                if ("aniplus.co" in (it.get("pageUrl") or "") or nakama.episode_of(it.get("pageUrl")))
                 and it.get("job_state") in ("queued", "downloading", "paused", "failed")]
 
     def cancel_download(self, item: dict):
@@ -251,6 +275,8 @@ class AutoDownloader:
             m.remove([item], delete_pieces=True)
 
     def _episode_of(self, url):
+        if nakama.episode_of(url):
+            return nakama.ANILIST_ID, nakama.episode_of(url)
         mm = re.search(r"/episode/(\d+)", url or "")
         known = self.lib.episode_ids.get(mm.group(1)) if mm else None
         return (int(known[0]), int(known[1])) if known else None
@@ -509,7 +535,9 @@ class AutoDownloader:
             self._resolving -= 1
             self._resolving_eps.discard((mid, ep))
             if "/episode/" not in (url or ""):
-                self._note_fail(mid, ep, "no exact aniplus page yet (open the show on aniplus once)")
+                have = sorted(int(n) for n in (self.lib.shows.get(str(mid)) or {}).get("episodes") or {})
+                self._note_fail(mid, ep, f"not on aniplus (it has episodes {have[0]}-{have[-1]} of this season)"
+                                if have else "no exact aniplus page yet (open the show on aniplus once)")
             elif self._has_download(url):
                 # (candidates() only knew the page once its link was looked up: an episode whose download
                 # had just started was offered to the browser a second time - 2026-12-02, Re:Zero S4E02).
@@ -556,6 +584,8 @@ class AutoDownloader:
             return False
         if st == "downloading" or it.get("id") in (getattr(self.w.m, "active", None) or {}):
             return True
+        if nakama.episode_of(it.get("pageUrl")):
+            return True   # its link doesn't expire (it may wait hours for MEGA's allowance)
         return time.time() - (it.get("time") or 0) / 1000 < STALE
 
     def _has_download(self, url: str) -> bool:
@@ -589,12 +619,56 @@ class AutoDownloader:
         job = {"id": uuid.uuid4().hex[:12], "mid": mid, "ep": ep, "url": url,   # unique, even in the same ms
                "start": time.time(), "label": label or url, "visible": visible}
         self.jobs[job["id"]] = job
+        if nakama.episode_of(url):    # One Piece: straight from onepiece-nakama.com's servers, no browser
+            self._start_nakama(job)
+            return job
         self.last_offer = time.time()
         if self.w.m.server:
             self.w.m.server.offer_auto({"id": job["id"], "url": url, "visible": visible})
         log.info("auto-download: offered %s (%s), %d in the browser", job["label"], url, len(self.jobs))
         self.w.status(f"Auto-download: opening {job['label']} in the browser…")
         return job
+
+    def _start_nakama(self, job: dict):
+        n = nakama.episode_of(job["url"])
+        job["mid"], job["ep"] = job["mid"] or nakama.ANILIST_ID, job["ep"] or n
+        if job["label"].startswith(("http", "this episode")):
+            job["label"] = f"One Piece episode {n}"
+        log.info("auto-download: %s from onepiece-nakama.com", job["label"])
+        self.w.status(f"Auto-download: {job['label']} - looking at onepiece-nakama.com's servers…")
+
+        def work():
+            try:
+                return nakama.pick(n)
+            except Exception as e:  # noqa: BLE001
+                return e
+
+        def chosen(res):
+            if job["id"] not in self.jobs:
+                return
+            if isinstance(res, Exception):
+                self._fail(job, str(res) if isinstance(res, (nakama.NotOut, nakama.DownloadError))
+                           else f"onepiece-nakama.com not reachable ({res})")
+                return
+            server, direct, tried = res
+            item = nakama.add(self.w.m, n, server, direct, start_now=job.get("manual") is not None)
+            if item is None:
+                log.info("auto-download: %s - already downloading", job["label"])
+                self._finish(job)
+                return
+            size = f"{direct['size'] / 1048576:,.0f} MB" if direct.get("size") else ""
+            label = " · ".join(x for x in (server["label"], nakama.quality_of(direct.get("name")), size) if x)
+            self.last_result = f"Auto-download started: {job['label']} ({label})"
+            log.info("auto-download: %s -> %s%s", self.last_result, item["job"]["output"],
+                     f" (not used: {'; '.join(tried)})" if tried else "")
+            self.w.status(self.last_result)
+            self.w.notify("Auto-download", f"{job['label']} is downloading ({label})", False)
+            self._record(job["label"], f"downloading · {label}", True)
+            self.retry.pop(job["url"], None)
+            self._finish(job)
+
+        threading.Thread(target=lambda: self.bus.call.emit(chosen, work()), daemon=True,
+                         name="nakama-pick").start()
 
     def owns(self, item: dict) -> bool:
         """Captures of a page being auto-downloaded (or one you just stopped): no download window for them."""
@@ -703,7 +777,8 @@ class AutoDownloader:
             return
         if any(k in why for k in ("no free server", "decryption key", "none of the captured")):
             self.refused(why)   # (after the small-window retry: a real "no")
-        if job.get("manual") is not None and job["manual"] < 2:   # from the line: back to its end
+        quick = not nakama.episode_of(job["url"])   # (its servers: asking again within seconds only annoys them)
+        if quick and job.get("manual") is not None and job["manual"] < 2:   # from the line: back to its end
             self.waiting.append((job["url"], job["label"], job.get("visible", False), job["manual"] + 1))
             why += " - will try again at the end of the line"
         elif job.get("manual") is not None:   # its last try in the line: again later (hours), not dropped

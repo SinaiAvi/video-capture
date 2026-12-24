@@ -58,7 +58,7 @@ def _orphans(paths: list[str]) -> list[str]:
             except OSError:
                 pass
     out = []
-    tags = tuple(f" [{t}]" for t in upscale.ENGINE_TAG.values())
+    tags = tuple(f" [{t}]" for t in upscale.ALL_TAGS)
     for f in folders:
         try:
             for e in os.scandir(os.path.join(f, "4K")):
@@ -103,7 +103,7 @@ def scan(lib, items: list, busy: set = frozenset()) -> list[dict]:
             continue
         name, stem = Path(path).name, _key(path)
         if orphan:                                   # ...\4K\Show S01E01 [4K Anime4K].mkv -> ...\Show S01E01
-            tag = next(t for t in upscale.ENGINE_TAG.values() if Path(path).stem.endswith(f" [{t}]"))
+            tag = next(t for t in upscale.ALL_TAGS if Path(path).stem.endswith(f" [{t}]"))
             name = Path(path).stem[:-len(f" [{tag}]")] + Path(path).suffix
             stem = _key(Path(path).parent.parent / name)
         p = lib.local_progress.get(ppath(path)) or stems.get(os.path.splitext(stem)[0]) or {}

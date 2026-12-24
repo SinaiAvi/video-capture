@@ -15,7 +15,7 @@ The copy goes to "<episode folder>/4K/<name> [4K Anime4K].mkv" (or [4K Real-ESRG
 second copy of the episode), with all audio / subtitle / font streams of the original and its sidecar
 subtitle files. Jobs are kept in <data>/upscale_jobs.json; one runs at a time, in a background thread.
 
-  smooth  "4K 144": smooth motion + Anime4K in one file, for a 144 Hz (or 120 Hz) screen. RIFE (rife-v4.6,
+  smooth  "4K 120" / "4K 144": smooth motion + Anime4K in one file, for a screen of that rate (smooth_hz). RIFE (rife-v4.6,
         rife-ncnn-vulkan, MIT, app/tools/rife) makes the in-between frames at the video's own size, then
         Anime4K (libplacebo) makes it 4K, then the GPU encoder. Anime is drawn "on twos / threes" (here 55-65 %
         of the frames are new pictures), so repeated frames are dropped first (mpdecimate) and the motion is
@@ -30,6 +30,7 @@ from __future__ import annotations
 import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -49,10 +50,11 @@ CHUNK_S = 5.0          # Real-ESRGAN piece length (5 s at 24 fps = 120 frames, ~
 JOBS_FILE = "upscale_jobs.json"
 SUB_EXT = (".srt", ".ass", ".ssa", ".vtt")
 VIDEO_EXT = (".mkv", ".mp4", ".avi", ".webm", ".m4v", ".mov", ".ts", ".wmv")
-ENGINES = {"fast": "Fast 4K file (Anime4K)", "best": "Best 4K file (Real-ESRGAN)",
-           "smooth": "4K 144 file (smooth motion + Anime4K)",
-           "smooth_best": "4K 144 Best file (smooth motion + Real-ESRGAN)"}
-ENGINE_TAG = {"fast": "4K Anime4K", "best": "4K Real-ESRGAN", "smooth": "4K 144", "smooth_best": "4K 144 Best"}
+ENGINES = {"fast": "Anime4K", "best": "Real-ESRGAN", "smooth": "smooth motion + Anime4K",
+           "smooth_best": "smooth motion + Real-ESRGAN"}
+TAGS = {"fast": ("4K Anime4K",), "best": ("4K Real-ESRGAN",), "smooth": ("4K 120", "4K 144"),   # in the file names
+        "smooth_best": ("4K 120 Best", "4K 144 Best")}
+ALL_TAGS = tuple(t for ts in TAGS.values() for t in ts)
 SMOOTH = ("smooth", "smooth_best")      # the 144 / 120 fps engines (RIFE in-between frames)
 # speeds (source frames a second) measured on the development laptop (Intel Arc 140T, BASE_GPU below); on other
 # graphics chips scaled by gpu_factor(); replaced by real job speeds once a job ran on this PC's chip.
@@ -121,8 +123,37 @@ def rife_exe() -> str | None:
 
 
 def smooth_mult(settings: dict | None = None) -> int:
-    """Frames per source frame for 4K 144 files: 6 (24 -> 144 fps) or 5 (24 -> 120 fps), setting smooth_hz."""
-    return 5 if int((settings or {}).get("smooth_hz") or 144) == 120 else 6
+    """Frames per source frame for smooth copies: 6 (24 -> 144 fps) or 5 (24 -> 120 fps): setting smooth_hz, else
+    the rate the main screen is set to in Windows."""
+    import display_hz
+    return 5 if int((settings or {}).get("smooth_hz") or display_hz.saved_hz()) in (119, 120) else 6
+
+
+def mult_hz(mult) -> int:
+    """The screen a smooth copy is made for: 120 (5 frames per source frame) or 144 (6)."""
+    return 120 if int(mult or 6) == 5 else 144
+
+
+def short_name(engine: str, hz: int = 0) -> str:
+    """What a kind of copy is called, the same everywhere: 4K Fast, 4K Best, 4K 120, 4K 120 Best."""
+    return {"fast": "4K Fast", "best": "4K Best", "smooth": f"4K {hz}", "smooth_best": f"4K {hz} Best"}.get(engine, engine)
+
+
+def full_name(engine: str, settings: dict | None = None, hz: int = 0) -> str:
+    """4K 120 Best (smooth motion + Real-ESRGAN); hz = an existing copy's, else as new ones are made."""
+    hz = hz or (mult_hz(smooth_mult(settings)) if engine in SMOOTH else 0)
+    return f"{short_name(engine, hz)} ({ENGINES.get(engine, engine)})"
+
+
+def missing(engine: str) -> str:
+    """Why this kind of copy can't be made here ("" = it can)."""
+    if engine in SMOOTH and not rife_exe():
+        return "RIFE is missing (tools\\rife)."
+    if engine in ("best", "smooth_best") and not esrgan_exe():
+        return "Real-ESRGAN is missing (tools\\realesrgan)."
+    if engine in ("fast", "smooth") and not placebo_ffmpeg():
+        return "Needs the full ffmpeg: winget install Gyan.FFmpeg"
+    return ""
 
 
 def esrgan_exe() -> str | None:
@@ -244,14 +275,25 @@ def out_size(w: int, h: int) -> tuple[int, int]:
     return int(round(w * TARGET_H / h / 2)) * 2, TARGET_H
 
 
-def out_path(src: str, engine: str = "fast") -> Path:
-    p = Path(src)
-    return p.parent / "4K" / f"{p.stem} [{ENGINE_TAG.get(engine, ENGINE_TAG['best'])}].mkv"
+def out_path(src: str, engine: str = "fast", mult: int = 6) -> Path:
+    p, tags = Path(src), TAGS.get(engine, TAGS["best"])
+    return p.parent / "4K" / f"{p.stem} [{tags[-1] if mult_hz(mult) == 144 else tags[0]}].mkv"
+
+
+def copy_hz(path) -> int:
+    """120 / 144 for a smooth copy (by its name), else 0."""
+    m = re.search(r" \[4K (120|144)( Best)?\]$", Path(path).stem)
+    return int(m.group(1)) if m else 0
 
 
 def copies(src: str) -> dict[str, Path]:
     """The 4K copies that exist of this episode: {engine: path}."""
-    return {e: out_path(src, e) for e in ENGINES if out_path(src, e).exists()}
+    out = {}
+    for e in ENGINES:
+        f = next((p for p in (out_path(src, e, m) for m in (5, 6)) if p.exists()), None)
+        if f:
+            out[e] = f
+    return out
 
 
 def pick_copy(src: str, hz: float = 0, skip: tuple = ()) -> Path | None:
@@ -268,7 +310,7 @@ def original_of(path: str) -> Path | None:
     if p.parent.name != "4K":
         return None
     stem = p.stem
-    tag = next((t for t in ENGINE_TAG.values() if stem.endswith(f" [{t}]")), None)
+    tag = next((t for t in ALL_TAGS if stem.endswith(f" [{t}]")), None)
     if not tag:
         return None
     stem = stem[:-len(f" [{tag}]")]
@@ -302,6 +344,20 @@ def speeds_for(settings: dict | None) -> dict:
     return sp
 
 
+def as_144(engine: str, mult) -> float:
+    """Speeds of smooth copies are kept as for 144 Hz ones (6 frames made per source frame); 120 is 5/6 of the work."""
+    return int(mult or 6) / 6 if engine in SMOOTH else 1.0
+
+
+def _speed_now(engine: str, near: int) -> float | None:
+    """The speed of a copy of that kind being made right now."""
+    for j in (_jobs.jobs if _jobs is not None else []):
+        if j["engine"] == engine and j["status"] == "running" and j.get("fps") and \
+                (720 if j.get("h", 1080) <= 800 else 1080) == near:
+            return j["fps"] * as_144(engine, j.get("mult"))
+    return None
+
+
 def estimate(engine: str, height: int, duration: float, speeds: dict | None = None,
              settings: dict | None = None) -> dict:
     """{fps, seconds, mb, measured, basis} for a video of that height and length. With [settings]: real job speeds
@@ -310,7 +366,7 @@ def estimate(engine: str, height: int, duration: float, speeds: dict | None = No
     key = f"{engine}_{near}"
     if settings is not None:
         speeds = speeds_for(settings)
-    fps = (speeds or {}).get(key)
+    fps = (speeds or {}).get(key) or (_speed_now(engine, near) if settings is not None else None)
     measured = fps is not None
     basis = "measured on this PC"
     if not measured:
@@ -323,6 +379,8 @@ def estimate(engine: str, height: int, duration: float, speeds: dict | None = No
                      ("" if known else " (unknown chip - rough)") + " - exact after the first job")
         else:
             basis = "estimate"
+    if settings is not None:
+        fps /= as_144(engine, smooth_mult(settings))
     frames = duration * 23.976
     mb = SMOOTH_MB_PER_MIN if engine in SMOOTH else MB_PER_MIN
     return {"fps": fps, "seconds": frames / fps if fps else 0, "mb": duration / 60 * mb, "measured": measured,
@@ -370,6 +428,28 @@ class Jobs(QObject):
         for j in self.jobs:
             if j["status"] == "running":       # the app was closed while it ran: go on from where it was
                 j["status"] = "queued"
+            if j["engine"] in SMOOTH and j["status"] != "cancelled":
+                self._right_name(j)
+
+    @staticmethod
+    def _right_name(j: Job):
+        """Copies made for 120 Hz were named 144 until 2026-12-04: the job's file (and its subtitles) get the right name."""
+        old, new = Path(j["out"]), out_path(j["src"], j["engine"], j.get("mult") or 6)
+        if old == new:
+            return
+        if j["status"] == "done" and old.exists():
+            if new.exists():
+                return
+            try:
+                os.rename(old, new)
+            except OSError:                        # playing right now: next time
+                return
+            for f in old.parent.glob(glob.escape(old.stem) + ".*"):
+                try:
+                    os.rename(f, f.with_name(new.stem + f.name[len(old.stem):]))
+                except OSError:
+                    pass
+        j["out"] = str(new)
 
     # ------------------------------------------------------------------ list
     def save(self):
@@ -384,7 +464,7 @@ class Jobs(QObject):
             for j in self.jobs:
                 if j["src"] == src and j["engine"] == engine and j["status"] in ("queued", "running", "paused"):
                     return j
-            j = Job(id=uuid.uuid4().hex[:10], src=src, out=str(out_path(src, engine)), engine=engine, level=level,
+            j = Job(id=uuid.uuid4().hex[:10], src=src, out=str(out_path(src, engine, mult)), engine=engine, level=level,
                     status="queued", done=0, total=0, fps=0.0, error="", added=time.time(), finished=0)
             if engine in SMOOTH:
                 j["mult"] = mult
@@ -530,7 +610,7 @@ class Jobs(QObject):
             g = chosen_gpu(self.settings)
             if g and self.settings.get("upscale_speed_gpu") not in (None, g["name"]):
                 sp = {}                             # another graphics chip now: its own speeds
-            sp[f"{j['engine']}_{near}"] = round(j["fps"], 2)
+            sp[f"{j['engine']}_{near}"] = round(j["fps"] * as_144(j["engine"], j.get("mult")), 2)
             self.settings["upscale_speed"] = sp
             if g:
                 self.settings["upscale_speed_gpu"] = g["name"]

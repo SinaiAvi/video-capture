@@ -344,6 +344,9 @@ class PhoneLink:
         return {"app": "video-capture", "api": 1, "name": socket.gethostname()}
 
     def _episode_of(self, url: str):
+        import nakama
+        if nakama.episode_of(url):
+            return nakama.ANILIST_ID, nakama.episode_of(url)
         m = re.search(r"/episode/(\d+)", url or "")
         known = (self.w.lib.episode_ids.get(m.group(1)) or self._pages.get(m.group(1))) if m else None
         return (int(known[0]), int(known[1])) if known else (None, None)
@@ -450,7 +453,8 @@ class PhoneLink:
                                         "aniplus once)", False)
                     return
                 m = re.search(r"/episode/(\d+)", url)
-                self._pages[m.group(1)] = (mid, entry[2])
+                if m:   # (One Piece's onepiece-nakama.com pages say their episode themselves)
+                    self._pages[m.group(1)] = (mid, entry[2])
                 auto.try_now(url, label)
             lib.watch_link(mid, ep, got)
         parts = []

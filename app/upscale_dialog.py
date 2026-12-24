@@ -28,7 +28,7 @@ CARDS = [
     {"key": "live", "title": "Live in the player", "sub": "Anime4K, while you watch",
      "picture": "Very good: firm, clean lines, less blur. Same as the fast file.",
      "works": "Only in this app's player (on this PC).",
-     "watching": "Uses the graphics card for every frame ({live_ms}).",
+     "watching": "Uses the graphics card for every frame.",
      "later": "Switch it on / off or change the level any time (E).", "button": "Use in the player"},
     {"key": "fast", "title": "4K file · Fast", "sub": "Anime4K, made once",
      "picture": "The same as live Anime4K, fixed at 4K.",
@@ -40,18 +40,18 @@ CARDS = [
      "works": "Any player: TV, phone, VLC, other PCs.",
      "watching": "Nothing extra - it's a normal 4K video.",
      "later": "Fixed. Can be paused, goes on after closing the app.", "button": "Make 4K file"},
-    {"key": "smooth", "title": "4K 144 file · Smooth", "sub": "RIFE in-between frames + Anime4K, made once",
-     "picture": "Anime4K 4K, and motion as smooth as a 144 Hz (or 120 Hz) screen can show. Fast moves can "
+    {"key": "smooth", "title": "4K {hz} file · Smooth", "sub": "RIFE in-between frames + Anime4K, made once",
+     "picture": "Anime4K 4K, and motion as smooth as a {hz} Hz screen can show. Fast moves can "
                 "warp a little.",
-     "works": "A 144 Hz / 120 Hz screen; any player that keeps up with 4K at 144 fps.",
-     "watching": "Nothing extra to calculate - but 6x the frames of a normal video.",
-     "later": "Fixed. Can be paused, goes on after closing the app.", "button": "Make 4K 144 file"},
-    {"key": "smooth_best", "title": "4K 144 file · Best", "sub": "RIFE in-between frames + Real-ESRGAN, made once",
-     "picture": "The Best (Real-ESRGAN) picture with 144 Hz (or 120 Hz) motion. Fast moves can warp a little.",
-     "works": "A 144 Hz / 120 Hz screen; any player that keeps up with 4K at 144 fps.",
-     "watching": "Nothing extra to calculate - but 6x the frames of a normal video.",
+     "works": "A {hz} Hz screen; any player that keeps up with 4K at {hz} fps.",
+     "watching": "Nothing extra to calculate - but {mult}x the frames of a normal video.",
+     "later": "Fixed. Can be paused, goes on after closing the app.", "button": "Make 4K {hz} file"},
+    {"key": "smooth_best", "title": "4K {hz} file · Best", "sub": "RIFE in-between frames + Real-ESRGAN, made once",
+     "picture": "The Best (Real-ESRGAN) picture with {hz} Hz motion. Fast moves can warp a little.",
+     "works": "A {hz} Hz screen; any player that keeps up with 4K at {hz} fps.",
+     "watching": "Nothing extra to calculate - but {mult}x the frames of a normal video.",
      "later": "Fixed. The slowest to make: meant for a big graphics card. Can be paused.",
-     "button": "Make 4K 144 Best file"},
+     "button": "Make 4K {hz} Best file"},
 ]
 ROWS = [("Picture", "picture"), ("Wait before watching", "wait"), ("Disk space", "disk"), ("Works in", "works"),
         ("While watching", "watching"), ("Later", "later")]
@@ -115,7 +115,7 @@ class UpscaleDialog(QDialog):
             root.addWidget(_label("This video is 4K already - there is nothing to gain here.", "muted"))
 
         # ------------------------------------------------------------ the three options
-        grid = QGridLayout()              # live + the 4K files on top, the 144 fps files below
+        grid = QGridLayout()              # live + the 4K files on top, the smooth files below
         grid.setSpacing(12)
         self.buttons: dict[str, QPushButton] = {}
         for i, card in enumerate(CARDS):
@@ -146,7 +146,7 @@ class UpscaleDialog(QDialog):
         gl.addStretch(1)
         root.addLayout(gl)
         root.addWidget(_label("Times are for this PC and get exact after its first 4K file. A 4K file only adds detail on a screen or TV bigger than "
-                              "the video - on this laptop's screen live Anime4K looks the same.", "muted"))
+                              "the video - on a smaller one live Anime4K looks the same.", "muted"))
 
         # ------------------------------------------------------------ see the difference
         prev = QFrame()
@@ -231,16 +231,14 @@ class UpscaleDialog(QDialog):
     def _values(self, key: str) -> dict:
         h, dur = self.info["h"] or 1080, self.info["duration"] or 1440
         if key == "live":
-            # measured full screen on this PC (Arc 140T, 2880x1800), Balanced: 720p ~5 ms, 1080p ~19 ms of 41
-            ms = {720: "about 5 ms of the 41 ms a frame has", 1080: "about 19 ms of the 41 ms a frame has; "
-                  "High quality is too heavy for 1080p here and steps down by itself"}[720 if h <= 800 else 1080]
-            return {"wait": "None - starts at once.", "disk": "None.", "live_ms": ms}
+            return {"wait": "None - starts at once.", "disk": "None."}
         est = upscale.estimate(key, h, dur, settings=self.settings)
+        mult = upscale.smooth_mult(self.settings)
         fr = f"{est['fps']:.1f}" if est["fps"] >= 1 else f"{est['fps']:.2f}"
         wait = f"About {upscale.nice_time(est['seconds'])} for this episode ({fr} frames/s, {est['basis']})."
         if key in ("best", "smooth", "smooth_best"):
             wait += " The PC must stay on."
-        return {"wait": wait, "disk": f"About {round(est['mb'])} MB for this episode (4K HEVC).", "live_ms": ""}
+        return {"wait": wait, "disk": f"About {round(est['mb'])} MB for this episode (4K HEVC).", "hz": upscale.mult_hz(mult), "mult": mult}
 
     def _card(self, card: dict) -> QFrame:
         f = QFrame()
@@ -248,9 +246,9 @@ class UpscaleDialog(QDialog):
         lay = QVBoxLayout(f)
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(8)
-        lay.addWidget(_label(card["title"], "sectionTitle"))
-        lay.addWidget(_label(card["sub"], "muted"))
         vals = self._values(card["key"])
+        lay.addWidget(_label(card["title"].format(**vals), "sectionTitle"))
+        lay.addWidget(_label(card["sub"], "muted"))
         g = QGridLayout()
         g.setVerticalSpacing(8)
         g.setHorizontalSpacing(10)
@@ -273,26 +271,15 @@ class UpscaleDialog(QDialog):
             btn_row.addWidget(self.level)
             if self.info["h"] > 1100:
                 why = "For videos up to 1080p."
-        elif card["key"] == "fast":
-            if not upscale.placebo_ffmpeg():
-                why = "Needs the full ffmpeg: winget install Gyan.FFmpeg"
-        elif card["key"] == "smooth":
-            if not upscale.placebo_ffmpeg():
-                why = "Needs the full ffmpeg: winget install Gyan.FFmpeg"
-            elif not upscale.rife_exe():
-                why = "RIFE is missing (tools\\rife)."
-        elif card["key"] == "smooth_best":
-            if not upscale.rife_exe():
-                why = "RIFE is missing (tools\\rife)."
-            elif not upscale.esrgan_exe():
-                why = "Real-ESRGAN is missing (tools\\realesrgan)."
-        elif not upscale.esrgan_exe():
-            why = "Real-ESRGAN is missing (tools\\realesrgan)."
+        else:
+            why = upscale.missing(card["key"])
+            if not why and self.src and card["key"] in upscale.copies(self.src):
+                why = "This episode has one already."
         if not why and card["key"] != "live" and self.info["h"] >= 2000:
             why = "The video is 4K already."
         if not why and card["key"] != "live" and not self.info["h"]:
             why = "Open it from an episode to make a 4K file."
-        b = QPushButton(card["button"])
+        b = QPushButton(card["button"].format(**vals))
         b.setObjectName("primary")
         b.clicked.connect(lambda _=False, k=card["key"]: self.choose(k))
         b.setEnabled(not why)
@@ -492,7 +479,9 @@ class JobsWindow(QDialog):
         w = QWidget()
         lay = QGridLayout(w)
         lay.setContentsMargins(0, 6, 0, 6)
-        name = _label("‎" + f"{Path(j['src']).stem}  ·  {upscale.ENGINES[j['engine']]}")   # left, even Hebrew
+        name = _label("‎" + f"{Path(j['src']).stem}  ·  " +
+                      upscale.full_name(j["engine"], hz=upscale.mult_hz(j.get("mult")) if j["engine"] in upscale.SMOOTH
+                                        else 0))   # left, even Hebrew
         name.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         bar = QProgressBar()
         bar.setRange(0, 1000)

@@ -42,9 +42,41 @@ kept, cuts = upscale.smooth_marks("[showinfo@dup @ 0000020] n:   2 pts:     17 p
                                   "[metadata@cut @ 0000021] lavfi.scene_score=0.640000\n"
                                   "[Parsed_null_1 @ 1] n: 4 pts: 3")
 check("frames pass read (new pictures, cuts)", kept == {17} and cuts == {9}, (kept, cuts))
-check("120 Hz setting = 5 frames each, else 6", upscale.smooth_mult({"smooth_hz": 120}) == 5
-      and upscale.smooth_mult({}) == 6)
-check("file name", upscale.out_path(r"C:\x\Show S01E01.mkv", "smooth").name == "Show S01E01 [4K 144].mkv")
+import display_hz  # noqa: E402
+_saved = display_hz.saved_hz
+check("120 Hz setting = 5 frames each, 144 = 6", upscale.smooth_mult({"smooth_hz": 120}) == 5
+      and upscale.smooth_mult({"smooth_hz": 144}) == 6)
+_got = []
+for _hz in (120, 119, 144, 60, 0):
+    display_hz.saved_hz = lambda dev=None, hz=_hz: hz
+    _got.append(upscale.smooth_mult({}))
+check("no setting: as the screen is set in Windows", _got == [5, 5, 6, 6, 6], str(_got))
+display_hz.saved_hz = _saved
+check("file name", upscale.out_path(r"C:\x\Show S01E01.mkv", "smooth").name == "Show S01E01 [4K 144].mkv"
+      and upscale.out_path(r"C:\x\Show S01E01.mkv", "smooth_best", 5).name == "Show S01E01 [4K 120 Best].mkv")
+check("one name everywhere, with the real rate", upscale.full_name("smooth_best", {"smooth_hz": 120})
+      == "4K 120 Best (smooth motion + Real-ESRGAN)" and upscale.short_name("smooth", 144) == "4K 144"
+      and upscale.copy_hz("a/4K/Show S01E01 [4K 120 Best].mkv") == 120 and upscale.copy_hz("Show [4K Anime4K].mkv") == 0)
+(D / "old").mkdir(parents=True, exist_ok=True)
+(D / "old" / upscale.JOBS_FILE).write_text(__import__("json").dumps([
+    {"id": "a", "src": r"C:\x\Show S01E02.mkv", "out": r"C:\x\4K\Show S01E02 [4K 144 Best].mkv",
+     "engine": "smooth_best", "mult": 5, "status": "running"}]), encoding="utf-8")
+_j = upscale.Jobs(data_dir=D / "old", settings={}).jobs[0]
+check("a 120 copy started before this: its file gets the right name",
+      _j["out"].endswith("Show S01E02 [4K 120 Best].mkv") and _j["status"] == "queued", _j["out"])
+_f = D / "old" / "4K"
+_f.mkdir()
+for _x in (".mkv", ".he.srt"):
+    (_f / f"Show S01E03 [4K 144 Best]{_x}").write_bytes(b"x")
+(D / "old" / upscale.JOBS_FILE).write_text(__import__("json").dumps([
+    {"id": "b", "src": str(D / "old" / "Show S01E03.mkv"), "out": str(_f / "Show S01E03 [4K 144 Best].mkv"),
+     "engine": "smooth_best", "mult": 5, "status": "done"}]), encoding="utf-8")
+_j = upscale.Jobs(data_dir=D / "old", settings={}).jobs[0]
+check("... a finished one is renamed, with its subtitles", sorted(p.name for p in _f.iterdir())
+      == ["Show S01E03 [4K 120 Best].he.srt", "Show S01E03 [4K 120 Best].mkv"] and "4K 120" in _j["out"], _j["out"])
+_t = [upscale.estimate("smooth", 1080, 1440, settings={"smooth_hz": h, "upscale_speed": {"smooth_1080": 1.0}})["seconds"]
+      for h in (120, 144)]
+check("120 takes 5/6 of the time of 144", abs(_t[0] / _t[1] - 5 / 6) < 0.001, _t)
 
 # ---------------------------------------------------------------- which file plays: the 4K copy first
 pk = D / "pick" / "Show S01E05.mp4"
@@ -278,7 +310,7 @@ auto_download.AutoDownloader.auto_4k(f, {"job": {"output": str(ep2)}})
 auto_download.AutoDownloader.auto_4k(f, {"job": {"output": str(other)}})
 check("Auto 4K: a finished episode of that series goes into the list (4K 120 here), others don't",
       queued == [("Show S01E02.mkv", "smooth", 5)], queued)
-check("Auto 4K: shown on the Auto-download page", f.records and "4K copy" in f.records[0][1], f.records)
+check("Auto 4K: shown on the Auto-download page", f.records and "4K 120" in f.records[0][1], f.records)
 queued.clear()
 four = D / "lib" / "Show" / "4K" / "Show S01E01 [4K Anime4K].mkv"
 four.parent.mkdir(exist_ok=True)

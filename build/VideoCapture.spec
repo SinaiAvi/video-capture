@@ -10,7 +10,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['tkinter', 'unittest', 'pydoc'],
+    excludes=['tkinter', 'unittest', 'pydoc', 'torch', 'torchvision', 'torchaudio', 'functorch', 'sympy', 'networkx', 'lxml', 'jinja2', 'fsspec', 'setuptools', 'pkg_resources'],
     noarchive=False,
     optimize=0,
 )

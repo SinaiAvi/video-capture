@@ -21,7 +21,7 @@ from urllib.parse import urljoin, urlsplit
 
 import time
 
-from http_engine import Http, HttpError, Progress, Stopped, Task, run_tasks
+from http_engine import Http, HttpError, Progress, Stopped, Task, replace_busy, run_tasks
 from logs import log, mask
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -437,7 +437,7 @@ class Download:
 
         self.progress.phase = "Verifying"
         self.report = self._verify(ffmpeg, ffprobe, tmp_out, expected, has_source_audio)
-        os.replace(tmp_out, self.output)
+        replace_busy(tmp_out, self.output)
         shutil.rmtree(self.parts, ignore_errors=True)
         self.progress.phase = "Done"
         self.report["warnings"] = self.warnings
@@ -544,11 +544,12 @@ class Download:
         return inputs, expected
 
     # --- direct file ----------------------------------------------------------
-    def _file(self, http):
-        ext = urlsplit(self.item["url"]).path.rsplit(".", 1)[-1].lower()
+    def _file(self, http, url: str | None = None):
+        url = url or self.item["url"]        # (MEGA: a fresh address each run, not the page's link)
+        ext = urlsplit(url).path.rsplit(".", 1)[-1].lower()
         target = self.parts / f"source.{ext if ext.isalnum() and len(ext) <= 4 else 'bin'}"
         state = self._load_state()
-        tasks, size = plan_file(http, self.item["url"], target)
+        tasks, size = plan_file(http, url, target)
         if state.get("size") != size:
             state = {"size": size, "done": []}
         done = set(state["done"])

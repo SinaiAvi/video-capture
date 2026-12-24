@@ -61,10 +61,8 @@ class UpscaleBar(QFrame):
             self.hide()
             return
         st, done, total, fps = j["status"], j.get("done", 0), j.get("total", 0), j.get("fps", 0.0)
-        eng = {"fast": "Fast", "best": "Best", "smooth": f"4K {round(j.get('out_fps') or 144)}, smooth",
-               "smooth_best": f"4K {round(j.get('out_fps') or 144)} Best, smooth"}.get(
-            j["engine"], j["engine"])
-        self.label.setText(f"4K copy ({eng}): {Path(j['src']).stem}")
+        name = upscale.short_name(j["engine"], upscale.mult_hz(j.get("mult")))
+        self.label.setText(f"{name} copy: {Path(j['src']).stem}")
         self.bar.setValue(int(1000 * done / total) if total else 0)
         bits = []
         if st == "running":

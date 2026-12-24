@@ -237,8 +237,12 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
        piece's first frame), dir mode `-n keys*mult` (output o at o/mult between keys); each pair is placed in
        real time (held ≤ 3 frames → motion spread over them, longer = still then one frame of motion, a cut is
        never blended), every output frame = the latest started RIFE frame. `mult` 6 (144) or 5 (120, setting
-       `smooth_hz`). Arc 140T: ~2 RIFE frames/s at 1080p (first run ever is slow: shader compile) → many hours
+       `smooth_hz`, else the rate saved in Windows: the user's screen is at 120 Hz by choice, 2026-12-03). Arc 140T: ~2 RIFE frames/s at 1080p (first run ever is slow: shader compile) → many hours
        an episode; ~45 MB/min (estimate). Output `[4K 144].mkv`, 143.86 fps.
+     * **Names (2026-12-04)**: every label comes from `upscale.short_name / full_name` ("4K 120 Best"), with the copy's
+       own rate (`mult_hz(job mult)`, `copy_hz(file)`). Menus offer one smooth rate only (Settings → App → 4K copies,
+       `smooth_hz`, 0 = this screen), only kinds not made yet, and Play only for copies that exist. File tags
+       `[4K 120]` / `[4K 144]` (`TAGS`). Smooth speeds are stored as for 144 (`as_144`).
      * **Auto 4K per series** (show page banner "✨ Auto 4K" menu: Off / Fast / Best / 4K 144, setting
        `auto_4k` {AniList id: engine}): choosing one queues the downloaded episodes you haven't watched;
        every later finished download of that show (`AutoDownloader.auto_4k` via `finish_hooks`,
@@ -271,7 +275,7 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
      * Screen refresh rate (`display_hz.py`, Win32 EnumDisplaySettings / ChangeDisplaySettingsEx; Windows lists
        only modes screen + cable can do): Picture menu "Screen: N Hz (can do M)", "Switch this screen to M Hz"
        (kept in Windows), "Full screen: switch the screen to the Hz that fits the video" (`player_auto_hz`;
-       highest rate that's an exact multiple of the fps, e.g. 24 → 144/120; back on leaving full screen /
+       highest rate that's an exact multiple of the fps, e.g. 24 → 144/120; a screen at 100+ Hz that already fits stays; back on leaving full screen /
        closing; handed to the next episode; `hz_restore` setting puts it back at app start after a crash).
        Stats panel (I) shows the screen line too. This laptop: 2880×1800, rates 24-120, runs at 120 (WMI said 60
        - wrong, `display_hz` reads the real mode).
@@ -302,6 +306,18 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
      headers → real bitrate + download speed (ties within 3% → faster wins); a playlist/pieces that don't load
      = not working. Server names: `extension/relay.js` notes the clicked aniplus button (not 🔒 ones) →
      `background.js` adds `server` to captures (≤3 min) → shown in the dialog (bidi-isolated).
+   **One Piece (AniList 21) comes from onepiece-nakama.com, not aniplus (`nakama.py`, 2026-12-06):** episode page
+   `/episode/פרק-N/` (worked out from the number; `Library.watch_link` / `episode_url` answer it without a page read),
+   server buttons with direct links in `data-dl`: Google Drive (`uc?export=download`, then the "can't scan" form's
+   `confirm=t` address; old ids give 404) and MEGA / MEGA 1 / MEGA 2 (API "g" request → temporary address + size;
+   AES-128-CTR, key after `#`; `MegaDownload` fetches pieces then decrypts). No browser. `pick` reads the first 4 MB of
+   each server's file (ffprobe: real height) - servers can hold different files - highest resolution, then biggest
+   file, Drive among equals. MEGA's free allowance is per IP (~5 GB / 6 h, HTTP 509 / API -17).
+   Allowance used up = `nakama.MegaLimit`, not a failure: `mega_wait()` leaves MEGA alone (X-MEGA-Time-Left or 1 h), its
+   items stay "queued" in the manager ("Waiting for MEGA's free allowance") and go on by themselves, also after a
+   restart. Other failures: `AutoDownloader._nakama_finished` retries after 1 h, 3 h...
+   **aniplus's show page changed in mid-December 2026** (episode entries without `anime_id`: every list read empty);
+   `parse_show` reads both forms, `_store_show` never replaces known episodes by none.
    **Auto-download (built 2026-11-24, `auto_download.py`):** shows switched on (show page "⬇ Auto-download",
      Library right-click; `library.json` `auto_dl`) get their next `auto_ahead` (Settings, default 2) aired,
      not-yet-on-PC episodes fetched one at a time, every minute inside the download schedule (if on).
@@ -448,6 +464,7 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
 - Tests: `python tests\run_all.py` (or single `python -X utf8 tests\test_<x>.py`): naming, engine, manager,
   extension (real Edge), gui, library, franchise, trakt, local, player (subtitle sync + player window), auto, disk (clean-up, wake, auto subtitles), phone, exe. Offline fakes; a few live checks
   (AniList/aniplus reachability) skip when offline.
+- `build.py` `NOT_OURS`: packages installed on this PC for other things (PyTorch) that PyInstaller would pack.
 - Build: `python build.py` → `dist\Video Capture\` (~333 MB, PyInstaller, bundles ffmpeg + extension).
 - **Installed copy**: `%LOCALAPPDATA%\Programs\Video Capture\VideoCapture.exe`; Desktop + Start-menu
   shortcuts point there. Update = stop `VideoCapture` process (closing only hides to tray!), then
@@ -484,6 +501,10 @@ build/dist, test output. Author is set in the repo-local git config. No remote.
   Torrent / pirate-site search was asked for and declined - don't add it.
 - VLC's handled positions are kept (`library.vlc_seen`): without them every start flipped finished movies back.
 - `awake.py`: screen on while playing; the fullscreen border that keeps menus above the OpenGL picture.
+  Full screen on Windows = `awake.fill_screen` / `restore_window`, NOT Qt's showFullScreen: an OpenGL window that covers
+  the screen without a border is taken over by the driver ("no signal" on the user's 4K 120 Hz screen). So Qt's
+  `isFullScreen()` is False: use `PlayerWindow.is_full()`. Qt builds the window anew for the first OpenGL viewport and for
+  window flags: `_refill_screen()` after those (2026-12-04).
 - **Clean space** (`clean_space.py`, `clean_dialog.py`, `/api/clean`; the app's CleanScreen): deletes watched videos with their
   4K copies + subtitles. Phones send ids of the app's own list, never paths; what's playing or upscaling stays.
 - **Torrents** (`torrents.py`, Find box, `/api/torrent`): a link is looked up first; only public-domain films in the Internet

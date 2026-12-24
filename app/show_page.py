@@ -37,10 +37,6 @@ DETAIL_DAYS = 1
 UA = "VideoCapture/1.3 (Anime Tracker; Windows)"
 
 
-AUTO_4K_NAMES = {"fast": "Fast (Anime4K)", "best": "Best (Real-ESRGAN)", "smooth": "4K 144 (smooth)",
-                 "smooth_best": "4K 144 Best (smooth + Real-ESRGAN)"}
-
-
 def auto_4k_of(settings: dict, mid) -> str:
     """The 4K copy made by itself for this show's downloads ("" = none)."""
     return (settings.get("auto_4k") or {}).get(str(mid), "") if mid else ""
@@ -274,7 +270,7 @@ class ShowWindow(QWidget):
                                  "downloads the best one.")
         self.auto_btn.clicked.connect(self._auto_clicked)
         self.a4k_btn = QPushButton()
-        self.a4k_btn.setToolTip("Make a 4K copy of every episode of this show that downloads (Fast, Best or 4K 144 "
+        self.a4k_btn.setToolTip("Make a 4K copy of every episode of this show that downloads (Fast, Best or "
                                 "smooth), and of the ones already here that you haven't watched.")
         self.a4k_btn.clicked.connect(self.auto_4k_menu)
         self.trailer_btn = QPushButton("Trailer")
@@ -465,7 +461,7 @@ class ShowWindow(QWidget):
         self.auto_btn.setText("⬇ Auto-download: on" if auto else "⬇ Auto-download")
         eng = auto_4k_of(self.w.m.settings, self.mid)
         self.a4k_btn.setVisible(bool(on) or bool(self._downloaded(self.mid)))
-        self.a4k_btn.setText(f"✨ Auto 4K: {AUTO_4K_NAMES[eng]}" if eng else "✨ Auto 4K")
+        self.a4k_btn.setText("✨ Auto " + self._copy_name(eng) if eng else "✨ Auto 4K")
         self.trailer_btn.setVisible(bool((d.get("trailer") or {}).get("site") == "youtube"))
 
     def status_menu(self):
@@ -699,31 +695,32 @@ class ShowWindow(QWidget):
             upscale_menu.add_actions(menu, self, [dl[n]], self.w, mid, n)
         if len(dl) > 1:
             import upscale_menu
-            sub = menu.addMenu(f"4K copies of all {len(dl)} downloaded episodes of this season")
-            upscale_menu.add_actions(sub, self, [dl[k] for k in sorted(dl)], self.w)
+            sub = menu.addMenu(f"Make 4K copies of all {len(dl)} downloaded episodes of this season")
+            upscale_menu.add_make(sub, self, [dl[k] for k in sorted(dl)], self.w)
         menu.exec(self.episodes.viewport().mapToGlobal(pos))
 
     # ------------------------------------------------------------------ Auto 4K for this series
+    def _copy_name(self, engine: str) -> str:
+        import upscale
+        return upscale.short_name(engine, upscale.mult_hz(upscale.smooth_mult(self.w.m.settings)))
+
     def auto_4k_menu(self):
         import upscale
         mid = self.mid
         cur = auto_4k_of(self.w.m.settings, mid)
         menu = QMenu(self)
+        names = {e: upscale.full_name(e, self.w.m.settings) for e in upscale.ENGINES}
         menu.addAction("Every downloaded episode of this show gets a 4K copy:").setEnabled(False)
-        for key, name in [("", "Off")] + list(AUTO_4K_NAMES.items()):
+        for key, name in [("", "Off")] + list(names.items()):
             a = menu.addAction(name, lambda k=key: self.set_auto_4k(mid, k))
             a.setCheckable(True)
             a.setChecked(key == cur)
-            if key == "smooth" and not (upscale.rife_exe() and upscale.placebo_ffmpeg()):
-                a.setEnabled(False)
-            if key == "smooth_best" and not (upscale.rife_exe() and upscale.esrgan_exe()):
-                a.setEnabled(False)
-            if key == "fast" and not upscale.placebo_ffmpeg():
+            if key and upscale.missing(key):
                 a.setEnabled(False)
         if getattr(self.w, "auto", None) is not None:
             menu.addSeparator()
             sub = menu.addMenu("Download the whole season and make 4K copies")
-            for key, name in AUTO_4K_NAMES.items():
+            for key, name in names.items():
                 sub.addAction(name, lambda k=key: (self.set_auto_4k(mid, k), self._auto_season(mid)))
         menu.exec(self.a4k_btn.mapToGlobal(QPoint(0, self.a4k_btn.height())))
 
@@ -738,11 +735,12 @@ class ShowWindow(QWidget):
         s["auto_4k"] = d
         self.w.m.save_settings()
         if engine:
+            import upscale
             import upscale_menu
             dl = self._downloaded(mid)
             seen = (self.lib.entries.get(mid) or {}).get("progress") or 0
             todo = upscale_menu.queue(s, self.w.m.save_settings, [dl[n] for n in sorted(dl) if n > seen], engine)
-            self.w.status(f"Auto 4K {AUTO_4K_NAMES[engine]}: every new episode of this show gets a 4K copy"
+            self.w.status(f"Auto {upscale.full_name(engine, s)}: every new episode of this show gets a 4K copy"
                           + (f"; {len(todo)} downloaded episodes you haven't watched are in the list now"
                              if todo else "") + " - progress at the bottom of the window.")
             if hasattr(self.w, "upscale_bar"):

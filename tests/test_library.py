@@ -171,6 +171,11 @@ lib.watch_link(2, 10, lambda u, m: links.append((u, m)))
 wait(lib, lambda: len(links) == 3)
 check("episode not out yet -> show page + message", links[-1][0] == "https://aniplus.co/anime/51"
       and "isn't on aniplus yet" in links[-1][1])
+_calls, _many = len(site_calls), []
+for _ep in range(10, 50):    # 40 not-yet-out episodes asked at once (phone / "download these"): ONE page read
+    lib.watch_link(2, _ep, lambda u, m: _many.append(u))
+check("40 asks for the same show at once read its page once, and all get an answer",
+      wait(lib, lambda: len(_many) == 40) and len(site_calls) - _calls == 1, (len(_many), site_calls[_calls:]))
 lib.watch_link(3, 1, lambda u, m: links.append((u, m)))
 check("never-seen show -> aniplus search", "animePage?q=" in links[-1][0])
 
@@ -444,6 +449,25 @@ except anilist.AniListError as e:
         print("  SKIP  offline")
     else:
         check("real AniList accepts our requests (no firewall block)", False, str(e))
+
+import aniplus as _ap  # noqa: E402
+
+
+def _show_page(entries):
+    return 'self.__next_f.push([1,' + __import__("json").dumps('{"anime":{"animeId":148,"anilistId":7},"episodes":[%s]}'
+                                                               % ",".join(entries)) + '])'
+
+
+new = _ap.parse_show(_show_page(['{"episode_id":16950,"episodeNumber":1,"requiredMembership":0}',
+                                 '{"episode_id":17001,"episodeNumber":2,"requiredMembership":0}']), 148)
+old = _ap.parse_show(_show_page(['{"episode_id":5,"title":"x","anime_id":148,"spoiler":null,"episodeNumber":1}',
+                                 '{"episode_id":6,"title":"x","anime_id":999,"spoiler":null,"episodeNumber":2}']), 148)
+check("aniplus episode lists: the new page format (no anime_id) and the old one",
+      new["episodes"] == {1: "https://aniplus.co/episode/16950", 2: "https://aniplus.co/episode/17001"}
+      and old["episodes"] == {1: "https://aniplus.co/episode/5"}, (new["episodes"], old["episodes"]))
+_n = dict(lib.shows["2"]["episodes"])
+lib._store_show({**fake_show_info(51), "episodes": {}})
+check("a page read without episodes never wipes the known links", _n and lib.shows["2"]["episodes"] == _n)
 
 print("\n--- real aniplus pages (needs internet; skipped when offline)")
 import aniplus as real_site  # noqa: E402

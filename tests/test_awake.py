@@ -38,13 +38,23 @@ u.CreateWindowExW.restype = wintypes.HWND
 u.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_int,
                               ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.HWND, wintypes.HMENU,
                               wintypes.HINSTANCE, ctypes.c_void_p]
-hwnd = u.CreateWindowExW(0, "STATIC", "t", 0x80000000, 0, 0, 50, 50, None, None, None, None)   # WS_POPUP, hidden
+hwnd = u.CreateWindowExW(0, "STATIC", "t", 0x00CF0000, 10, 20, 300, 200, None, None, None, None)   # a hidden window
 u.GetWindowLongW.restype = ctypes.c_long
-style = lambda: u.GetWindowLongW(hwnd, -16) & awake.WS_BORDER  # noqa: E731
-awake.fullscreen_border(hwnd, True)
-check("border on", bool(style()))
-awake.fullscreen_border(hwnd, False)
-check("border off", not style())
+style = lambda: u.GetWindowLongW(hwnd, -16) & 0xFFFFFFFF  # noqa: E731
+
+
+def rect():
+    r = wintypes.RECT()
+    u.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(r))
+    return r.left, r.top, r.right - r.left, r.bottom - r.top
+
+
+before = rect(), style()
+saved = awake.fill_screen(hwnd)
+check("fills the screen, with a border, no title bar", rect()[:2] == (0, 0) and rect()[2] >= 1000 and style() & awake.WS_BORDER
+      and not style() & 0x00400000, (rect(), hex(style())))
+awake.restore_window(hwnd, saved)
+check("... and back as it was", rect() == before[0] and style() & ~0x10000000 == before[1] & ~0x10000000, (before, rect(), hex(style())))
 u.DestroyWindow(hwnd)
 
 # the player: on while playing, off when paused and when closed
@@ -76,6 +86,10 @@ w.player.pause()
 check("paused: Windows' own timer again", pump(lambda: not w._awake.on))
 w.player.play()
 pump(lambda: w._awake.on)
+import sharpen  # noqa: E402
+check("full screen (1-px border, 3838x2158): 1080p fills it at exactly x2, 3840x2160",
+      sharpen.fit_scale(3838, 2158, 1920, 1080) == 2.0 and sharpen.fit_scale(3838, 2158, 1280, 720) == 3.0)
+check("a window much smaller still fits the whole picture", abs(sharpen.fit_scale(2000, 1000, 1920, 1080) - 1000 / 1080) < 1e-9)
 w.close()
 check("closed: released", not w._awake.on and w._awake._h is None)
 finish()
