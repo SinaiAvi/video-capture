@@ -469,6 +469,32 @@ _n = dict(lib.shows["2"]["episodes"])
 lib._store_show({**fake_show_info(51), "episodes": {}})
 check("a page read without episodes never wipes the known links", _n and lib.shows["2"]["episodes"] == _n)
 
+lib.franchise["2"] = {**lib.franchise.get("2", {"id": 2, "relations": []}), "format": "TV"}
+_g = lib.groups()
+check("the season tree is worked out once, and again after a change",
+      lib.groups() is _g and (lib.franchise.update({"999": {"id": 999, "format": "TV", "relations": [], "fetched": 0}})
+                              or lib.groups() is not _g))
+lib.franchise.pop("999")
+
+import safe_json  # noqa: E402
+_f = DATA / "x.json"
+_f.write_text('{"a": 1}', encoding="utf-8")
+check("data file: read, and a daily copy made", safe_json.read(_f, {}, backup=True) == {"a": 1}
+      and (DATA / "x.json.bak").exists())
+_f.write_bytes(b"\0" * 20)      # what a power cut leaves
+check("a broken data file: yesterday's copy is used, the broken one is kept",
+      safe_json.read(_f, {}, backup=True) == {"a": 1} and (DATA / "x.json.broken").exists())
+check("no file yet: the default", safe_json.read(DATA / "none.json", {"d": 1}, backup=True) == {"d": 1})
+
+import trakt as _tk  # noqa: E402
+_t = _tk.Trakt("id")
+_asked = []
+_t._call = lambda m, p, *a, **k: _asked.append(p) or ([{"n": i} for i in range(250)] if p.endswith("page=1")
+                                                      else [{"n": 250 + i} for i in range(30)])
+check("Trakt: watched lists past the first 250 are read too", len(_t.watched_shows()) == 280 and len(_asked) == 2)
+_t._call = lambda m, p, *a, **k: [{"n": i} for i in range(250)]
+check("…a server that ignores the page number: once", len(_t.watched_movies()) == 250)
+
 print("\n--- real aniplus pages (needs internet; skipped when offline)")
 import aniplus as real_site  # noqa: E402
 try:

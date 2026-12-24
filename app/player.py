@@ -25,7 +25,7 @@ import threading
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QSizeF, QStandardPaths, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QMetaObject, QEvent, QObject, QPoint, QSizeF, QStandardPaths, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QActionGroup, QColor, QCursor, QKeySequence, QPainter, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaMetaData, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
@@ -776,7 +776,7 @@ class PlayerWindow(QWidget):
         norm = self.norm_action.isChecked()
         if norm and self.booster is None:
             import audio_boost
-            self.booster = audio_boost.Booster(self.player, self.audio, self)
+            self.booster = audio_boost.Booster(self.player, self.audio, str(self.path), self)
         if self.booster is not None:
             self.booster.set(v, norm, self._muted)
         else:
@@ -2354,6 +2354,8 @@ class PlayerWindow(QWidget):
             self._remember_delay()
         if self._sync_stop is not None:
             self._sync_stop.set()
+        if getattr(self, "_extract_stop", None) is not None:
+            self._extract_stop.set()       # (reading a subtitle track of a big file goes on for a minute otherwise)
         if self.on_position and not self._closing:
             self.on_position(self.player.position() / 1000, self.player.duration() / 1000)
         if not getattr(self, "_handing_over", False):
@@ -2365,7 +2367,9 @@ class PlayerWindow(QWidget):
             except (RuntimeError, TypeError):
                 pass
             self._free_gl()
-        self.player.stop()
+        # not self.player.stop(): PySide keeps Python locked during it, while stop() waits for Qt's sound thread -
+        # which may be waiting for Python: the whole app froze (2026-12-24). invokeMethod lets Python go first.
+        QMetaObject.invokeMethod(self.player, "stop", Qt.DirectConnection)
         super().closeEvent(ev)
 
 

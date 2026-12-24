@@ -406,6 +406,17 @@ for _ in range(10):
     f_loud = lv.feed(np.full(4800, 0.6, np.float32))
 check("evening out: talking stays at full volume", f_quiet > 0.97, f"{f_quiet:.2f}")
 check("evening out: loud part turned down", f_loud < 0.4, f"{f_loud:.2f}")
+import wave  # noqa: E402
+_wav = str(video.parent / "loud.wav")
+with wave.open(_wav, "wb") as _w:       # 4 s of talking, 4 s of noise
+    _w.setnchannels(1), _w.setsampwidth(2), _w.setframerate(16000)
+    _t = np.arange(16000 * 8) / 16000
+    _w.writeframes((np.sin(_t * 1900) * np.where(_t < 4, 0.08, 0.9) * 32000).astype("<i2").tobytes())
+_ld = audio_boost.Loudness(_wav, 0, 0, S._ffmpeg())
+pump(lambda: _ld.done, 20)
+check("loudness read from a file: talking full, the loud part down, past the end nothing",
+      _ld.at(3) > 0.97 and _ld.at(6) < 0.4 and _ld.at(20) is None, f"{_ld.at(3)} {_ld.at(6)}")
+os.unlink(_wav)
 w.toggle_mute()                       # no noise from the test
 check("volume stops at 100%", w.vol.maximum() == 100)
 w.vol.setValue(80)
@@ -415,6 +426,9 @@ w.player.play()
 check("audio measured while playing", pump(lambda: w.booster.blocks > 3, 10), str(w.booster.blocks))
 w.player.pause()
 check("volume never above what the user set", w.audio.volume() <= 0.8001, f"{w.audio.volume():.2f}")
+pump(lambda: w.booster.blocks > 100, 10)
+_at = w.player.position() / 1000
+check("the loudness of what plays now is known", w.booster.loud.at(_at) is not None, f"{_at:.1f} {w.booster.blocks}")
 w.norm_action.setChecked(False)
 check("evening out off: plain volume", not w.booster.active and abs(w.audio.volume() - 0.8) < 0.01)
 w.toggle_mute()

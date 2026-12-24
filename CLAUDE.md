@@ -157,10 +157,11 @@ in **VLC** and from downloaded files. User wants **no manual tracking**.
      wired in `gui.play_file`), click-to-seek + seek-bar **preview pictures** (`Thumbs`: ffmpeg grabs one
      frame per 5 s on demand), wheel = volume, Shift+S screenshot (Pictures\Video Capture), B = A-B repeat,
      T = always on top, F1/? = shortcut help.
-   - Volume up to **200 %** and **Even out the volume** (Ctrl+N, setting `player_normalize`): `audio_boost.py`
-     mutes Qt's output (it keeps the clock), takes decoded audio from `QAudioBufferOutput` (arrives ~40 ms
-     before it is due), applies gain + slow AGC + soft limiter, plays it through a `QAudioSink` (~125 ms
-     buffer). Only active above 100 % or with normalise; volume remembered (`player_volume`).
+   - **Even out the volume** (Ctrl+N, setting `player_normalize`): `audio_boost.py` - ffmpeg reads the sound track's
+     loudness in the background (`Loudness`), a 40 ms timer looks the moment up and turns Qt's own volume down in
+     loud parts. Volume is at most 100 %. **Never use `QAudioBufferOutput`** (Python on Qt's sound thread: freezes
+     and crashes), and **never call `QMediaPlayer.stop()` directly**: PySide keeps the GIL while Qt waits for its sound
+     thread = the whole app freezes (~2 in 100 closed players). Use `QMetaObject.invokeMethod(player, "stop", ...)`.
    - **Mini player** (P, ⧉ button, More menu): the same window turns frameless + always-on-top + Tool, ~¼ screen
      wide in the bottom-right corner, controls hidden; playback never stops (same QMediaPlayer). Drag the picture to
      move, click = pause, size grip bottom-right, ⏯ ⤢ ✕ + thin progress line only while the mouse is over it;
@@ -510,3 +511,13 @@ build/dist, test output. Author is set in the repo-local git config. No remote.
 - **Torrents** (`torrents.py`, Find box, `/api/torrent`): a link is looked up first; only public-domain films in the Internet
   Archive's curated collections and the Blender films (`OPEN`) pass. Keep that check - it's the condition the feature was built on.
   aria2 is bundled from `app/tools/aria2` (git-ignored).
+
+## Full review, 2026-12-24
+- `Library.groups()` is cached (key: entries' status + the franchise dict's values): callers must not change the result;
+  replace a `franchise[...]` value, don't change it in place. Home refresh 359 -> 73 ms on the real list.
+- `safe_json.py` reads library.json / settings.json / the download list: a broken file is kept as `.broken`,
+  library.json and settings.json fall back to a daily `.bak`.
+- `library_changed()` waits while a video is full screen (`_film_on`), then runs from `_tick`.
+- `Library.run_aside` = own thread for things that must not wait behind network work (the VLC & co. watcher).
+- `intro_detect` loads numpy at first use (0.3 s of the start).
+- Trakt watched lists: all pages (`Trakt._pages`).

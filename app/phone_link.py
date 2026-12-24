@@ -48,6 +48,7 @@ from pathlib import Path
 from urllib.parse import quote, urlparse, parse_qs
 
 from PySide6.QtCore import QObject, Qt, Signal
+from shiboken6 import isValid
 
 from logs import log
 
@@ -883,7 +884,7 @@ def settings_card(link: PhoneLink):
         from PySide6.QtCore import QUrl
         from PySide6.QtGui import QDesktopServices
         QDesktopServices.openUrl(QUrl("ms-settings:network-wifi"))
-        _public_cache.clear()
+        _public_cache.pop("t", None)
     pub_btn.clicked.connect(open_network_settings)
     row = QHBoxLayout()
     pic = QLabel()
@@ -929,7 +930,7 @@ def settings_card(link: PhoneLink):
         else:
             state.setText("Off - the phone can't reach this PC.")
         box.setVisible(link.enabled)
-        pubs = public_networks() if link.enabled else []
+        pubs = _public_cache.get("v", []) if link.enabled else []
         pub_box.setVisible(bool(pubs))
         if pubs:
             pub.setText(f"<b>⚠ \"{', '.join(pubs)}\" is a Public network for Windows</b> - Windows Firewall blocks "
@@ -963,4 +964,14 @@ def settings_card(link: PhoneLink):
     copy.clicked.connect(lambda: QApplication.clipboard().setText(link.link()))
     renew.clicked.connect(lambda: (link.new_token(), draw()))
     draw()
+
+    def look():      # Windows takes a second or more to answer: the Settings window doesn't wait for it
+        before = _public_cache.get("v", [])
+        if public_networks() != before:
+            try:
+                link.ui.run(lambda: isValid(card) and draw())
+            except Exception:  # noqa: BLE001 - Settings closed meanwhile
+                pass
+    if link.enabled:
+        threading.Thread(target=look, daemon=True).start()
     return card

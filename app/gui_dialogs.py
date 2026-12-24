@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QTime, Qt, QTimer, Signal
-from PySide6.QtWidgets import (QWidget, QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout,
+from PySide6.QtWidgets import (QWidget, QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout,
                                QHBoxLayout, QLabel, QLayout, QLineEdit, QSizePolicy, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
                                QTimeEdit, QVBoxLayout, QWidget)
 

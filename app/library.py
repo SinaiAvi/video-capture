@@ -29,9 +29,11 @@ import naming
 import titles_he
 import trakt as trakt_api
 import local_library
+import safe_json
 import watch_log
 from netflix import base_name as netflix_base_name
 from anilist import AniList, AniListError, AuthExpired, TokenStore, title_of
+from http_engine import replace_busy
 from logs import log
 
 ANIPLUS_EPISODE = re.compile(r"^https?://(?:www\.)?aniplus\.co/episode/(\d+)")
@@ -110,6 +112,7 @@ class Library:
         self.local_progress, self.resume = _merge_paths(self.local_progress, self.resume)
         self.vlc_seen: dict | None = d.get("vlc_seen")   # VLC's recent files: {name: stop position} already handled
         self._scanning = False
+        self._groups = None      # groups(): (what it was made from, groups, id -> season line)
         self.franchise: dict[str, dict] = d.get("franchise", {})       # AniList relation graph cache
         self._franchise_busy = False
         self._franchise_again = False
@@ -126,10 +129,8 @@ class Library:
 
     # ------------------------------------------------------------------ storage
     def _read(self) -> dict:
-        try:
-            return json.loads(self.file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {}
+        d = safe_json.read(self.file, {}, backup=True)
+        return d if isinstance(d, dict) else {}
 
     def save(self):
         data = {"map": self.map, "urls": self.urls, "unmatched": self.unmatched, "pending": self.pending,
@@ -144,7 +145,7 @@ class Library:
                 "last_sync": self.last_sync}
         tmp = self.file.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(self.file)
+        replace_busy(tmp, self.file, 2)     # (a virus scanner / the nightly backup may hold it for a moment)
 
     # ------------------------------------------------------------------ worker
     def _worker(self):
@@ -157,6 +158,15 @@ class Library:
 
     def _run(self, fn, done):
         self._jobs.put((fn, done))
+
+    def run_aside(self, fn, done):
+        """Like _run, on a thread of its own: not held up by the network work waiting in line."""
+        def go():
+            try:
+                self._results.put((done, fn(), None))
+            except Exception as e:  # noqa: BLE001 - reported on the GUI thread
+                self._results.put((done, None, e))
+        threading.Thread(target=go, daemon=True).start()
 
     def poll(self):
         """Apply finished network work. Call often from the GUI thread."""
@@ -288,6 +298,22 @@ class Library:
         self._run(lambda: franchise.crawl(ids, cache, fetch), done)
 
     def groups(self) -> list[dict]:
+        """_make_groups, worked out again only when the list or the relations changed (the pages ask for it once per
+        file: 177 times for one refresh, a third of a second). Shared result: callers must not change it."""
+        key = ([(mid, e.get("status"), None if str(mid) in self.franchise else e.get("media"))
+                for mid, e in self.entries.items()], list(self.franchise.items()))
+        if self._groups is None or self._groups[0] != key:
+            out = self._make_groups()
+            lines = {}
+            for g in out:
+                both = g["items"] + g["missing"]
+                line = sorted((i for i in both if i.get("season")), key=lambda i: i["order"])
+                for i in both:
+                    lines.setdefault(i["id"], line)
+            self._groups = (key, out, lines)
+        return self._groups[1]
+
+    def _make_groups(self) -> list[dict]:
         """Franchise groups of the list (see franchise.group), plus per group:
         earlier_missing - seasons before the furthest one on the list that aren't on it;
         next_missing    - seasons after it (the next season to add, announced seasons);
@@ -329,11 +355,8 @@ class Library:
     # ------------------------------------------------------------------ seasons: what's out, what's next
     def season_line(self, media_id: int) -> list[dict]:
         """The main-line seasons/parts of media_id's franchise in watch order (on the list or not)."""
-        for g in self.groups():
-            line = sorted((i for i in g["items"] + g["missing"] if i.get("season")), key=lambda i: i["order"])
-            if media_id in [i["id"] for i in g["items"] + g["missing"]]:
-                return line
-        return []
+        self.groups()
+        return self._groups[2].get(media_id, [])
 
     def next_season(self, media_id: int) -> dict | None:
         """The season/part that comes after media_id (None: last one, or not a season)."""

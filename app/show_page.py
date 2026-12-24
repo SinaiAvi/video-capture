@@ -7,7 +7,9 @@ Network work runs on threads; results come back through a Qt signal. Pictures ar
 
 import hashlib
 import html
+import http.client
 import json
+import os
 import re
 import threading
 import time
@@ -64,6 +66,8 @@ class Images:
 
     def __init__(self, folder: Path, bus: _Bus):
         self.folder, self.bus = folder, bus
+        self._waiting: dict[str, list] = {}         # url -> who waits for it (each picture is fetched once)
+        self._gate = threading.Semaphore(8)
         folder.mkdir(parents=True, exist_ok=True)
 
     def path(self, url: str) -> Path:
@@ -80,15 +84,35 @@ class Images:
                 done(pm)
                 return
 
+        if url in self._waiting:
+            self._waiting[url].append(done)
+            return
+        self._waiting[url] = [done]
+
+        def ready(ok):
+            pm = QPixmap(str(p)) if ok else None
+            for fn in self._waiting.pop(url, []):
+                if pm is None or pm.isNull():
+                    continue
+                try:
+                    fn(pm)
+                except RuntimeError:      # its card is gone (the page was drawn again meanwhile)
+                    pass
+
         def work():
+            ok = False
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": UA})
-                with urllib.request.urlopen(req, timeout=30) as r:
-                    data = r.read()
-                p.write_bytes(data)
-            except OSError:
-                return
-            self.bus.call.emit(lambda _: done(QPixmap(str(p))), None)
+                with self._gate:
+                    req = urllib.request.Request(url, headers={"User-Agent": UA})
+                    with urllib.request.urlopen(req, timeout=30) as r:
+                        data = r.read()
+                tmp = p.with_name(p.name + ".part")
+                tmp.write_bytes(data)
+                os.replace(tmp, p)
+                ok = True
+            except (OSError, ValueError, http.client.HTTPException):
+                pass
+            self.bus.call.emit(ready, ok)
         threading.Thread(target=work, daemon=True).start()
 
 

@@ -173,11 +173,23 @@ class Trakt:
 
     def watched_shows(self) -> list[dict]:
         """Shows the user watched: [{show, last_watched_at, seasons:[{number, episodes:[{number}]}]}]"""
-        return self._call("GET", "/sync/watched/shows?extended=full&limit=250") or []   # paged since 2026-07 (100)
+        return self._pages("/sync/watched/shows?extended=full")
 
     def watched_movies(self) -> list[dict]:
         """Movies the user watched: [{movie, last_watched_at, plays}]"""
-        return self._call("GET", "/sync/watched/movies?extended=full&limit=250") or []
+        return self._pages("/sync/watched/movies?extended=full")
+
+    def _pages(self, path: str, per: int = 250) -> list[dict]:
+        """Every page of a list (paged since 2026-07; a server that sends everything at once is fine too)."""
+        out: list[dict] = []
+        for page in range(1, 41):
+            got = self._call("GET", f"{path}&limit={per}&page={page}") or []
+            if page > 1 and got and got[0] == out[0]:
+                break                 # (the page number was ignored: the same list again)
+            out += got
+            if len(got) != per:
+                break
+        return out
 
     def images(self, kind: str, trakt_id: int) -> dict:
         """{"poster", "fanart", "banner", "thumb", ...} picture URLs of a show / movie (Trakt keeps them; no other

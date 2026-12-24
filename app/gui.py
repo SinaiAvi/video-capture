@@ -793,6 +793,8 @@ class MainWindow(QMainWindow):
             self._library_events()
         except Exception:
             log.exception("error in the library loop")
+        if getattr(self, "_pages_old", False) and not self._film_on():
+            self.library_changed()
         self._update_header()
 
     # ------------------------------------------------------------------ library (AniList)
@@ -941,9 +943,17 @@ class MainWindow(QMainWindow):
                         self.notify("Anime Tracker", msg, False)
             if err is None:
                 self.lib.vlc_handled(self.watcher._last_vlc)
-        self.lib._run(self.watcher.poll, done)
+        self.lib.run_aside(self.watcher.poll, done)   # (a slow aniplus / Trakt answer must not stop the counting)
+
+    def _film_on(self) -> bool:
+        """A video fills the screen: drawing the pages again (up to 0.1 s) would make it stutter."""
+        return any(isValid(p) and p.isVisible() and p.is_full() for p in getattr(self, "players", []))
 
     def library_changed(self):
+        if self._film_on():
+            self._pages_old = True     # drawn when the film is closed / in a window again (_tick)
+            return
+        self._pages_old = False
         if hasattr(self, "library_page"):
             self.library_page.refresh()
         if hasattr(self, "home_page"):
@@ -1000,7 +1010,12 @@ class MainWindow(QMainWindow):
             lib.resume.pop(path, None)
             lib.save()
 
+        saved_at = [time.time()]
+
         def position(pos, dur):
+            if time.time() - saved_at[0] > 60:      # a power cut in a film loses a minute, not the whole spot
+                saved_at[0] = time.time()
+                lib.save()
             if dur and pos > 5:
                 lib.local_progress_event(path, pos, dur, "Video Capture player")
                 try:

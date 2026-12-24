@@ -24,10 +24,11 @@ from urllib.parse import urlparse
 import media_info
 import naming
 import nakama
+import safe_json
 from capture_server import PORT, CaptureServer
 from fmt import fmt_duration, fmt_size
 from downloader import Download, DownloadError, estimate_size
-from http_engine import RATE, HttpError, Stopped
+from http_engine import RATE, HttpError, Stopped, replace_busy
 from logs import log, mask
 from config import get as setting
 from config import in_schedule
@@ -95,16 +96,13 @@ def scrub_headers(headers: dict) -> dict:
 
 
 def read_json(path: Path, default):
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return default
+    return safe_json.read(path, default, backup=path.name == "settings.json")
 
 
 def write_json(path: Path, data):
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
+    replace_busy(tmp, path, 2)
 
 
 def codec_name(q: dict) -> str:

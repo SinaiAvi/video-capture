@@ -23,9 +23,18 @@ import time
 from collections import Counter
 from pathlib import Path
 
-import numpy as np
-
 from logs import log
+
+
+class _Numpy:
+    """numpy, loaded when a file is first looked at: 0.3 s the app's start doesn't have to wait for."""
+
+    def __getattr__(self, name):
+        import numpy
+        return getattr(numpy, name)
+
+
+np = _Numpy()
 
 SR = 8000                  # Hz: enough for music shape, small to decode
 WIN, HOP = 2048, 256       # 256 ms windows every 32 ms (a 64 ms step missed half a song: off-grid offsets)
@@ -35,7 +44,7 @@ MIN_LEN, MAX_LEN = 15, 190  # s: shorter = not a song; longer = not an opening (
 VIDEO = {".mkv", ".mp4", ".avi", ".m4v", ".webm", ".ts", ".mov"}
 NO_WINDOW = 0x08000000
 _lock = threading.Lock()
-_POP = np.array([bin(i).count("1") for i in range(1 << 16)], dtype=np.uint8)
+_pop = None                 # number of set bits of 0..65535 (made at first use)
 
 
 # ------------------------------------------------------------------ fingerprints
@@ -66,7 +75,10 @@ def fingerprint(samples: np.ndarray) -> np.ndarray:
 
 
 def _popcount(x: np.ndarray) -> np.ndarray:
-    return _POP[x & 0xFFFF] + _POP[x >> 16]
+    global _pop
+    if _pop is None:
+        _pop = np.array([bin(i).count("1") for i in range(1 << 16)], dtype=np.uint8)
+    return _pop[x & 0xFFFF] + _pop[x >> 16]
 
 
 def common_part(fa: np.ndarray, fb: np.ndarray) -> tuple[float, float, float, float] | None:
